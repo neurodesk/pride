@@ -965,65 +965,70 @@ fn is_uncompressed_transfer_syntax(ts: &str) -> bool {
     )
 }
 
+const DICOM_IS_MAX_LEN: usize = 12;
+
 fn read_single_positive_u64(
     object: &InMemDicomObject,
     tag: Tag,
     name: &'static str,
+    expected_vr: VR,
 ) -> std::result::Result<u64, String> {
     let elem = object
         .element(tag)
         .map_err(|_| format!("MR image is missing required {name}"))?;
-    let val = match elem.value() {
-        DicomValue::Primitive(PrimitiveValue::U16(values)) => match values.as_slice() {
-            [only] => u64::from(*only),
+    if elem.vr() != expected_vr {
+        return Err(format!(
+            "MR image {name} has invalid VR {} (expected {expected_vr})",
+            elem.vr()
+        ));
+    }
+    let val = match expected_vr {
+        VR::US => match elem.value() {
+            DicomValue::Primitive(PrimitiveValue::U16(values)) => match values.as_slice() {
+                [only] => u64::from(*only),
+                _ => {
+                    return Err(format!(
+                        "MR image {name} must be single-valued (got {} values)",
+                        values.len()
+                    ));
+                }
+            },
             _ => {
-                return Err(format!(
-                    "MR image {name} must be single-valued (got {} values)",
-                    values.len()
-                ));
+                return Err(format!("MR image {name} has unsupported value encoding"));
             }
         },
-        DicomValue::Primitive(PrimitiveValue::U32(values)) => match values.as_slice() {
-            [only] => u64::from(*only),
-            _ => {
-                return Err(format!(
-                    "MR image {name} must be single-valued (got {} values)",
-                    values.len()
-                ));
+        VR::IS => {
+            let raw = match elem.value() {
+                DicomValue::Primitive(PrimitiveValue::Str(s)) => s.as_str(),
+                DicomValue::Primitive(PrimitiveValue::Strs(values)) => match values.as_slice() {
+                    [only] => only.as_str(),
+                    _ => {
+                        return Err(format!(
+                            "MR image {name} must be single-valued (got {} values)",
+                            values.len()
+                        ));
+                    }
+                },
+                _ => {
+                    return Err(format!("MR image {name} has unsupported value encoding"));
+                }
+            };
+            if raw.len() > DICOM_IS_MAX_LEN
+                || !raw
+                    .bytes()
+                    .all(|b| b == b' ' || b == b'+' || b == b'-' || b.is_ascii_digit())
+            {
+                return Err(format!("MR image {name} is not a valid DICOM IS integer"));
             }
-        },
-        DicomValue::Primitive(PrimitiveValue::I32(values)) => match values.as_slice() {
-            [only] if *only > 0 => *only as u64,
-            [_] => return Err(format!("MR image {name} must be positive")),
-            _ => {
-                return Err(format!(
-                    "MR image {name} must be single-valued (got {} values)",
-                    values.len()
-                ));
+            let trimmed = raw.trim_matches(' ');
+            let parsed = trimmed
+                .parse::<i32>()
+                .map_err(|_| format!("MR image {name} is not a valid DICOM IS integer"))?;
+            if parsed <= 0 {
+                return Err(format!("MR image {name} must be positive (got {parsed})"));
             }
-        },
-        DicomValue::Primitive(PrimitiveValue::Str(raw)) => {
-            let trimmed = raw.trim_matches(['\0', ' ']).trim();
-            if trimmed.contains('\\') {
-                return Err(format!("MR image {name} must be single-valued"));
-            }
-            trimmed
-                .parse::<u64>()
-                .map_err(|_| format!("MR image {name} is not a valid positive integer"))?
+            parsed as u64
         }
-        DicomValue::Primitive(PrimitiveValue::Strs(values)) => match values.as_slice() {
-            [only] => only
-                .trim_matches(['\0', ' '])
-                .trim()
-                .parse::<u64>()
-                .map_err(|_| format!("MR image {name} is not a valid positive integer"))?,
-            _ => {
-                return Err(format!(
-                    "MR image {name} must be single-valued (got {} values)",
-                    values.len()
-                ));
-            }
-        },
         _ => {
             return Err(format!("MR image {name} has unsupported value encoding"));
         }
@@ -1052,15 +1057,17 @@ pub(crate) fn validate_mr_pixel_data(
         ));
     }
 
-    let rows = read_single_positive_u64(object, tags::ROWS, "Rows")?;
-    let cols = read_single_positive_u64(object, tags::COLUMNS, "Columns")?;
-    let samples = read_single_positive_u64(object, tags::SAMPLES_PER_PIXEL, "SamplesPerPixel")?;
+    let rows = read_single_positive_u64(object, tags::ROWS, "Rows", VR::US)?;
+    let cols = read_single_positive_u64(object, tags::COLUMNS, "Columns", VR::US)?;
+    let samples =
+        read_single_positive_u64(object, tags::SAMPLES_PER_PIXEL, "SamplesPerPixel", VR::US)?;
     if samples != 1 {
         return Err(format!(
             "MR image requires SamplesPerPixel=1 (got {samples})"
         ));
     }
-    let bits_allocated = read_single_positive_u64(object, tags::BITS_ALLOCATED, "BitsAllocated")?;
+    let bits_allocated =
+        read_single_positive_u64(object, tags::BITS_ALLOCATED, "BitsAllocated", VR::US)?;
     if sop_class_uid == CLASSIC_MR_IMAGE_STORAGE && bits_allocated != 16 {
         return Err(format!(
             "Classic MR image requires BitsAllocated=16 (got {bits_allocated})"
@@ -1074,10 +1081,15 @@ pub(crate) fn validate_mr_pixel_data(
     let frames = if sop_class_uid == ENHANCED_MR_IMAGE_STORAGE
         || object.element(tags::NUMBER_OF_FRAMES).is_ok()
     {
-        read_single_positive_u64(object, tags::NUMBER_OF_FRAMES, "NumberOfFrames")?
+        read_single_positive_u64(object, tags::NUMBER_OF_FRAMES, "NumberOfFrames", VR::IS)?
     } else {
         1
     };
+    if sop_class_uid == CLASSIC_MR_IMAGE_STORAGE && frames != 1 {
+        return Err(format!(
+            "Classic MR image must be single-frame (got NumberOfFrames={frames})"
+        ));
+    }
 
     match elem.value() {
         DicomValue::Primitive(PrimitiveValue::U8(bytes)) => validate_native_pixel_bytes(
@@ -1113,13 +1125,6 @@ pub(crate) fn validate_mr_pixel_data(
             if fragments.iter().any(|f| f.is_empty()) {
                 return Err("MR image has empty encapsulated PixelData fragment".to_string());
             }
-            let offset_table = seq.offset_table();
-            if !offset_table.is_empty() && offset_table.len() as u64 != frames {
-                return Err(format!(
-                    "encapsulated MR image Basic Offset Table has {} entries for {frames} declared frames",
-                    offset_table.len()
-                ));
-            }
             if transfer_syntax_uid == Some(uids::RLE_LOSSLESS) {
                 if fragments.len() as u64 != frames {
                     return Err(format!(
@@ -1132,6 +1137,58 @@ pub(crate) fn validate_mr_pixel_data(
                     "encapsulated MR image has fewer PixelData fragments ({}) than declared frames ({frames})",
                     fragments.len()
                 ));
+            }
+            let offset_table = seq.offset_table();
+            if !offset_table.is_empty() {
+                if offset_table.len() as u64 != frames {
+                    return Err(format!(
+                        "encapsulated MR image Basic Offset Table has {} entries for {frames} declared frames",
+                        offset_table.len()
+                    ));
+                }
+                let mut fragment_starts: Vec<u64> = Vec::with_capacity(fragments.len());
+                let mut cursor: u64 = 0;
+                for frag in fragments {
+                    fragment_starts.push(cursor);
+                    let frag_len = frag.len() as u64;
+                    let padded_len = frag_len + (frag_len & 1);
+                    cursor = cursor
+                        .checked_add(8)
+                        .and_then(|v| v.checked_add(padded_len))
+                        .ok_or_else(|| {
+                            "encapsulated MR image PixelData fragment offsets overflow".to_string()
+                        })?;
+                }
+                let valid_starts: BTreeSet<u64> = fragment_starts.iter().copied().collect();
+                let mut prev_offset: Option<u64> = None;
+                for (idx, &raw_offset) in offset_table.iter().enumerate() {
+                    let offset = u64::from(raw_offset);
+                    if idx == 0 && offset != 0 {
+                        return Err(format!(
+                            "encapsulated MR image Basic Offset Table entry 0 must be 0 (got {offset})"
+                        ));
+                    }
+                    if let Some(prev) = prev_offset {
+                        if offset <= prev {
+                            return Err(format!(
+                                "encapsulated MR image Basic Offset Table entry {idx} (offset {offset}) is not strictly increasing after {prev}"
+                            ));
+                        }
+                    }
+                    if transfer_syntax_uid == Some(uids::RLE_LOSSLESS) {
+                        if fragment_starts.get(idx).copied() != Some(offset) {
+                            return Err(format!(
+                                "encapsulated MR image Basic Offset Table entry {idx} (offset {offset}) does not match fragment {idx} boundary ({})",
+                                fragment_starts.get(idx).copied().unwrap_or(0)
+                            ));
+                        }
+                    } else if !valid_starts.contains(&offset) {
+                        return Err(format!(
+                            "encapsulated MR image Basic Offset Table entry {idx} (offset {offset}) does not match a PixelData fragment boundary"
+                        ));
+                    }
+                    prev_offset = Some(offset);
+                }
             }
             Ok(())
         }
@@ -1151,8 +1208,12 @@ fn validate_native_pixel_bytes(
     bits_allocated: u64,
     transfer_syntax_uid: Option<&str>,
 ) -> std::result::Result<(), String> {
-    if transfer_syntax_uid == Some(uids::RLE_LOSSLESS) {
-        return Err("RLE Lossless transfer syntax requires encapsulated PixelData".to_string());
+    if let Some(ts) = transfer_syntax_uid {
+        if !is_uncompressed_transfer_syntax(ts) {
+            return Err(format!(
+                "encapsulated transfer syntax '{ts}' requires encapsulated PixelData"
+            ));
+        }
     }
     if actual_bytes == 0 {
         return Err("MR image has empty PixelData".to_string());

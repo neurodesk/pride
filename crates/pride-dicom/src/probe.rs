@@ -1229,11 +1229,239 @@ mod tests {
             .write_to_file(bad_meta_dir.path().join("rle_short_fragments.dcm"))
             .unwrap();
         }
+        // Classic MR declaring JPEG Lossless transfer syntax with native 16-bit PixelData.
+        {
+            let mut obj = InMemDicomObject::new_empty();
+            obj.put_element(DataElement::new(
+                tags::SOP_CLASS_UID,
+                VR::UI,
+                CLASSIC_MR_IMAGE_STORAGE,
+            ));
+            obj.put_element(DataElement::new(
+                tags::SOP_INSTANCE_UID,
+                VR::UI,
+                "1.2.840.10008.88.10.12",
+            ));
+            obj.put_element(DataElement::new(
+                tags::SERIES_INSTANCE_UID,
+                VR::UI,
+                "1.2.840.10008.88.10",
+            ));
+            obj.put_element(DataElement::new(
+                tags::SAMPLES_PER_PIXEL,
+                VR::US,
+                PrimitiveValue::from(1_u16),
+            ));
+            obj.put_element(DataElement::new(
+                tags::ROWS,
+                VR::US,
+                PrimitiveValue::from(2_u16),
+            ));
+            obj.put_element(DataElement::new(
+                tags::COLUMNS,
+                VR::US,
+                PrimitiveValue::from(2_u16),
+            ));
+            obj.put_element(DataElement::new(
+                tags::BITS_ALLOCATED,
+                VR::US,
+                PrimitiveValue::from(16_u16),
+            ));
+            obj.put_element(DataElement::new(
+                tags::PIXEL_DATA,
+                VR::OW,
+                PrimitiveValue::U16(vec![1_u16; 4].into()),
+            ));
+            obj.with_meta(
+                FileMetaTableBuilder::new()
+                    .transfer_syntax(uids::JPEG_LOSSLESS_SV1)
+                    .media_storage_sop_class_uid(CLASSIC_MR_IMAGE_STORAGE)
+                    .media_storage_sop_instance_uid("1.2.840.10008.88.10.12"),
+            )
+            .unwrap()
+            .write_to_file(bad_meta_dir.path().join("jpeg_lossless_native.dcm"))
+            .unwrap();
+        }
+        // Two-frame RLE Enhanced MR with 2 fragments (starts [0, 72]) but invalid Basic Offset
+        // Table [0, 1] pointing inside the first fragment item tag.
+        {
+            use dicom::core::value::PixelFragmentSequence;
+            let mut obj = InMemDicomObject::new_empty();
+            obj.put_element(DataElement::new(
+                tags::SOP_CLASS_UID,
+                VR::UI,
+                ENHANCED_MR_IMAGE_STORAGE,
+            ));
+            obj.put_element(DataElement::new(
+                tags::SOP_INSTANCE_UID,
+                VR::UI,
+                "1.2.840.10008.88.10.13",
+            ));
+            obj.put_element(DataElement::new(
+                tags::SERIES_INSTANCE_UID,
+                VR::UI,
+                "1.2.840.10008.88.10",
+            ));
+            obj.put_element(DataElement::new(
+                tags::SAMPLES_PER_PIXEL,
+                VR::US,
+                PrimitiveValue::from(1_u16),
+            ));
+            obj.put_element(DataElement::new(
+                tags::ROWS,
+                VR::US,
+                PrimitiveValue::from(2_u16),
+            ));
+            obj.put_element(DataElement::new(
+                tags::COLUMNS,
+                VR::US,
+                PrimitiveValue::from(2_u16),
+            ));
+            obj.put_element(DataElement::new(
+                tags::BITS_ALLOCATED,
+                VR::US,
+                PrimitiveValue::from(16_u16),
+            ));
+            obj.put_element(DataElement::new(tags::NUMBER_OF_FRAMES, VR::IS, "2"));
+            obj.put_element(DataElement::new(
+                tags::SHARED_FUNCTIONAL_GROUPS_SEQUENCE,
+                VR::SQ,
+                DataSetSequence::from(vec![InMemDicomObject::new_empty()]),
+            ));
+            obj.put_element(DataElement::new(
+                tags::PER_FRAME_FUNCTIONAL_GROUPS_SEQUENCE,
+                VR::SQ,
+                DataSetSequence::from(vec![
+                    InMemDicomObject::new_empty(),
+                    InMemDicomObject::new_empty(),
+                ]),
+            ));
+            obj.put_element(DataElement::new(
+                tags::PIXEL_DATA,
+                VR::OB,
+                PixelFragmentSequence::new(
+                    vec![0_u32, 1_u32],
+                    vec![vec![0_u8; 64], vec![0_u8; 64]],
+                ),
+            ));
+            obj.with_meta(
+                FileMetaTableBuilder::new()
+                    .transfer_syntax(uids::RLE_LOSSLESS)
+                    .media_storage_sop_class_uid(ENHANCED_MR_IMAGE_STORAGE)
+                    .media_storage_sop_instance_uid("1.2.840.10008.88.10.13"),
+            )
+            .unwrap()
+            .write_to_file(bad_meta_dir.path().join("rle_bad_bot.dcm"))
+            .unwrap();
+        }
+        // Classic MR declaring NumberOfFrames=2 (DICOM PS3.3 §A.4.3 is single-frame only).
+        {
+            let mut obj = InMemDicomObject::new_empty();
+            obj.put_element(DataElement::new(
+                tags::SOP_CLASS_UID,
+                VR::UI,
+                CLASSIC_MR_IMAGE_STORAGE,
+            ));
+            obj.put_element(DataElement::new(
+                tags::SOP_INSTANCE_UID,
+                VR::UI,
+                "1.2.840.10008.88.10.14",
+            ));
+            obj.put_element(DataElement::new(
+                tags::SERIES_INSTANCE_UID,
+                VR::UI,
+                "1.2.840.10008.88.10",
+            ));
+            obj.put_element(DataElement::new(
+                tags::SAMPLES_PER_PIXEL,
+                VR::US,
+                PrimitiveValue::from(1_u16),
+            ));
+            obj.put_element(DataElement::new(
+                tags::ROWS,
+                VR::US,
+                PrimitiveValue::from(2_u16),
+            ));
+            obj.put_element(DataElement::new(
+                tags::COLUMNS,
+                VR::US,
+                PrimitiveValue::from(2_u16),
+            ));
+            obj.put_element(DataElement::new(
+                tags::BITS_ALLOCATED,
+                VR::US,
+                PrimitiveValue::from(16_u16),
+            ));
+            obj.put_element(DataElement::new(tags::NUMBER_OF_FRAMES, VR::IS, "2"));
+            obj.put_element(DataElement::new(
+                tags::PIXEL_DATA,
+                VR::OW,
+                PrimitiveValue::U16(vec![1_u16; 8].into()),
+            ));
+            obj.with_meta(
+                FileMetaTableBuilder::new()
+                    .transfer_syntax(uids::EXPLICIT_VR_LITTLE_ENDIAN)
+                    .media_storage_sop_class_uid(CLASSIC_MR_IMAGE_STORAGE)
+                    .media_storage_sop_instance_uid("1.2.840.10008.88.10.14"),
+            )
+            .unwrap()
+            .write_to_file(bad_meta_dir.path().join("classic_two_frames.dcm"))
+            .unwrap();
+        }
+        // Classic MR with Rows encoded as VR::LO instead of VR::US.
+        {
+            let mut obj = InMemDicomObject::new_empty();
+            obj.put_element(DataElement::new(
+                tags::SOP_CLASS_UID,
+                VR::UI,
+                CLASSIC_MR_IMAGE_STORAGE,
+            ));
+            obj.put_element(DataElement::new(
+                tags::SOP_INSTANCE_UID,
+                VR::UI,
+                "1.2.840.10008.88.10.15",
+            ));
+            obj.put_element(DataElement::new(
+                tags::SERIES_INSTANCE_UID,
+                VR::UI,
+                "1.2.840.10008.88.10",
+            ));
+            obj.put_element(DataElement::new(
+                tags::SAMPLES_PER_PIXEL,
+                VR::US,
+                PrimitiveValue::from(1_u16),
+            ));
+            obj.put_element(DataElement::new(tags::ROWS, VR::LO, "2"));
+            obj.put_element(DataElement::new(
+                tags::COLUMNS,
+                VR::US,
+                PrimitiveValue::from(2_u16),
+            ));
+            obj.put_element(DataElement::new(
+                tags::BITS_ALLOCATED,
+                VR::US,
+                PrimitiveValue::from(16_u16),
+            ));
+            obj.put_element(DataElement::new(
+                tags::PIXEL_DATA,
+                VR::OW,
+                PrimitiveValue::U16(vec![1_u16; 4].into()),
+            ));
+            obj.with_meta(
+                FileMetaTableBuilder::new()
+                    .transfer_syntax(uids::EXPLICIT_VR_LITTLE_ENDIAN)
+                    .media_storage_sop_class_uid(CLASSIC_MR_IMAGE_STORAGE)
+                    .media_storage_sop_instance_uid("1.2.840.10008.88.10.15"),
+            )
+            .unwrap()
+            .write_to_file(bad_meta_dir.path().join("rows_lo_vr.dcm"))
+            .unwrap();
+        }
 
         let (bad_meta_cat, bad_meta_report) = probe_directory(bad_meta_dir.path(), false).unwrap();
         assert!(bad_meta_cat.unreadable_files.is_empty());
-        assert_eq!(bad_meta_cat.malformed_mr_files.len(), 11);
-        assert_eq!(bad_meta_report.malformed_mr_file_count, 11);
+        assert_eq!(bad_meta_cat.malformed_mr_files.len(), 15);
+        assert_eq!(bad_meta_report.malformed_mr_file_count, 15);
         assert!(bad_meta_report.series.is_empty());
         let reasons: std::collections::BTreeMap<String, String> = bad_meta_cat
             .malformed_mr_files
@@ -1245,53 +1473,69 @@ mod tests {
                 )
             })
             .collect();
-        assert!(reasons["meta_mr_ds_ct.dcm"].contains("MediaStorageSOPClassUID"));
-        assert!(reasons["meta_ct_ds_mr.dcm"].contains("MediaStorageSOPClassUID"));
-        assert!(
-            reasons["missing_meta_sop.dcm"].contains("missing MediaStorageSOPInstanceUID"),
-            "unexpected missing_meta_sop reason: {}",
-            reasons["missing_meta_sop.dcm"]
+        assert_eq!(
+            reasons["meta_mr_ds_ct.dcm"],
+            format!(
+                "MediaStorageSOPClassUID '{CLASSIC_MR_IMAGE_STORAGE}' disagrees with dataset SOPClassUID '{ct_class}'"
+            )
         );
-        assert!(
-            reasons["empty_pixels.dcm"].contains("has empty PixelData"),
-            "unexpected empty_pixels reason: {}",
-            reasons["empty_pixels.dcm"]
+        assert_eq!(
+            reasons["meta_ct_ds_mr.dcm"],
+            format!(
+                "MediaStorageSOPClassUID '{ct_class}' disagrees with dataset SOPClassUID '{CLASSIC_MR_IMAGE_STORAGE}'"
+            )
         );
-        assert!(
-            reasons["text_pixels.dcm"].contains("invalid VR LO"),
-            "unexpected text_pixels reason: {}",
-            reasons["text_pixels.dcm"]
+        assert_eq!(
+            reasons["missing_meta_sop.dcm"],
+            "Part 10 MR file is missing MediaStorageSOPInstanceUID"
         );
-        assert!(
-            reasons["truncated_pixels.dcm"].contains("truncated native PixelData"),
-            "unexpected truncated_pixels reason: {}",
-            reasons["truncated_pixels.dcm"]
+        assert_eq!(reasons["empty_pixels.dcm"], "MR image has empty PixelData");
+        assert_eq!(
+            reasons["text_pixels.dcm"],
+            "MR image PixelData has invalid VR LO (expected OB, OW, or UN)"
         );
-        assert!(
-            reasons["missing_rows.dcm"].contains("missing required Rows"),
-            "unexpected missing_rows reason: {}",
-            reasons["missing_rows.dcm"]
+        assert_eq!(
+            reasons["truncated_pixels.dcm"],
+            "MR image has truncated native PixelData (2 bytes < 8 bytes expected for 2x2x1 @ 16-bit)"
         );
-        assert!(
-            reasons["missing_bits.dcm"].contains("missing required BitsAllocated"),
-            "unexpected missing_bits reason: {}",
-            reasons["missing_bits.dcm"]
+        assert_eq!(
+            reasons["missing_rows.dcm"],
+            "MR image is missing required Rows"
         );
-        assert!(
-            reasons["multivalue_rows.dcm"].contains("Rows must be single-valued"),
-            "unexpected multivalue_rows reason: {}",
-            reasons["multivalue_rows.dcm"]
+        assert_eq!(
+            reasons["missing_bits.dcm"],
+            "MR image is missing required BitsAllocated"
         );
-        assert!(
-            reasons["classic_8bit.dcm"].contains("Classic MR image requires BitsAllocated=16"),
-            "unexpected classic_8bit reason: {}",
-            reasons["classic_8bit.dcm"]
+        assert_eq!(
+            reasons["multivalue_rows.dcm"],
+            "MR image Rows must be single-valued (got 2 values)"
         );
-        assert!(
-            reasons["rle_short_fragments.dcm"]
-                .contains("RLE-encapsulated MR image requires one fragment per frame"),
-            "unexpected rle_short_fragments reason: {}",
-            reasons["rle_short_fragments.dcm"]
+        assert_eq!(
+            reasons["classic_8bit.dcm"],
+            "Classic MR image requires BitsAllocated=16 (got 8)"
+        );
+        assert_eq!(
+            reasons["rle_short_fragments.dcm"],
+            "RLE-encapsulated MR image requires one fragment per frame (got 1 fragment(s) for 2 declared frame(s))"
+        );
+        assert_eq!(
+            reasons["jpeg_lossless_native.dcm"],
+            format!(
+                "encapsulated transfer syntax '{}' requires encapsulated PixelData",
+                uids::JPEG_LOSSLESS_SV1
+            )
+        );
+        assert_eq!(
+            reasons["rle_bad_bot.dcm"],
+            "encapsulated MR image Basic Offset Table entry 1 (offset 1) does not match fragment 1 boundary (72)"
+        );
+        assert_eq!(
+            reasons["classic_two_frames.dcm"],
+            "Classic MR image must be single-frame (got NumberOfFrames=2)"
+        );
+        assert_eq!(
+            reasons["rows_lo_vr.dcm"],
+            "MR image Rows has invalid VR LO (expected US)"
         );
 
         // 5. Symlinked root directory must be refused by DicomCatalog::scan (with or without
