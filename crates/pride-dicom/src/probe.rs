@@ -4270,11 +4270,217 @@ mod tests {
             .write_to_file(bad_meta_dir.path().join("jpeg_eot_nonzero_tail_pad.dcm"))
             .unwrap();
         }
+        // Individual missing Type 1 pixel-layout tags (HighBit, PixelRepresentation,
+        // PhotometricInterpretation) for both Classic MR and Enhanced MR.
+        for (idx, (sop_class, filename, omit_tag)) in [
+            (
+                CLASSIC_MR_IMAGE_STORAGE,
+                "classic_missing_high_bit.dcm",
+                tags::HIGH_BIT,
+            ),
+            (
+                CLASSIC_MR_IMAGE_STORAGE,
+                "classic_missing_pixel_rep.dcm",
+                tags::PIXEL_REPRESENTATION,
+            ),
+            (
+                CLASSIC_MR_IMAGE_STORAGE,
+                "classic_missing_photometric.dcm",
+                tags::PHOTOMETRIC_INTERPRETATION,
+            ),
+            (
+                ENHANCED_MR_IMAGE_STORAGE,
+                "enhanced_missing_high_bit.dcm",
+                tags::HIGH_BIT,
+            ),
+            (
+                ENHANCED_MR_IMAGE_STORAGE,
+                "enhanced_missing_pixel_rep.dcm",
+                tags::PIXEL_REPRESENTATION,
+            ),
+            (
+                ENHANCED_MR_IMAGE_STORAGE,
+                "enhanced_missing_photometric.dcm",
+                tags::PHOTOMETRIC_INTERPRETATION,
+            ),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let sop = format!("1.2.840.10008.88.10.{}", 50 + idx);
+            let mut obj = InMemDicomObject::new_empty();
+            obj.put_element(DataElement::new(tags::SOP_CLASS_UID, VR::UI, sop_class));
+            obj.put_element(DataElement::new(
+                tags::SOP_INSTANCE_UID,
+                VR::UI,
+                sop.as_str(),
+            ));
+            obj.put_element(DataElement::new(
+                tags::SERIES_INSTANCE_UID,
+                VR::UI,
+                "1.2.840.10008.88.10",
+            ));
+            obj.put_element(DataElement::new(
+                tags::SAMPLES_PER_PIXEL,
+                VR::US,
+                PrimitiveValue::from(1_u16),
+            ));
+            obj.put_element(DataElement::new(
+                tags::ROWS,
+                VR::US,
+                PrimitiveValue::from(2_u16),
+            ));
+            obj.put_element(DataElement::new(
+                tags::COLUMNS,
+                VR::US,
+                PrimitiveValue::from(2_u16),
+            ));
+            obj.put_element(DataElement::new(
+                tags::BITS_ALLOCATED,
+                VR::US,
+                PrimitiveValue::from(16_u16),
+            ));
+            obj.put_element(DataElement::new(
+                tags::BITS_STORED,
+                VR::US,
+                PrimitiveValue::from(16_u16),
+            ));
+            if omit_tag != tags::HIGH_BIT {
+                obj.put_element(DataElement::new(
+                    tags::HIGH_BIT,
+                    VR::US,
+                    PrimitiveValue::from(15_u16),
+                ));
+            }
+            if omit_tag != tags::PIXEL_REPRESENTATION {
+                obj.put_element(DataElement::new(
+                    tags::PIXEL_REPRESENTATION,
+                    VR::US,
+                    PrimitiveValue::from(0_u16),
+                ));
+            }
+            if omit_tag != tags::PHOTOMETRIC_INTERPRETATION {
+                obj.put_element(DataElement::new(
+                    tags::PHOTOMETRIC_INTERPRETATION,
+                    VR::CS,
+                    "MONOCHROME2",
+                ));
+            }
+            if sop_class == ENHANCED_MR_IMAGE_STORAGE {
+                obj.put_element(DataElement::new(tags::NUMBER_OF_FRAMES, VR::IS, "1"));
+                obj.put_element(DataElement::new(
+                    tags::SHARED_FUNCTIONAL_GROUPS_SEQUENCE,
+                    VR::SQ,
+                    DataSetSequence::from(vec![InMemDicomObject::new_empty()]),
+                ));
+                obj.put_element(DataElement::new(
+                    tags::PER_FRAME_FUNCTIONAL_GROUPS_SEQUENCE,
+                    VR::SQ,
+                    DataSetSequence::from(vec![InMemDicomObject::new_empty()]),
+                ));
+            }
+            obj.put_element(DataElement::new(
+                tags::PIXEL_DATA,
+                VR::OW,
+                PrimitiveValue::U16(vec![1_u16; 4].into()),
+            ));
+            obj.with_meta(
+                FileMetaTableBuilder::new()
+                    .transfer_syntax(uids::EXPLICIT_VR_LITTLE_ENDIAN)
+                    .media_storage_sop_class_uid(sop_class)
+                    .media_storage_sop_instance_uid(sop),
+            )
+            .unwrap()
+            .write_to_file(bad_meta_dir.path().join(filename))
+            .unwrap();
+        }
+        // Classic MR with MONOCHROME1 and leading-space CS PresentationLUTShape " IDENTITY".
+        {
+            let mut obj = InMemDicomObject::new_empty();
+            obj.put_element(DataElement::new(
+                tags::SOP_CLASS_UID,
+                VR::UI,
+                CLASSIC_MR_IMAGE_STORAGE,
+            ));
+            obj.put_element(DataElement::new(
+                tags::SOP_INSTANCE_UID,
+                VR::UI,
+                "1.2.840.10008.88.10.56",
+            ));
+            obj.put_element(DataElement::new(
+                tags::SERIES_INSTANCE_UID,
+                VR::UI,
+                "1.2.840.10008.88.10",
+            ));
+            obj.put_element(DataElement::new(
+                tags::SAMPLES_PER_PIXEL,
+                VR::US,
+                PrimitiveValue::from(1_u16),
+            ));
+            obj.put_element(DataElement::new(
+                tags::PHOTOMETRIC_INTERPRETATION,
+                VR::CS,
+                "MONOCHROME1",
+            ));
+            obj.put_element(DataElement::new(
+                tags::PRESENTATION_LUT_SHAPE,
+                VR::CS,
+                " IDENTITY",
+            ));
+            obj.put_element(DataElement::new(
+                tags::ROWS,
+                VR::US,
+                PrimitiveValue::from(2_u16),
+            ));
+            obj.put_element(DataElement::new(
+                tags::COLUMNS,
+                VR::US,
+                PrimitiveValue::from(2_u16),
+            ));
+            obj.put_element(DataElement::new(
+                tags::BITS_ALLOCATED,
+                VR::US,
+                PrimitiveValue::from(16_u16),
+            ));
+            obj.put_element(DataElement::new(
+                tags::BITS_STORED,
+                VR::US,
+                PrimitiveValue::from(16_u16),
+            ));
+            obj.put_element(DataElement::new(
+                tags::HIGH_BIT,
+                VR::US,
+                PrimitiveValue::from(15_u16),
+            ));
+            obj.put_element(DataElement::new(
+                tags::PIXEL_REPRESENTATION,
+                VR::US,
+                PrimitiveValue::from(0_u16),
+            ));
+            obj.put_element(DataElement::new(
+                tags::PIXEL_DATA,
+                VR::OW,
+                PrimitiveValue::U16(vec![1_u16; 4].into()),
+            ));
+            obj.with_meta(
+                FileMetaTableBuilder::new()
+                    .transfer_syntax(uids::EXPLICIT_VR_LITTLE_ENDIAN)
+                    .media_storage_sop_class_uid(CLASSIC_MR_IMAGE_STORAGE)
+                    .media_storage_sop_instance_uid("1.2.840.10008.88.10.56"),
+            )
+            .unwrap()
+            .write_to_file(
+                bad_meta_dir
+                    .path()
+                    .join("classic_leading_space_identity_lut.dcm"),
+            )
+            .unwrap();
+        }
 
         let (bad_meta_cat, bad_meta_report) = probe_directory(bad_meta_dir.path(), false).unwrap();
         assert!(bad_meta_cat.unreadable_files.is_empty());
-        assert_eq!(bad_meta_cat.malformed_mr_files.len(), 49);
-        assert_eq!(bad_meta_report.malformed_mr_file_count, 49);
+        assert_eq!(bad_meta_cat.malformed_mr_files.len(), 56);
+        assert_eq!(bad_meta_report.malformed_mr_file_count, 56);
         assert!(bad_meta_report.series.is_empty());
         let reasons: std::collections::BTreeMap<String, String> = bad_meta_cat
             .malformed_mr_files
@@ -4494,6 +4700,34 @@ mod tests {
         assert_eq!(
             reasons["jpeg_eot_nonzero_tail_pad.dcm"],
             "encapsulated MR image ExtendedOffsetTableLengths entry 0 (333) does not match fragment 0 length (334)"
+        );
+        assert_eq!(
+            reasons["classic_missing_high_bit.dcm"],
+            "MR image is missing required HighBit"
+        );
+        assert_eq!(
+            reasons["classic_missing_pixel_rep.dcm"],
+            "MR image is missing required PixelRepresentation"
+        );
+        assert_eq!(
+            reasons["classic_missing_photometric.dcm"],
+            "MR image is missing required PhotometricInterpretation"
+        );
+        assert_eq!(
+            reasons["enhanced_missing_high_bit.dcm"],
+            "MR image is missing required HighBit"
+        );
+        assert_eq!(
+            reasons["enhanced_missing_pixel_rep.dcm"],
+            "MR image is missing required PixelRepresentation"
+        );
+        assert_eq!(
+            reasons["enhanced_missing_photometric.dcm"],
+            "MR image is missing required PhotometricInterpretation"
+        );
+        assert_eq!(
+            reasons["classic_leading_space_identity_lut.dcm"],
+            "MR image PresentationLUTShape 'IDENTITY' conflicts with PhotometricInterpretation 'MONOCHROME1'"
         );
 
         // 5. Symlinked root directory must be refused by DicomCatalog::scan (with or without

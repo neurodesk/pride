@@ -1962,32 +1962,55 @@ mod tests {
             "https://example.invalid/pixels",
         );
         put_str(&mut obj, tags::PRESENTATION_LUT_SHAPE, VR::CS, "IDENTITY");
-        put_u16(&mut obj, Tag(0x6000, 0x0010), 2);
-        put_u16(&mut obj, Tag(0x6000, 0x0011), 2);
-        put_str(&mut obj, Tag(0x6000, 0x0040), VR::CS, "G");
-        obj.put_element(DataElement::new(
-            Tag(0x6000, 0x0050),
-            VR::SS,
-            PrimitiveValue::I16(vec![1_i16, 1].into()),
-        ));
-        obj.put_element(DataElement::new(
-            Tag(0x6000, 0x3000),
-            VR::OB,
-            PrimitiveValue::U8(vec![0xFF, 0x00].into()),
-        ));
-        put_u16(&mut obj, Tag(0x6002, 0x0010), 2);
+        for group in (0x6000_u16..=0x601E_u16).step_by(2) {
+            put_u16(&mut obj, Tag(group, 0x0010), 2);
+            put_u16(&mut obj, Tag(group, 0x0011), 2);
+            put_str(&mut obj, Tag(group, 0x0040), VR::CS, "G");
+            obj.put_element(DataElement::new(
+                Tag(group, 0x0050),
+                VR::SS,
+                PrimitiveValue::I16(vec![1_i16, 1].into()),
+            ));
+            obj.put_element(DataElement::new(
+                Tag(group, 0x3000),
+                VR::OB,
+                PrimitiveValue::U8(vec![0xFF, 0x00].into()),
+            ));
+        }
+        // Odd private group 0x6001 and standard PatientID must be preserved.
+        put_str(&mut obj, Tag(0x6001, 0x0010), VR::LO, "ODD_PRIVATE_CREATOR");
         put_str(&mut obj, tags::PATIENT_ID, VR::LO, "KEEP_ME");
 
         strip_stale_source_tags(&mut obj);
 
         assert!(obj.element(tags::PIXEL_DATA_PROVIDER_URL).is_err());
         assert!(obj.element(tags::PRESENTATION_LUT_SHAPE).is_err());
-        assert!(obj.element(Tag(0x6000, 0x0010)).is_err());
-        assert!(obj.element(Tag(0x6000, 0x0011)).is_err());
-        assert!(obj.element(Tag(0x6000, 0x0040)).is_err());
-        assert!(obj.element(Tag(0x6000, 0x0050)).is_err());
-        assert!(obj.element(Tag(0x6000, 0x3000)).is_err());
-        assert!(obj.element(Tag(0x6002, 0x0010)).is_err());
+        for group in (0x6000_u16..=0x601E_u16).step_by(2) {
+            assert!(
+                obj.element(Tag(group, 0x0010)).is_err(),
+                "overlay group {group:#06X} (0010) must be stripped"
+            );
+            assert!(
+                obj.element(Tag(group, 0x0011)).is_err(),
+                "overlay group {group:#06X} (0011) must be stripped"
+            );
+            assert!(
+                obj.element(Tag(group, 0x0040)).is_err(),
+                "overlay group {group:#06X} (0040) must be stripped"
+            );
+            assert!(
+                obj.element(Tag(group, 0x0050)).is_err(),
+                "overlay group {group:#06X} (0050) must be stripped"
+            );
+            assert!(
+                obj.element(Tag(group, 0x3000)).is_err(),
+                "overlay group {group:#06X} (3000) must be stripped"
+            );
+        }
+        assert_eq!(
+            read_trimmed_str(&obj, Tag(0x6001, 0x0010)).as_deref(),
+            Some("ODD_PRIVATE_CREATOR")
+        );
         assert_eq!(
             read_trimmed_str(&obj, tags::PATIENT_ID).as_deref(),
             Some("KEEP_ME")
