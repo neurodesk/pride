@@ -49,9 +49,11 @@ $ZipFull = if ($Zip) { Resolve-PSProviderPath $Zip } else { $null }
 $VcRuntimeDirFull = if ($VcRuntimeDir) { Resolve-PSProviderPath $VcRuntimeDir } else { $null }
 $VcRuntimeChecksumsFull = if ($VcRuntimeChecksums) { Resolve-PSProviderPath $VcRuntimeChecksums } else { $null }
 
+Assert-NoReparsePointInPath $RunnerExeFull 'runner executable'
 if (-not (Test-Path -LiteralPath $RunnerExeFull -PathType Leaf)) {
     throw "Runner executable not found: $RunnerExe (run: cargo build --release --locked)"
 }
+Assert-NoReparsePointInPath $ManifestPathFull 'app manifest'
 if (-not (Test-Path -LiteralPath $ManifestPathFull -PathType Leaf)) {
     throw "App manifest not found: $ManifestPathFull"
 }
@@ -59,8 +61,15 @@ $XmlFiles = @(Get-ChildItem -LiteralPath $AppDirFull -Filter '*.xml')
 if ($XmlFiles.Count -ne 1) {
     throw "Expected exactly one PRIDE XML file in $AppDirFull; found $($XmlFiles.Count)"
 }
+Assert-NoReparsePointInPath $XmlFiles[0].FullName 'PRIDE XML'
+Assert-NoReparsePointInPath $PerlLaunchFull 'Perl launcher'
+Assert-NoReparsePointInPath $LicenseFull 'license file'
+Assert-NoReparsePointInPath $NoticesFull 'third-party notices'
 if (-not (Test-Path -LiteralPath $NoticesFull -PathType Leaf)) {
     throw "Required third-party notices file not found: $NoticesFull"
+}
+if ($ZipFull) {
+    Assert-NoReparsePointInPath $ZipFull 'zip archive'
 }
 
 if ((Test-Path -LiteralPath $OutDirFull) -and -not $Force) {
@@ -197,6 +206,10 @@ try {
     & (Join-Path $PackageDir 'pride-runner.exe') self-check --manifest (Join-Path $PackageDir 'app.toml')
     if ($LASTEXITCODE -ne 0) { throw "Staged bundle failed self-check" }
 
+    # Re-verify staging root itself (and ancestors) as well as every descendant item.
+    Assert-NoReparsePointInPath $StageDir 'staging directory'
+    Assert-NoReparsePointInPath $PackageDir 'staged package directory'
+
     $Commit = (git rev-parse HEAD 2>$null)
     $Root = (Resolve-Path -LiteralPath $StageDir).Path
     $RootWithSep = $Root.TrimEnd('\', '/') + [IO.Path]::DirectorySeparatorChar
@@ -247,28 +260,54 @@ try {
 
     Set-Content -LiteralPath (Join-Path $StageDir 'BUNDLE-MANIFEST.txt') -Value $Lines -Encoding UTF8
 
-    # Publish atomically with rollback: enforce overwrite authorization at publication time and
-    # preserve any existing output directory if replacing it fails.
+    # Publish with exact-destination OS renames ([IO.Directory]::Move never nests into an existing
+    # target) and without deleting concurrent writes or losing a previously verified bundle.
+    Assert-NoReparsePointInPath $OutDirFull 'output directory'
     $BackedUp = $false
     if (Test-Path -LiteralPath $OutDirFull) {
         if (-not $Force) {
-            $ExistingAtPublish = @(Get-ChildItem -LiteralPath $OutDirFull -Force)
-            if ($ExistingAtPublish.Count -gt 0) {
+            if (-not (Test-Path -LiteralPath $OutDirFull -PathType Container)) {
+                throw "Output path '$OutDir' already exists; pass -Force to replace it"
+            }
+            # Non-recursive delete fails atomically in the OS if any concurrent file exists.
+            try {
+                [IO.Directory]::Delete($OutDirFull, $false)
+            }
+            catch {
                 throw "Output directory '$OutDir' is not empty; pass -Force to replace it"
             }
         }
-        Move-Item -LiteralPath $OutDirFull -Destination $BackupDir
-        $BackedUp = $true
+        else {
+            if (Test-Path -LiteralPath $OutDirFull -PathType Container) {
+                [IO.Directory]::Move($OutDirFull, $BackupDir)
+            }
+            else {
+                [IO.File]::Move($OutDirFull, $BackupDir)
+            }
+            $BackedUp = $true
+        }
     }
+
     try {
-        Move-Item -LiteralPath $StageDir -Destination $OutDirFull
+        [IO.Directory]::Move($StageDir, $OutDirFull)
     }
     catch {
-        if ($BackedUp -and (Test-Path -LiteralPath $BackupDir) -and -not (Test-Path -LiteralPath $OutDirFull)) {
-            Move-Item -LiteralPath $BackupDir -Destination $OutDirFull
+        $PublishError = $_
+        if ($BackedUp -and (Test-Path -LiteralPath $BackupDir)) {
+            if (-not (Test-Path -LiteralPath $OutDirFull)) {
+                if (Test-Path -LiteralPath $BackupDir -PathType Container) {
+                    [IO.Directory]::Move($BackupDir, $OutDirFull)
+                }
+                else {
+                    [IO.File]::Move($BackupDir, $OutDirFull)
+                }
+                throw $PublishError
+            }
+            throw "Failed to publish staged bundle to '$OutDirFull' due to a destination conflict; previous bundle preserved at '$BackupDir': $($PublishError.Exception.Message)"
         }
-        throw
+        throw $PublishError
     }
+
     if ($BackedUp -and (Test-Path -LiteralPath $BackupDir)) {
         Remove-Item -LiteralPath $BackupDir -Recurse -Force
     }
@@ -280,6 +319,10 @@ finally {
 }
 
 if ($ZipFull) {
+    Assert-NoReparsePointInPath $ZipFull 'zip archive'
+    $ZipParent = Split-Path -Parent $ZipFull
+    if ([string]::IsNullOrEmpty($ZipParent)) { $ZipParent = Resolve-PSProviderPath '.' }
+    Assert-NoReparsePointInPath $ZipParent 'zip parent directory'
     if (Test-Path -LiteralPath $ZipFull) {
         if (-not $Force) {
             throw "Zip archive '$Zip' already exists; pass -Force to overwrite it"

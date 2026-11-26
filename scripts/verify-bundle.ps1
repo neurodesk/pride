@@ -110,18 +110,34 @@ $VcRuntimeDllNames = @(
     'msvcp140_atomic_wait.dll', 'msvcp140_codecvt_ids.dll',
     'vcruntime140.dll', 'vcruntime140_1.dll', 'concrt140.dll'
 )
-$BundledVcDlls = @($ActualFiles | Where-Object { $VcRuntimeDllNames -contains $_.Name.ToLowerInvariant() })
-$BundledVcNotice = @($ActualFiles | Where-Object { $_.Name -ieq 'VC_REDIST_NOTICE.txt' })
-if ($BundledVcDlls.Count -gt 0 -or $BundledVcNotice.Count -gt 0) {
-    foreach ($RequiredDll in $VcRuntimeDllNames) {
-        $MatchedDll = @($ActualFiles | Where-Object { $_.Name -ieq $RequiredDll -and $_.Length -gt 0 })
-        if ($MatchedDll.Count -eq 0) {
-            throw "Incomplete Visual C++ runtime bundle: missing or empty $RequiredDll"
+$RunnerFiles = @($ActualFiles | Where-Object { $_.Name -ieq 'pride-runner.exe' })
+if ($RunnerFiles.Count -ne 1) {
+    throw "Expected exactly one pride-runner.exe in bundle; found $($RunnerFiles.Count)"
+}
+$PackageDir = $RunnerFiles[0].DirectoryName
+
+$BundledVcFiles = @($ActualFiles | Where-Object {
+    $VcRuntimeDllNames -contains $_.Name.ToLowerInvariant() -or $_.Name -ieq 'VC_REDIST_NOTICE.txt'
+})
+if ($BundledVcFiles.Count -gt 0) {
+    foreach ($VcFile in $BundledVcFiles) {
+        if ($VcFile.DirectoryName -ine $PackageDir) {
+            throw "Visual C++ runtime file '$($VcFile.Name)' must reside in the package directory ($PackageDir), not $($VcFile.DirectoryName)"
         }
     }
-    $VcNotice = @($ActualFiles | Where-Object { $_.Name -ieq 'VC_REDIST_NOTICE.txt' -and $_.Length -gt 0 })
+    foreach ($RequiredDll in $VcRuntimeDllNames) {
+        $MatchedDll = @($ActualFiles | Where-Object {
+            $_.DirectoryName -ieq $PackageDir -and $_.Name -ieq $RequiredDll -and $_.Length -gt 0
+        })
+        if ($MatchedDll.Count -eq 0) {
+            throw "Incomplete Visual C++ runtime bundle: missing or empty $RequiredDll in $PackageDir"
+        }
+    }
+    $VcNotice = @($ActualFiles | Where-Object {
+        $_.DirectoryName -ieq $PackageDir -and $_.Name -ieq 'VC_REDIST_NOTICE.txt' -and $_.Length -gt 0
+    })
     if ($VcNotice.Count -eq 0) {
-        throw "Bundled Visual C++ runtime DLLs require non-empty VC_REDIST_NOTICE.txt"
+        throw "Bundled Visual C++ runtime DLLs require non-empty VC_REDIST_NOTICE.txt in $PackageDir"
     }
 }
 
