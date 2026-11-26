@@ -475,10 +475,18 @@ fn enrich_private_log_error(
     err: pride_core::PrideError,
     private_log_path: &Path,
 ) -> pride_core::PrideError {
+    use std::io::Read;
+
+    const MAX_INLINE_LOG_BYTES: u64 = 4096;
+
     match err {
         pride_core::PrideError::ProcessFailed { program, detail } => {
-            let captured = fs::read_to_string(private_log_path).unwrap_or_default();
-            let trimmed = captured.trim();
+            let mut raw = Vec::new();
+            if let Ok(file) = fs::File::open(private_log_path) {
+                let _ = file.take(MAX_INLINE_LOG_BYTES).read_to_end(&mut raw);
+            }
+            let decoded = String::from_utf8_lossy(&raw);
+            let trimmed = decoded.trim();
             let full_detail = if trimmed.is_empty() {
                 detail
             } else {
@@ -515,8 +523,11 @@ const ROOTLESS_SYSTEM_ANCESTOR_PATHS: &[&str] = &[
     "/tmp",
     "/var",
     "/var/tmp",
+    "/var/run",
+    "/var/run/user",
     "/home",
     "/run",
+    "/run/user",
     "/private",
     "/private/tmp",
     "/private/var",
@@ -721,7 +732,27 @@ where
         let private_log_path = exec_dir.path().join("self-check.log");
         let target_log = explicit_log.unwrap_or(private_log_path.as_path());
 
-        match runner(&immutable_copy, args, target_log) {
+        // On multi-threaded Linux processes, a concurrent sibling thread's fork/exec can briefly
+        // hold an inherited O_CLOEXEC write fd to our just-written executable, causing transient
+        // ETXTBSY before the sibling completes execve. Retry ETXTBSY briefly on the same path.
+        const ETXTBSY_RETRY_DELAYS_MS: &[u64] = &[5, 10, 20, 40, 80];
+        let mut etxtbsy_attempt = 0usize;
+        let run_outcome = loop {
+            match runner(&immutable_copy, args, target_log) {
+                Err(pride_core::PrideError::ProcessStart { ref source, .. })
+                    if source.kind() == std::io::ErrorKind::ExecutableFileBusy
+                        && etxtbsy_attempt < ETXTBSY_RETRY_DELAYS_MS.len() =>
+                {
+                    std::thread::sleep(std::time::Duration::from_millis(
+                        ETXTBSY_RETRY_DELAYS_MS[etxtbsy_attempt],
+                    ));
+                    etxtbsy_attempt += 1;
+                }
+                outcome => break outcome,
+            }
+        };
+
+        match run_outcome {
             Ok(()) => return Ok(()),
             // Only retry another trusted staging parent when exec itself was rejected with EACCES
             // (e.g. a `noexec` temporary mount). Once a child starts (ProcessFailed) or any other
@@ -1016,6 +1047,24 @@ mod tests {
             65534,
             1000
         ));
+        assert!(is_trusted_ancestor_owner(
+            Path::new("/run/user"),
+            65534,
+            65534,
+            1000
+        ));
+        assert!(is_trusted_ancestor_owner(
+            Path::new("/run/user/1000"),
+            1000,
+            65534,
+            1000
+        ));
+        assert!(!is_trusted_ancestor_owner(
+            Path::new("/run/user/1001"),
+            65534,
+            65534,
+            1000
+        ));
         assert!(!is_trusted_ancestor_owner(
             Path::new("/tmp/other_host_user"),
             65534,
@@ -1028,6 +1077,19 @@ mod tests {
             65534,
             1000
         ));
+
+        // Non-UTF-8 bytes in a private default log must be decoded lossily instead of dropped.
+        let log_temp = tempfile::tempdir().unwrap();
+        let bad_utf8_log = log_temp.path().join("bad.log");
+        fs::write(&bad_utf8_log, b"fatal error \xFF\xFE occurred\n").unwrap();
+        let enriched = enrich_private_log_error(
+            pride_core::PrideError::ProcessFailed {
+                program: "check".to_string(),
+                detail: "exited with 1".to_string(),
+            },
+            &bad_utf8_log,
+        );
+        assert!(enriched.to_string().contains("fatal error"));
 
         // An executable named `self-check.log` must never collide with the default private log.
         let temp = tempfile::tempdir().unwrap();

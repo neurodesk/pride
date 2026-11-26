@@ -687,6 +687,12 @@ struct OtherPatientIdItem {
     type_of_patient_id: Option<String>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+struct ReferencedPatientItem {
+    referenced_sop_class_uid: Option<String>,
+    referenced_sop_instance_uid: Option<String>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct PatientIdentity {
     patient_id: Option<String>,
@@ -695,8 +701,10 @@ struct PatientIdentity {
     other_patient_ids: Vec<String>,
     other_patient_ids_seq: Vec<OtherPatientIdItem>,
     other_patient_names: Vec<String>,
+    referenced_patient_seq: Vec<ReferencedPatientItem>,
     patient_name: Option<String>,
     patient_birth_date: Option<String>,
+    patient_birth_time: Option<String>,
     patient_sex: Option<String>,
 }
 
@@ -844,6 +852,37 @@ fn extract_multi_trimmed_str(object: &InMemDicomObject, tag: Tag) -> Vec<String>
     out
 }
 
+fn extract_referenced_patient_seq(object: &InMemDicomObject) -> Vec<ReferencedPatientItem> {
+    let Ok(element) = object.element(tags::REFERENCED_PATIENT_SEQUENCE) else {
+        return Vec::new();
+    };
+    let Some(items) = element.items() else {
+        return Vec::new();
+    };
+    let mut out: Vec<ReferencedPatientItem> = items
+        .iter()
+        .filter_map(|item| {
+            let entry = ReferencedPatientItem {
+                referenced_sop_class_uid: read_trimmed_str(item, tags::REFERENCED_SOP_CLASS_UID),
+                referenced_sop_instance_uid: read_trimmed_str(
+                    item,
+                    tags::REFERENCED_SOP_INSTANCE_UID,
+                ),
+            };
+            if entry.referenced_sop_class_uid.is_none()
+                && entry.referenced_sop_instance_uid.is_none()
+            {
+                None
+            } else {
+                Some(entry)
+            }
+        })
+        .collect();
+    out.sort();
+    out.dedup();
+    out
+}
+
 fn extract_patient_identity(object: &InMemDicomObject) -> PatientIdentity {
     let mut other_patient_names: Vec<String> = read_trimmed_str(object, tags::OTHER_PATIENT_NAMES)
         .map(|raw| {
@@ -862,9 +901,11 @@ fn extract_patient_identity(object: &InMemDicomObject) -> PatientIdentity {
         other_patient_ids: extract_multi_trimmed_str(object, OTHER_PATIENT_IDS_TAG),
         other_patient_ids_seq: extract_other_patient_ids_seq(object),
         other_patient_names,
+        referenced_patient_seq: extract_referenced_patient_seq(object),
         patient_name: read_trimmed_str(object, tags::PATIENT_NAME)
             .and_then(|raw| normalize_person_name(&raw)),
         patient_birth_date: read_trimmed_str(object, tags::PATIENT_BIRTH_DATE),
+        patient_birth_time: read_trimmed_str(object, tags::PATIENT_BIRTH_TIME),
         patient_sex: read_trimmed_str(object, tags::PATIENT_SEX),
     }
 }
@@ -1288,6 +1329,41 @@ mod tests {
             write_derived_classic_series(&vol, &[alt_1, alt_2], &out_alt, 1, &mode).unwrap_err();
         assert!(err_alt.to_string().contains("conflicting patient identity"));
         assert!(!out_alt.exists());
+
+        // Blank primary IDs with conflicting ReferencedPatientSequence SOP Instance UIDs must also fail.
+        let make_ref_patient_slice = |name: &str, z: f64, ref_sop: &str| {
+            let p = make_patient_slice(name, z, "", "");
+            let mut obj = open_file(&p).unwrap();
+            obj.remove_element(tags::PATIENT_ID);
+            obj.remove_element(tags::ISSUER_OF_PATIENT_ID);
+            let mut item = InMemDicomObject::new_empty();
+            put_str(
+                &mut item,
+                tags::REFERENCED_SOP_CLASS_UID,
+                VR::UI,
+                "1.2.840.10008.3.1.2.1.1",
+            );
+            put_str(
+                &mut item,
+                tags::REFERENCED_SOP_INSTANCE_UID,
+                VR::UI,
+                ref_sop,
+            );
+            obj.put_element(DataElement::new(
+                tags::REFERENCED_PATIENT_SEQUENCE,
+                VR::SQ,
+                DataSetSequence::from(vec![item]),
+            ));
+            obj.write_to_file(&p).unwrap();
+            p
+        };
+        let ref_1 = make_ref_patient_slice("ref1.dcm", 0.0, &new_uid());
+        let ref_2 = make_ref_patient_slice("ref2.dcm", 3.0, &new_uid());
+        let out_ref = temp.path().join("out_mixed_ref_patient");
+        let err_ref =
+            write_derived_classic_series(&vol, &[ref_1, ref_2], &out_ref, 1, &mode).unwrap_err();
+        assert!(err_ref.to_string().contains("conflicting patient identity"));
+        assert!(!out_ref.exists());
 
         // Quantitative range [-f32::MAX, f32::MAX] whose intercept overflows finite f32 must be
         // rejected before writing infinite Philips private ScaleIntercept tags.
