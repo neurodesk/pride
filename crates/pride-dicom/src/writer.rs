@@ -1,12 +1,15 @@
 //! Per-slice source-cloning Classic MR derived DICOM writer.
 
+use std::collections::BTreeMap;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufReader, BufWriter, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 
+use dicom::core::header::Header;
 use dicom::core::value::DataSetSequence;
 use dicom::core::{DataElement, PrimitiveValue, Tag, VR};
 use dicom::dictionary_std::{tags, uids};
+use dicom::object::mem::InMemElement;
 use dicom::object::{open_file, FileMetaTable, FileMetaTableBuilder, InMemDicomObject};
 use pride_core::publish::derived_filename;
 
@@ -22,8 +25,6 @@ use crate::{DicomError, Result, CLASSIC_MR_IMAGE_STORAGE, DICOM_UID_ROOT};
 const ORIENTATION_TOLERANCE: f64 = 1e-4;
 const PIXEL_SPACING_TOLERANCE_MM: f64 = 1e-3;
 const SLICE_SPACING_TOLERANCE_MM: f64 = 0.02;
-/// Retired DICOM `OtherPatientIDs` (`0010,1000`), still carried by legacy scanner exports.
-const OTHER_PATIENT_IDS_TAG: Tag = Tag(0x0010, 0x1000);
 
 /// Metadata describing one derived output series to write onto a reference Classic MR stack.
 #[derive(Debug, Clone)]
@@ -653,66 +654,27 @@ fn load_and_validate_stack(
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
-struct CodeItemIdentity {
-    code_value: Option<String>,
-    coding_scheme_designator: Option<String>,
-    coding_scheme_version: Option<String>,
-    long_code_value: Option<String>,
-    urn_code_value: Option<String>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
-struct HierarchicDesignatorIdentity {
-    local_namespace_entity_id: Option<String>,
-    universal_entity_id: Option<String>,
-    universal_entity_id_type: Option<String>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
-struct IssuerQualifiersIdentity {
-    local_namespace_entity_id: Option<String>,
-    universal_entity_id: Option<String>,
-    universal_entity_id_type: Option<String>,
-    identifier_type_code: Option<String>,
-    assigning_facility: Option<HierarchicDesignatorIdentity>,
-    assigning_jurisdiction: Option<CodeItemIdentity>,
-    assigning_agency_or_department: Option<CodeItemIdentity>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
-struct OtherPatientIdItem {
-    patient_id: Option<String>,
-    issuer_of_patient_id: Option<String>,
-    issuer_qualifiers: Option<IssuerQualifiersIdentity>,
-    type_of_patient_id: Option<String>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
-struct ReferencedPatientItem {
-    referenced_sop_class_uid: Option<String>,
-    referenced_sop_instance_uid: Option<String>,
+enum CanonicalDicomValue {
+    Text(String),
+    Bytes(Vec<u8>),
+    Sequence(Vec<BTreeMap<Tag, CanonicalDicomValue>>),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct PatientIdentity {
     patient_id: Option<String>,
     issuer_of_patient_id: Option<String>,
-    issuer_qualifiers: Option<IssuerQualifiersIdentity>,
-    other_patient_ids: Vec<String>,
-    other_patient_ids_seq: Vec<OtherPatientIdItem>,
-    other_patient_names: Vec<String>,
-    referenced_patient_seq: Vec<ReferencedPatientItem>,
-    patient_name: Option<String>,
-    patient_birth_date: Option<String>,
-    patient_birth_time: Option<String>,
-    patient_sex: Option<String>,
+    patient_module_attrs: BTreeMap<Tag, CanonicalDicomValue>,
 }
 
 fn normalize_person_name(raw: &str) -> Option<String> {
     let mut groups: Vec<String> = raw
         .split('=')
         .map(|group| {
-            let mut comps: Vec<&str> = group.split('^').map(str::trim).collect();
+            let mut comps: Vec<&str> = group
+                .split('^')
+                .map(|c| c.trim_matches(['\0', ' ']))
+                .collect();
             while comps.last().is_some_and(|c| c.is_empty()) {
                 comps.pop();
             }
@@ -722,191 +684,104 @@ fn normalize_person_name(raw: &str) -> Option<String> {
     while groups.last().is_some_and(|g| g.is_empty()) {
         groups.pop();
     }
-    if groups.is_empty() {
+    let normalized = groups.join("=");
+    if normalized.is_empty() {
         None
     } else {
-        Some(groups.join("="))
+        Some(normalized)
     }
 }
 
-fn extract_code_item_identity(object: &InMemDicomObject, seq_tag: Tag) -> Option<CodeItemIdentity> {
-    let item = object.element(seq_tag).ok()?.items()?.first()?;
-    let id = CodeItemIdentity {
-        code_value: read_trimmed_str(item, tags::CODE_VALUE),
-        coding_scheme_designator: read_trimmed_str(item, tags::CODING_SCHEME_DESIGNATOR),
-        coding_scheme_version: read_trimmed_str(item, tags::CODING_SCHEME_VERSION),
-        long_code_value: read_trimmed_str(item, tags::LONG_CODE_VALUE),
-        urn_code_value: read_trimmed_str(item, tags::URN_CODE_VALUE),
-    };
-    if id.code_value.is_none()
-        && id.coding_scheme_designator.is_none()
-        && id.coding_scheme_version.is_none()
-        && id.long_code_value.is_none()
-        && id.urn_code_value.is_none()
-    {
-        None
-    } else {
-        Some(id)
+fn canonicalize_dicom_object_map(object: &InMemDicomObject) -> BTreeMap<Tag, CanonicalDicomValue> {
+    let mut map = BTreeMap::new();
+    for element in object.iter() {
+        if let Some(val) = canonicalize_dicom_element(element) {
+            map.insert(element.tag(), val);
+        }
     }
+    map
 }
 
-fn extract_hierarchic_designator(
-    object: &InMemDicomObject,
-    seq_tag: Tag,
-) -> Option<HierarchicDesignatorIdentity> {
-    let item = object.element(seq_tag).ok()?.items()?.first()?;
-    let id = HierarchicDesignatorIdentity {
-        local_namespace_entity_id: read_trimmed_str(item, tags::LOCAL_NAMESPACE_ENTITY_ID),
-        universal_entity_id: read_trimmed_str(item, tags::UNIVERSAL_ENTITY_ID),
-        universal_entity_id_type: read_trimmed_str(item, tags::UNIVERSAL_ENTITY_ID_TYPE),
-    };
-    if id.local_namespace_entity_id.is_none()
-        && id.universal_entity_id.is_none()
-        && id.universal_entity_id_type.is_none()
-    {
-        None
-    } else {
-        Some(id)
+fn canonicalize_dicom_element(element: &InMemElement) -> Option<CanonicalDicomValue> {
+    if let Some(items) = element.items() {
+        let mut norm_items: Vec<BTreeMap<Tag, CanonicalDicomValue>> = items
+            .iter()
+            .map(canonicalize_dicom_object_map)
+            .filter(|m| !m.is_empty())
+            .collect();
+        if norm_items.is_empty() {
+            return None;
+        }
+        norm_items.sort();
+        norm_items.dedup();
+        return Some(CanonicalDicomValue::Sequence(norm_items));
     }
-}
-
-fn extract_issuer_qualifiers(object: &InMemDicomObject) -> Option<IssuerQualifiersIdentity> {
-    let item = object
-        .element(tags::ISSUER_OF_PATIENT_ID_QUALIFIERS_SEQUENCE)
-        .ok()?
-        .items()?
-        .first()?;
-    let id = IssuerQualifiersIdentity {
-        local_namespace_entity_id: read_trimmed_str(item, tags::LOCAL_NAMESPACE_ENTITY_ID),
-        universal_entity_id: read_trimmed_str(item, tags::UNIVERSAL_ENTITY_ID),
-        universal_entity_id_type: read_trimmed_str(item, tags::UNIVERSAL_ENTITY_ID_TYPE),
-        identifier_type_code: read_trimmed_str(item, tags::IDENTIFIER_TYPE_CODE),
-        assigning_facility: extract_hierarchic_designator(item, tags::ASSIGNING_FACILITY_SEQUENCE),
-        assigning_jurisdiction: extract_code_item_identity(
-            item,
-            tags::ASSIGNING_JURISDICTION_CODE_SEQUENCE,
-        ),
-        assigning_agency_or_department: extract_code_item_identity(
-            item,
-            tags::ASSIGNING_AGENCY_OR_DEPARTMENT_CODE_SEQUENCE,
-        ),
-    };
-    if id.local_namespace_entity_id.is_none()
-        && id.universal_entity_id.is_none()
-        && id.universal_entity_id_type.is_none()
-        && id.identifier_type_code.is_none()
-        && id.assigning_facility.is_none()
-        && id.assigning_jurisdiction.is_none()
-        && id.assigning_agency_or_department.is_none()
-    {
-        None
-    } else {
-        Some(id)
+    if matches!(
+        element.vr(),
+        VR::UN | VR::OB | VR::OW | VR::OF | VR::OD | VR::OL | VR::OV
+    ) {
+        let bytes = element.to_bytes().ok()?;
+        return (!bytes.is_empty()).then(|| CanonicalDicomValue::Bytes(bytes.into_owned()));
     }
+    if element.vr() == VR::PN {
+        let raw = element.to_str().ok()?;
+        let normalized = raw
+            .split('\\')
+            .filter_map(normalize_person_name)
+            .collect::<Vec<_>>()
+            .join("\\");
+        return (!normalized.is_empty()).then_some(CanonicalDicomValue::Text(normalized));
+    }
+    if let Ok(text) = element.to_str() {
+        let normalized = text
+            .split('\\')
+            .map(|c| c.trim_matches(['\0', ' ']))
+            .collect::<Vec<_>>()
+            .join("\\");
+        let trimmed = normalized.trim_matches('\\');
+        return (!trimmed.is_empty()).then(|| CanonicalDicomValue::Text(trimmed.to_string()));
+    }
+    if let Ok(bytes) = element.to_bytes() {
+        return (!bytes.is_empty()).then(|| CanonicalDicomValue::Bytes(bytes.into_owned()));
+    }
+    None
 }
 
-fn extract_other_patient_ids_seq(object: &InMemDicomObject) -> Vec<OtherPatientIdItem> {
-    let Ok(element) = object.element(tags::OTHER_PATIENT_I_DS_SEQUENCE) else {
-        return Vec::new();
-    };
-    let Some(items) = element.items() else {
-        return Vec::new();
-    };
-    let mut out: Vec<OtherPatientIdItem> = items
-        .iter()
-        .filter_map(|item| {
-            let entry = OtherPatientIdItem {
-                patient_id: read_trimmed_str(item, tags::PATIENT_ID),
-                issuer_of_patient_id: read_trimmed_str(item, tags::ISSUER_OF_PATIENT_ID),
-                issuer_qualifiers: extract_issuer_qualifiers(item),
-                type_of_patient_id: read_trimmed_str(item, tags::TYPE_OF_PATIENT_ID),
-            };
-            if entry.patient_id.is_none()
-                && entry.issuer_of_patient_id.is_none()
-                && entry.issuer_qualifiers.is_none()
-                && entry.type_of_patient_id.is_none()
-            {
-                None
-            } else {
-                Some(entry)
-            }
-        })
-        .collect();
-    out.sort();
-    out.dedup();
-    out
-}
+const CLINICAL_TRIAL_SUBJECT_ELEMENTS: &[u16] = &[
+    0x0010, // ClinicalTrialSponsorName
+    0x0020, // ClinicalTrialProtocolID
+    0x0021, // ClinicalTrialProtocolName
+    0x0030, // ClinicalTrialSiteID
+    0x0031, // ClinicalTrialSiteName
+    0x0040, // ClinicalTrialSubjectID
+    0x0042, // ClinicalTrialSubjectReadingID
+    0x0062, // PatientIdentityRemoved
+    0x0063, // DeidentificationMethod
+    0x0064, // DeidentificationMethodCodeSequence
+];
 
-fn extract_multi_trimmed_str(object: &InMemDicomObject, tag: Tag) -> Vec<String> {
-    let Some(raw) = read_trimmed_str(object, tag) else {
-        return Vec::new();
-    };
-    let mut out: Vec<String> = raw
-        .split('\\')
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_string)
-        .collect();
-    out.sort();
-    out.dedup();
-    out
-}
-
-fn extract_referenced_patient_seq(object: &InMemDicomObject) -> Vec<ReferencedPatientItem> {
-    let Ok(element) = object.element(tags::REFERENCED_PATIENT_SEQUENCE) else {
-        return Vec::new();
-    };
-    let Some(items) = element.items() else {
-        return Vec::new();
-    };
-    let mut out: Vec<ReferencedPatientItem> = items
-        .iter()
-        .filter_map(|item| {
-            let entry = ReferencedPatientItem {
-                referenced_sop_class_uid: read_trimmed_str(item, tags::REFERENCED_SOP_CLASS_UID),
-                referenced_sop_instance_uid: read_trimmed_str(
-                    item,
-                    tags::REFERENCED_SOP_INSTANCE_UID,
-                ),
-            };
-            if entry.referenced_sop_class_uid.is_none()
-                && entry.referenced_sop_instance_uid.is_none()
-            {
-                None
-            } else {
-                Some(entry)
-            }
-        })
-        .collect();
-    out.sort();
-    out.dedup();
-    out
-}
-
+/// Extract a canonical fingerprint of the entire DICOM Patient Module (all group `0x0010`
+/// elements, including `PatientID`, `IssuerOfPatientID`, `IssuerOfPatientIDQualifiersSequence`,
+/// `OtherPatientIDsSequence`, `ReferencedPatientPhotoSequence`, `PatientName`, etc.),
+/// `ReferencedPatientSequence` (`0008,1120`), and Clinical Trial Subject Module attributes
+/// (group `0x0012` subject-level tags only, excluding series/timepoint tags).
 fn extract_patient_identity(object: &InMemDicomObject) -> PatientIdentity {
-    let mut other_patient_names: Vec<String> = read_trimmed_str(object, tags::OTHER_PATIENT_NAMES)
-        .map(|raw| {
-            raw.split('\\')
-                .filter_map(normalize_person_name)
-                .collect::<Vec<_>>()
-        })
-        .unwrap_or_default();
-    other_patient_names.sort();
-    other_patient_names.dedup();
-
+    let mut patient_module_attrs = BTreeMap::new();
+    for element in object.iter() {
+        let tag = element.tag();
+        let is_patient_tag = tag.group() == 0x0010
+            || (tag.group() == 0x0012 && CLINICAL_TRIAL_SUBJECT_ELEMENTS.contains(&tag.element()))
+            || tag == tags::REFERENCED_PATIENT_SEQUENCE;
+        if is_patient_tag {
+            if let Some(val) = canonicalize_dicom_element(element) {
+                patient_module_attrs.insert(tag, val);
+            }
+        }
+    }
     PatientIdentity {
         patient_id: read_trimmed_str(object, tags::PATIENT_ID),
         issuer_of_patient_id: read_trimmed_str(object, tags::ISSUER_OF_PATIENT_ID),
-        issuer_qualifiers: extract_issuer_qualifiers(object),
-        other_patient_ids: extract_multi_trimmed_str(object, OTHER_PATIENT_IDS_TAG),
-        other_patient_ids_seq: extract_other_patient_ids_seq(object),
-        other_patient_names,
-        referenced_patient_seq: extract_referenced_patient_seq(object),
-        patient_name: read_trimmed_str(object, tags::PATIENT_NAME)
-            .and_then(|raw| normalize_person_name(&raw)),
-        patient_birth_date: read_trimmed_str(object, tags::PATIENT_BIRTH_DATE),
-        patient_birth_time: read_trimmed_str(object, tags::PATIENT_BIRTH_TIME),
-        patient_sex: read_trimmed_str(object, tags::PATIENT_SEX),
+        patient_module_attrs,
     }
 }
 
@@ -1364,6 +1239,44 @@ mod tests {
             write_derived_classic_series(&vol, &[ref_1, ref_2], &out_ref, 1, &mode).unwrap_err();
         assert!(err_ref.to_string().contains("conflicting patient identity"));
         assert!(!out_ref.exists());
+
+        // Blank primary IDs with conflicting ReferencedPatientPhotoSequence (0010,1100) must also fail.
+        let make_photo_slice = |name: &str, z: f64, photo_sop: &str| {
+            let p = make_patient_slice(name, z, "", "");
+            let mut obj = open_file(&p).unwrap();
+            obj.remove_element(tags::PATIENT_ID);
+            obj.remove_element(tags::ISSUER_OF_PATIENT_ID);
+            let mut item = InMemDicomObject::new_empty();
+            put_str(
+                &mut item,
+                tags::REFERENCED_SOP_CLASS_UID,
+                VR::UI,
+                "1.2.840.10008.5.1.4.1.1.77.1.4",
+            );
+            put_str(
+                &mut item,
+                tags::REFERENCED_SOP_INSTANCE_UID,
+                VR::UI,
+                photo_sop,
+            );
+            obj.put_element(DataElement::new(
+                tags::REFERENCED_PATIENT_PHOTO_SEQUENCE,
+                VR::SQ,
+                DataSetSequence::from(vec![item]),
+            ));
+            obj.write_to_file(&p).unwrap();
+            p
+        };
+        let photo_1 = make_photo_slice("photo1.dcm", 0.0, &new_uid());
+        let photo_2 = make_photo_slice("photo2.dcm", 3.0, &new_uid());
+        let out_photo = temp.path().join("out_mixed_photo");
+        let err_photo =
+            write_derived_classic_series(&vol, &[photo_1, photo_2], &out_photo, 1, &mode)
+                .unwrap_err();
+        assert!(err_photo
+            .to_string()
+            .contains("conflicting patient identity"));
+        assert!(!out_photo.exists());
 
         // Quantitative range [-f32::MAX, f32::MAX] whose intercept overflows finite f32 must be
         // rejected before writing infinite Philips private ScaleIntercept tags.
