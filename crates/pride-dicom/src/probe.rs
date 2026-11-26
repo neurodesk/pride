@@ -348,6 +348,26 @@ mod tests {
             VR::LO,
             "PATIENT_SECRET_DESC",
         ));
+        obj.put_element(DataElement::new(
+            tags::SAMPLES_PER_PIXEL,
+            VR::US,
+            PrimitiveValue::from(1_u16),
+        ));
+        obj.put_element(DataElement::new(
+            tags::ROWS,
+            VR::US,
+            PrimitiveValue::from(1_u16),
+        ));
+        obj.put_element(DataElement::new(
+            tags::COLUMNS,
+            VR::US,
+            PrimitiveValue::from(1_u16),
+        ));
+        obj.put_element(DataElement::new(
+            tags::BITS_ALLOCATED,
+            VR::US,
+            PrimitiveValue::from(16_u16),
+        ));
         obj.put_element(DataElement::new(tags::NUMBER_OF_FRAMES, VR::IS, "2"));
         obj.put_element(DataElement::new(
             tags::SHARED_FUNCTIONAL_GROUPS_SEQUENCE,
@@ -431,6 +451,26 @@ mod tests {
                 private_tag(PHILIPS_MR_GROUP, 0x10, PHILIPS_MR_SCALE_SLOPE),
                 VR::FL,
                 PrimitiveValue::from(ss),
+            ));
+            obj.put_element(DataElement::new(
+                tags::SAMPLES_PER_PIXEL,
+                VR::US,
+                PrimitiveValue::from(1_u16),
+            ));
+            obj.put_element(DataElement::new(
+                tags::ROWS,
+                VR::US,
+                PrimitiveValue::from(1_u16),
+            ));
+            obj.put_element(DataElement::new(
+                tags::COLUMNS,
+                VR::US,
+                PrimitiveValue::from(2_u16),
+            ));
+            obj.put_element(DataElement::new(
+                tags::BITS_ALLOCATED,
+                VR::US,
+                PrimitiveValue::from(16_u16),
             ));
             obj.put_element(DataElement::new(
                 tags::PIXEL_DATA,
@@ -571,6 +611,26 @@ mod tests {
             VR::UI,
             "1.2.840.10008.88.0",
         ));
+        base.put_element(DataElement::new(
+            tags::SAMPLES_PER_PIXEL,
+            VR::US,
+            PrimitiveValue::from(1_u16),
+        ));
+        base.put_element(DataElement::new(
+            tags::ROWS,
+            VR::US,
+            PrimitiveValue::from(1_u16),
+        ));
+        base.put_element(DataElement::new(
+            tags::COLUMNS,
+            VR::US,
+            PrimitiveValue::from(1_u16),
+        ));
+        base.put_element(DataElement::new(
+            tags::BITS_ALLOCATED,
+            VR::US,
+            PrimitiveValue::from(16_u16),
+        ));
         base.put_element(DataElement::new(tags::NUMBER_OF_FRAMES, VR::IS, "1"));
         base.put_element(DataElement::new(
             tags::SHARED_FUNCTIONAL_GROUPS_SEQUENCE,
@@ -635,6 +695,26 @@ mod tests {
             VR::UI,
             "1.2.840.10008.88.2",
         ));
+        bad_emr.put_element(DataElement::new(
+            tags::SAMPLES_PER_PIXEL,
+            VR::US,
+            PrimitiveValue::from(1_u16),
+        ));
+        bad_emr.put_element(DataElement::new(
+            tags::ROWS,
+            VR::US,
+            PrimitiveValue::from(1_u16),
+        ));
+        bad_emr.put_element(DataElement::new(
+            tags::COLUMNS,
+            VR::US,
+            PrimitiveValue::from(1_u16),
+        ));
+        bad_emr.put_element(DataElement::new(
+            tags::BITS_ALLOCATED,
+            VR::US,
+            PrimitiveValue::from(16_u16),
+        ));
         bad_emr.put_element(DataElement::new(tags::NUMBER_OF_FRAMES, VR::IS, "1"));
         bad_emr.put_element(DataElement::new(
             tags::SHARED_FUNCTIONAL_GROUPS_SEQUENCE,
@@ -663,6 +743,9 @@ mod tests {
             .unwrap();
         let (bad_cat, _) = probe_directory(empty_shared_dir.path(), false).unwrap();
         assert_eq!(bad_cat.malformed_mr_files.len(), 1);
+        assert!(bad_cat.malformed_mr_files[0]
+            .1
+            .contains("SharedFunctionalGroupsSequence"));
 
         // 3. Two Classic MR files sharing one SOPInstanceUID (with different positions and echo
         // times) must be flagged as duplicate/malformed and excluded from series frame counts.
@@ -691,6 +774,26 @@ mod tests {
             ));
             obj.put_element(DataElement::new(tags::ECHO_TIME, VR::DS, te));
             obj.put_element(DataElement::new(
+                tags::SAMPLES_PER_PIXEL,
+                VR::US,
+                PrimitiveValue::from(1_u16),
+            ));
+            obj.put_element(DataElement::new(
+                tags::ROWS,
+                VR::US,
+                PrimitiveValue::from(1_u16),
+            ));
+            obj.put_element(DataElement::new(
+                tags::COLUMNS,
+                VR::US,
+                PrimitiveValue::from(1_u16),
+            ));
+            obj.put_element(DataElement::new(
+                tags::BITS_ALLOCATED,
+                VR::US,
+                PrimitiveValue::from(16_u16),
+            ));
+            obj.put_element(DataElement::new(
                 tags::PIXEL_DATA,
                 VR::OW,
                 PrimitiveValue::U16(vec![1_u16].into()),
@@ -709,6 +812,12 @@ mod tests {
         assert_eq!(dup_cat.malformed_mr_files.len(), 2);
         assert_eq!(dup_report.malformed_mr_file_count, 2);
         assert!(dup_report.series.is_empty());
+        for (_, reason) in &dup_cat.malformed_mr_files {
+            assert!(
+                reason.contains("duplicate SOPInstanceUID"),
+                "unexpected duplicate SOP reason: {reason}"
+            );
+        }
 
         // 4. Conflicting Part 10 File Meta vs Dataset identifiers (MR-in-meta / CT-in-dataset,
         // CT-in-meta / MR-in-dataset, and genuinely absent MediaStorageSOPInstanceUID), empty
@@ -858,7 +967,7 @@ mod tests {
             CLASSIC_MR_IMAGE_STORAGE,
             Some("1.2.840.10008.88.10.4"),
             "1.2.840.10008.88.10.4",
-            None,
+            Some((1, 1, 16)),
             DataElement::new(
                 tags::PIXEL_DATA,
                 VR::OW,
@@ -871,7 +980,7 @@ mod tests {
             CLASSIC_MR_IMAGE_STORAGE,
             Some("1.2.840.10008.88.10.5"),
             "1.2.840.10008.88.10.5",
-            None,
+            Some((1, 1, 16)),
             DataElement::new(tags::PIXEL_DATA, VR::LO, "AB"),
         );
         // 2x2 16-bit native MR image containing only 1 sample (2 bytes < 8 bytes required).
@@ -888,11 +997,243 @@ mod tests {
                 PrimitiveValue::U16(vec![1_u16].into()),
             ),
         );
+        // Missing Rows (0028,0010).
+        {
+            let mut obj = InMemDicomObject::new_empty();
+            obj.put_element(DataElement::new(
+                tags::SOP_CLASS_UID,
+                VR::UI,
+                CLASSIC_MR_IMAGE_STORAGE,
+            ));
+            obj.put_element(DataElement::new(
+                tags::SOP_INSTANCE_UID,
+                VR::UI,
+                "1.2.840.10008.88.10.7",
+            ));
+            obj.put_element(DataElement::new(
+                tags::SERIES_INSTANCE_UID,
+                VR::UI,
+                "1.2.840.10008.88.10",
+            ));
+            obj.put_element(DataElement::new(
+                tags::SAMPLES_PER_PIXEL,
+                VR::US,
+                PrimitiveValue::from(1_u16),
+            ));
+            obj.put_element(DataElement::new(
+                tags::COLUMNS,
+                VR::US,
+                PrimitiveValue::from(2_u16),
+            ));
+            obj.put_element(DataElement::new(
+                tags::BITS_ALLOCATED,
+                VR::US,
+                PrimitiveValue::from(16_u16),
+            ));
+            obj.put_element(DataElement::new(
+                tags::PIXEL_DATA,
+                VR::OW,
+                PrimitiveValue::U16(vec![1_u16; 4].into()),
+            ));
+            obj.with_meta(
+                FileMetaTableBuilder::new()
+                    .transfer_syntax(uids::EXPLICIT_VR_LITTLE_ENDIAN)
+                    .media_storage_sop_class_uid(CLASSIC_MR_IMAGE_STORAGE)
+                    .media_storage_sop_instance_uid("1.2.840.10008.88.10.7"),
+            )
+            .unwrap()
+            .write_to_file(bad_meta_dir.path().join("missing_rows.dcm"))
+            .unwrap();
+        }
+        // Missing BitsAllocated (0028,0100).
+        {
+            let mut obj = InMemDicomObject::new_empty();
+            obj.put_element(DataElement::new(
+                tags::SOP_CLASS_UID,
+                VR::UI,
+                CLASSIC_MR_IMAGE_STORAGE,
+            ));
+            obj.put_element(DataElement::new(
+                tags::SOP_INSTANCE_UID,
+                VR::UI,
+                "1.2.840.10008.88.10.8",
+            ));
+            obj.put_element(DataElement::new(
+                tags::SERIES_INSTANCE_UID,
+                VR::UI,
+                "1.2.840.10008.88.10",
+            ));
+            obj.put_element(DataElement::new(
+                tags::SAMPLES_PER_PIXEL,
+                VR::US,
+                PrimitiveValue::from(1_u16),
+            ));
+            obj.put_element(DataElement::new(
+                tags::ROWS,
+                VR::US,
+                PrimitiveValue::from(2_u16),
+            ));
+            obj.put_element(DataElement::new(
+                tags::COLUMNS,
+                VR::US,
+                PrimitiveValue::from(2_u16),
+            ));
+            obj.put_element(DataElement::new(
+                tags::PIXEL_DATA,
+                VR::OW,
+                PrimitiveValue::U16(vec![1_u16; 4].into()),
+            ));
+            obj.with_meta(
+                FileMetaTableBuilder::new()
+                    .transfer_syntax(uids::EXPLICIT_VR_LITTLE_ENDIAN)
+                    .media_storage_sop_class_uid(CLASSIC_MR_IMAGE_STORAGE)
+                    .media_storage_sop_instance_uid("1.2.840.10008.88.10.8"),
+            )
+            .unwrap()
+            .write_to_file(bad_meta_dir.path().join("missing_bits.dcm"))
+            .unwrap();
+        }
+        // Multi-valued Rows (0028,0010) [2, 4].
+        {
+            let mut obj = InMemDicomObject::new_empty();
+            obj.put_element(DataElement::new(
+                tags::SOP_CLASS_UID,
+                VR::UI,
+                CLASSIC_MR_IMAGE_STORAGE,
+            ));
+            obj.put_element(DataElement::new(
+                tags::SOP_INSTANCE_UID,
+                VR::UI,
+                "1.2.840.10008.88.10.9",
+            ));
+            obj.put_element(DataElement::new(
+                tags::SERIES_INSTANCE_UID,
+                VR::UI,
+                "1.2.840.10008.88.10",
+            ));
+            obj.put_element(DataElement::new(
+                tags::SAMPLES_PER_PIXEL,
+                VR::US,
+                PrimitiveValue::from(1_u16),
+            ));
+            obj.put_element(DataElement::new(
+                tags::ROWS,
+                VR::US,
+                PrimitiveValue::U16(vec![2_u16, 4_u16].into()),
+            ));
+            obj.put_element(DataElement::new(
+                tags::COLUMNS,
+                VR::US,
+                PrimitiveValue::from(2_u16),
+            ));
+            obj.put_element(DataElement::new(
+                tags::BITS_ALLOCATED,
+                VR::US,
+                PrimitiveValue::from(16_u16),
+            ));
+            obj.put_element(DataElement::new(
+                tags::PIXEL_DATA,
+                VR::OW,
+                PrimitiveValue::U16(vec![1_u16; 8].into()),
+            ));
+            obj.with_meta(
+                FileMetaTableBuilder::new()
+                    .transfer_syntax(uids::EXPLICIT_VR_LITTLE_ENDIAN)
+                    .media_storage_sop_class_uid(CLASSIC_MR_IMAGE_STORAGE)
+                    .media_storage_sop_instance_uid("1.2.840.10008.88.10.9"),
+            )
+            .unwrap()
+            .write_to_file(bad_meta_dir.path().join("multivalue_rows.dcm"))
+            .unwrap();
+        }
+        // Classic MR declaring BitsAllocated=8 (DICOM PS3.3 C.8.3.1.1.4 requires 16).
+        write_part10(
+            "classic_8bit.dcm",
+            CLASSIC_MR_IMAGE_STORAGE,
+            CLASSIC_MR_IMAGE_STORAGE,
+            Some("1.2.840.10008.88.10.10"),
+            "1.2.840.10008.88.10.10",
+            Some((2, 2, 8)),
+            DataElement::new(
+                tags::PIXEL_DATA,
+                VR::OB,
+                PrimitiveValue::U8(vec![1_u8; 4].into()),
+            ),
+        );
+        // Enhanced MR with NumberOfFrames=2 and RLE Lossless transfer syntax containing only 1
+        // encapsulated fragment (DICOM PS3.5 §A.4.2 requires one fragment per frame).
+        {
+            use dicom::core::value::PixelFragmentSequence;
+            let mut obj = InMemDicomObject::new_empty();
+            obj.put_element(DataElement::new(
+                tags::SOP_CLASS_UID,
+                VR::UI,
+                ENHANCED_MR_IMAGE_STORAGE,
+            ));
+            obj.put_element(DataElement::new(
+                tags::SOP_INSTANCE_UID,
+                VR::UI,
+                "1.2.840.10008.88.10.11",
+            ));
+            obj.put_element(DataElement::new(
+                tags::SERIES_INSTANCE_UID,
+                VR::UI,
+                "1.2.840.10008.88.10",
+            ));
+            obj.put_element(DataElement::new(
+                tags::SAMPLES_PER_PIXEL,
+                VR::US,
+                PrimitiveValue::from(1_u16),
+            ));
+            obj.put_element(DataElement::new(
+                tags::ROWS,
+                VR::US,
+                PrimitiveValue::from(2_u16),
+            ));
+            obj.put_element(DataElement::new(
+                tags::COLUMNS,
+                VR::US,
+                PrimitiveValue::from(2_u16),
+            ));
+            obj.put_element(DataElement::new(
+                tags::BITS_ALLOCATED,
+                VR::US,
+                PrimitiveValue::from(16_u16),
+            ));
+            obj.put_element(DataElement::new(tags::NUMBER_OF_FRAMES, VR::IS, "2"));
+            obj.put_element(DataElement::new(
+                tags::SHARED_FUNCTIONAL_GROUPS_SEQUENCE,
+                VR::SQ,
+                DataSetSequence::from(vec![InMemDicomObject::new_empty()]),
+            ));
+            obj.put_element(DataElement::new(
+                tags::PER_FRAME_FUNCTIONAL_GROUPS_SEQUENCE,
+                VR::SQ,
+                DataSetSequence::from(vec![
+                    InMemDicomObject::new_empty(),
+                    InMemDicomObject::new_empty(),
+                ]),
+            ));
+            obj.put_element(DataElement::new(
+                tags::PIXEL_DATA,
+                VR::OB,
+                PixelFragmentSequence::new(Vec::<u32>::new(), vec![vec![0_u8; 64]]),
+            ));
+            obj.with_meta(
+                FileMetaTableBuilder::new()
+                    .transfer_syntax(uids::RLE_LOSSLESS)
+                    .media_storage_sop_class_uid(ENHANCED_MR_IMAGE_STORAGE)
+                    .media_storage_sop_instance_uid("1.2.840.10008.88.10.11"),
+            )
+            .unwrap()
+            .write_to_file(bad_meta_dir.path().join("rle_short_fragments.dcm"))
+            .unwrap();
+        }
 
         let (bad_meta_cat, bad_meta_report) = probe_directory(bad_meta_dir.path(), false).unwrap();
         assert!(bad_meta_cat.unreadable_files.is_empty());
-        assert_eq!(bad_meta_cat.malformed_mr_files.len(), 6);
-        assert_eq!(bad_meta_report.malformed_mr_file_count, 6);
+        assert_eq!(bad_meta_cat.malformed_mr_files.len(), 11);
+        assert_eq!(bad_meta_report.malformed_mr_file_count, 11);
         assert!(bad_meta_report.series.is_empty());
         let reasons: std::collections::BTreeMap<String, String> = bad_meta_cat
             .malformed_mr_files
@@ -911,9 +1252,47 @@ mod tests {
             "unexpected missing_meta_sop reason: {}",
             reasons["missing_meta_sop.dcm"]
         );
-        assert!(reasons["empty_pixels.dcm"].contains("empty PixelData"));
-        assert!(reasons["text_pixels.dcm"].contains("empty PixelData"));
-        assert!(reasons["truncated_pixels.dcm"].contains("truncated"));
+        assert!(
+            reasons["empty_pixels.dcm"].contains("has empty PixelData"),
+            "unexpected empty_pixels reason: {}",
+            reasons["empty_pixels.dcm"]
+        );
+        assert!(
+            reasons["text_pixels.dcm"].contains("invalid VR LO"),
+            "unexpected text_pixels reason: {}",
+            reasons["text_pixels.dcm"]
+        );
+        assert!(
+            reasons["truncated_pixels.dcm"].contains("truncated native PixelData"),
+            "unexpected truncated_pixels reason: {}",
+            reasons["truncated_pixels.dcm"]
+        );
+        assert!(
+            reasons["missing_rows.dcm"].contains("missing required Rows"),
+            "unexpected missing_rows reason: {}",
+            reasons["missing_rows.dcm"]
+        );
+        assert!(
+            reasons["missing_bits.dcm"].contains("missing required BitsAllocated"),
+            "unexpected missing_bits reason: {}",
+            reasons["missing_bits.dcm"]
+        );
+        assert!(
+            reasons["multivalue_rows.dcm"].contains("Rows must be single-valued"),
+            "unexpected multivalue_rows reason: {}",
+            reasons["multivalue_rows.dcm"]
+        );
+        assert!(
+            reasons["classic_8bit.dcm"].contains("Classic MR image requires BitsAllocated=16"),
+            "unexpected classic_8bit reason: {}",
+            reasons["classic_8bit.dcm"]
+        );
+        assert!(
+            reasons["rle_short_fragments.dcm"]
+                .contains("RLE-encapsulated MR image requires one fragment per frame"),
+            "unexpected rle_short_fragments reason: {}",
+            reasons["rle_short_fragments.dcm"]
+        );
 
         // 5. Symlinked root directory must be refused by DicomCatalog::scan (with or without
         // trailing `/` or `/.`).

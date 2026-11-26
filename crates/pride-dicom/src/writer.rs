@@ -20,7 +20,9 @@ use crate::philips::{
     find_private_creator_block, update_philips_derived_metadata, PHILIPS_MR_GROUP,
     PHILIPS_MR_IMAGING_DD_001,
 };
-use crate::{DicomError, Result, CLASSIC_MR_IMAGE_STORAGE, DICOM_UID_ROOT};
+use crate::{
+    DicomError, Result, CLASSIC_MR_IMAGE_STORAGE, DICOM_UID_ROOT, ENHANCED_MR_IMAGE_STORAGE,
+};
 
 const ORIENTATION_TOLERANCE: f64 = 1e-4;
 const PIXEL_SPACING_TOLERANCE_MM: f64 = 1e-3;
@@ -417,13 +419,6 @@ fn load_and_validate_stack(paths: &[PathBuf]) -> Result<Vec<ValidatedSourceSlice
             detail: err.to_string(),
         })?;
         let inner: &InMemDicomObject = &obj;
-        if !has_non_empty_pixel_data(inner) {
-            return Err(DicomError::InvalidAttribute {
-                path: path.clone(),
-                attribute: "PixelData",
-                detail: "source MR image is missing or has empty PixelData".to_string(),
-            });
-        }
         let sop_class = read_trimmed_str(inner, tags::SOP_CLASS_UID).ok_or_else(|| {
             DicomError::InvalidAttribute {
                 path: path.clone(),
@@ -435,6 +430,14 @@ fn load_and_validate_stack(paths: &[PathBuf]) -> Result<Vec<ValidatedSourceSlice
             return Err(DicomError::UnsupportedSopClass {
                 path: path.clone(),
                 sop_class,
+            });
+        }
+        let meta_ts = raw_meta.transfer_syntax().trim_end_matches(['\0', ' ']);
+        if let Err(detail) = validate_mr_pixel_data(inner, &sop_class, Some(meta_ts)) {
+            return Err(DicomError::InvalidAttribute {
+                path: path.clone(),
+                attribute: "PixelData",
+                detail,
             });
         }
         let meta_class = raw_meta
@@ -950,59 +953,223 @@ fn extract_patient_identity(object: &InMemDicomObject) -> PatientIdentity {
     }
 }
 
-fn read_optional_positive_u64(object: &InMemDicomObject, tag: Tag) -> Option<Option<u64>> {
-    let Ok(elem) = object.element(tag) else {
-        return Some(None);
-    };
-    let parsed = elem.to_int::<u64>().ok().or_else(|| {
-        elem.to_str()
-            .ok()
-            .and_then(|s| s.trim_matches(['\0', ' ']).trim().parse::<u64>().ok())
-    })?;
-    (parsed > 0).then_some(Some(parsed))
+const EXPLICIT_VR_BIG_ENDIAN_RETIRED: &str = "1.2.840.10008.1.2.2";
+
+fn is_uncompressed_transfer_syntax(ts: &str) -> bool {
+    matches!(
+        ts,
+        uids::IMPLICIT_VR_LITTLE_ENDIAN
+            | uids::EXPLICIT_VR_LITTLE_ENDIAN
+            | EXPLICIT_VR_BIG_ENDIAN_RETIRED
+            | uids::DEFLATED_EXPLICIT_VR_LITTLE_ENDIAN
+    )
 }
 
-/// Return true iff `PixelData` `(7FE0,0010)` exists with a valid pixel VR (`OB`, `OW`, or `UN`)
-/// and carries a non-empty, non-truncated binary/integer payload (either native `U8`/`U16` samples
-/// meeting the declared `Rows`/`Columns`/`SamplesPerPixel`/`BitsAllocated`/`NumberOfFrames` byte
-/// size, or an encapsulated pixel sequence with at least one non-empty fragment). Rejects text VRs
-/// such as `LO` so non-pixel strings can never satisfy the payload check.
-pub(crate) fn has_non_empty_pixel_data(object: &InMemDicomObject) -> bool {
-    let Ok(elem) = object.element(tags::PIXEL_DATA) else {
-        return false;
+fn read_single_positive_u64(
+    object: &InMemDicomObject,
+    tag: Tag,
+    name: &'static str,
+) -> std::result::Result<u64, String> {
+    let elem = object
+        .element(tag)
+        .map_err(|_| format!("MR image is missing required {name}"))?;
+    let val = match elem.value() {
+        DicomValue::Primitive(PrimitiveValue::U16(values)) => match values.as_slice() {
+            [only] => u64::from(*only),
+            _ => {
+                return Err(format!(
+                    "MR image {name} must be single-valued (got {} values)",
+                    values.len()
+                ));
+            }
+        },
+        DicomValue::Primitive(PrimitiveValue::U32(values)) => match values.as_slice() {
+            [only] => u64::from(*only),
+            _ => {
+                return Err(format!(
+                    "MR image {name} must be single-valued (got {} values)",
+                    values.len()
+                ));
+            }
+        },
+        DicomValue::Primitive(PrimitiveValue::I32(values)) => match values.as_slice() {
+            [only] if *only > 0 => *only as u64,
+            [_] => return Err(format!("MR image {name} must be positive")),
+            _ => {
+                return Err(format!(
+                    "MR image {name} must be single-valued (got {} values)",
+                    values.len()
+                ));
+            }
+        },
+        DicomValue::Primitive(PrimitiveValue::Str(raw)) => {
+            let trimmed = raw.trim_matches(['\0', ' ']).trim();
+            if trimmed.contains('\\') {
+                return Err(format!("MR image {name} must be single-valued"));
+            }
+            trimmed
+                .parse::<u64>()
+                .map_err(|_| format!("MR image {name} is not a valid positive integer"))?
+        }
+        DicomValue::Primitive(PrimitiveValue::Strs(values)) => match values.as_slice() {
+            [only] => only
+                .trim_matches(['\0', ' '])
+                .trim()
+                .parse::<u64>()
+                .map_err(|_| format!("MR image {name} is not a valid positive integer"))?,
+            _ => {
+                return Err(format!(
+                    "MR image {name} must be single-valued (got {} values)",
+                    values.len()
+                ));
+            }
+        },
+        _ => {
+            return Err(format!("MR image {name} has unsupported value encoding"));
+        }
     };
+    if val == 0 {
+        return Err(format!("MR image {name} must be positive (got 0)"));
+    }
+    Ok(val)
+}
+
+/// Validate `PixelData` `(7FE0,0010)` and required MR pixel layout attributes per DICOM PS3.3
+/// §C.8.3.1 (Classic MR), §C.8.13.1 (Enhanced MR), and PS3.5 §A.4 / §A.4.2 (encapsulated/RLE
+/// frames). Returns a specific diagnostic message on failure.
+pub(crate) fn validate_mr_pixel_data(
+    object: &InMemDicomObject,
+    sop_class_uid: &str,
+    transfer_syntax_uid: Option<&str>,
+) -> std::result::Result<(), String> {
+    let elem = object
+        .element(tags::PIXEL_DATA)
+        .map_err(|_| "MR image is missing PixelData".to_string())?;
     if !matches!(elem.vr(), VR::OB | VR::OW | VR::UN) {
-        return false;
+        return Err(format!(
+            "MR image PixelData has invalid VR {} (expected OB, OW, or UN)",
+            elem.vr()
+        ));
     }
-    let actual_bytes: u64 = match elem.value() {
-        DicomValue::Primitive(PrimitiveValue::U8(bytes)) => bytes.len() as u64,
-        DicomValue::Primitive(PrimitiveValue::U16(words)) => (words.len() as u64).saturating_mul(2),
-        DicomValue::PixelSequence(seq) => return seq.fragments().iter().any(|f| !f.is_empty()),
-        _ => return false,
+
+    let rows = read_single_positive_u64(object, tags::ROWS, "Rows")?;
+    let cols = read_single_positive_u64(object, tags::COLUMNS, "Columns")?;
+    let samples = read_single_positive_u64(object, tags::SAMPLES_PER_PIXEL, "SamplesPerPixel")?;
+    if samples != 1 {
+        return Err(format!(
+            "MR image requires SamplesPerPixel=1 (got {samples})"
+        ));
+    }
+    let bits_allocated = read_single_positive_u64(object, tags::BITS_ALLOCATED, "BitsAllocated")?;
+    if sop_class_uid == CLASSIC_MR_IMAGE_STORAGE && bits_allocated != 16 {
+        return Err(format!(
+            "Classic MR image requires BitsAllocated=16 (got {bits_allocated})"
+        ));
+    }
+    if sop_class_uid == ENHANCED_MR_IMAGE_STORAGE && !matches!(bits_allocated, 8 | 16) {
+        return Err(format!(
+            "Enhanced MR image requires BitsAllocated=8 or 16 (got {bits_allocated})"
+        ));
+    }
+    let frames = if sop_class_uid == ENHANCED_MR_IMAGE_STORAGE
+        || object.element(tags::NUMBER_OF_FRAMES).is_ok()
+    {
+        read_single_positive_u64(object, tags::NUMBER_OF_FRAMES, "NumberOfFrames")?
+    } else {
+        1
     };
+
+    match elem.value() {
+        DicomValue::Primitive(PrimitiveValue::U8(bytes)) => validate_native_pixel_bytes(
+            bytes.len() as u64,
+            rows,
+            cols,
+            samples,
+            frames,
+            bits_allocated,
+            transfer_syntax_uid,
+        ),
+        DicomValue::Primitive(PrimitiveValue::U16(words)) => validate_native_pixel_bytes(
+            (words.len() as u64).saturating_mul(2),
+            rows,
+            cols,
+            samples,
+            frames,
+            bits_allocated,
+            transfer_syntax_uid,
+        ),
+        DicomValue::PixelSequence(seq) => {
+            if let Some(ts) = transfer_syntax_uid {
+                if is_uncompressed_transfer_syntax(ts) {
+                    return Err(format!(
+                        "uncompressed transfer syntax '{ts}' cannot contain encapsulated PixelData"
+                    ));
+                }
+            }
+            let fragments = seq.fragments();
+            if fragments.is_empty() {
+                return Err("MR image has empty encapsulated PixelData".to_string());
+            }
+            if fragments.iter().any(|f| f.is_empty()) {
+                return Err("MR image has empty encapsulated PixelData fragment".to_string());
+            }
+            let offset_table = seq.offset_table();
+            if !offset_table.is_empty() && offset_table.len() as u64 != frames {
+                return Err(format!(
+                    "encapsulated MR image Basic Offset Table has {} entries for {frames} declared frames",
+                    offset_table.len()
+                ));
+            }
+            if transfer_syntax_uid == Some(uids::RLE_LOSSLESS) {
+                if fragments.len() as u64 != frames {
+                    return Err(format!(
+                        "RLE-encapsulated MR image requires one fragment per frame (got {} fragment(s) for {frames} declared frame(s))",
+                        fragments.len()
+                    ));
+                }
+            } else if (fragments.len() as u64) < frames {
+                return Err(format!(
+                    "encapsulated MR image has fewer PixelData fragments ({}) than declared frames ({frames})",
+                    fragments.len()
+                ));
+            }
+            Ok(())
+        }
+        DicomValue::Primitive(PrimitiveValue::Empty) => {
+            Err("MR image has empty PixelData".to_string())
+        }
+        _ => Err("MR image has unsupported PixelData value encoding".to_string()),
+    }
+}
+
+fn validate_native_pixel_bytes(
+    actual_bytes: u64,
+    rows: u64,
+    cols: u64,
+    samples: u64,
+    frames: u64,
+    bits_allocated: u64,
+    transfer_syntax_uid: Option<&str>,
+) -> std::result::Result<(), String> {
+    if transfer_syntax_uid == Some(uids::RLE_LOSSLESS) {
+        return Err("RLE Lossless transfer syntax requires encapsulated PixelData".to_string());
+    }
     if actual_bytes == 0 {
-        return false;
+        return Err("MR image has empty PixelData".to_string());
     }
-    let (Some(rows), Some(cols), Some(samples), Some(bits_allocated), Some(frames)) = (
-        read_optional_positive_u64(object, tags::ROWS),
-        read_optional_positive_u64(object, tags::COLUMNS),
-        read_optional_positive_u64(object, tags::SAMPLES_PER_PIXEL),
-        read_optional_positive_u64(object, tags::BITS_ALLOCATED),
-        read_optional_positive_u64(object, tags::NUMBER_OF_FRAMES),
-    ) else {
-        return false;
-    };
-    let bits = bits_allocated.unwrap_or(if elem.vr() == VR::OW { 16 } else { 8 });
-    let Some(expected_bits) = rows
-        .unwrap_or(1)
-        .checked_mul(cols.unwrap_or(1))
-        .and_then(|v| v.checked_mul(samples.unwrap_or(1)))
-        .and_then(|v| v.checked_mul(frames.unwrap_or(1)))
-        .and_then(|v| v.checked_mul(bits))
-    else {
-        return false;
-    };
-    actual_bytes >= expected_bits.div_ceil(8)
+    let expected_bits = rows
+        .checked_mul(cols)
+        .and_then(|v| v.checked_mul(samples))
+        .and_then(|v| v.checked_mul(frames))
+        .and_then(|v| v.checked_mul(bits_allocated))
+        .ok_or_else(|| "MR image pixel dimensions overflow expected byte count".to_string())?;
+    let expected_bytes = expected_bits.div_ceil(8);
+    if actual_bytes < expected_bytes {
+        return Err(format!(
+            "MR image has truncated native PixelData ({actual_bytes} bytes < {expected_bytes} bytes expected for {rows}x{cols}x{frames} @ {bits_allocated}-bit)"
+        ));
+    }
+    Ok(())
 }
 
 pub(crate) fn read_raw_part10_meta(path: &Path) -> Result<Option<FileMetaTable>> {
@@ -1091,8 +1258,10 @@ mod tests {
             put_str(&mut obj, tags::SERIES_INSTANCE_UID, VR::UI, &series_uid);
             put_str(&mut obj, tags::STUDY_INSTANCE_UID, VR::UI, &study_uid);
             put_str(&mut obj, tags::FRAME_OF_REFERENCE_UID, VR::UI, &for_uid);
+            put_u16(&mut obj, tags::SAMPLES_PER_PIXEL, 1);
             put_u16(&mut obj, tags::ROWS, 2);
             put_u16(&mut obj, tags::COLUMNS, 2);
+            put_u16(&mut obj, tags::BITS_ALLOCATED, 16);
             put_u16(&mut obj, tags::SMALLEST_IMAGE_PIXEL_VALUE, 10);
             put_u16(&mut obj, tags::LARGEST_IMAGE_PIXEL_VALUE, 999);
             obj.put_element(DataElement::new(
@@ -1109,6 +1278,16 @@ mod tests {
                 tags::ENCAPSULATED_PIXEL_DATA_VALUE_TOTAL_LENGTH,
                 VR::UV,
                 PrimitiveValue::from(332_u64),
+            ));
+            obj.put_element(DataElement::new(
+                tags::FLOAT_PIXEL_DATA,
+                VR::OF,
+                PrimitiveValue::F32(vec![1.0_f32; 4].into()),
+            ));
+            obj.put_element(DataElement::new(
+                tags::DOUBLE_FLOAT_PIXEL_DATA,
+                VR::OD,
+                PrimitiveValue::F64(vec![2.0_f64; 4].into()),
             ));
             put_str(&mut obj, tags::PIXEL_SPACING, VR::DS, "1\\1");
             put_str(
@@ -1199,6 +1378,8 @@ mod tests {
         assert!(first
             .element(tags::ENCAPSULATED_PIXEL_DATA_VALUE_TOTAL_LENGTH)
             .is_err());
+        assert!(first.element(tags::FLOAT_PIXEL_DATA).is_err());
+        assert!(first.element(tags::DOUBLE_FLOAT_PIXEL_DATA).is_err());
 
         let pixels = first
             .element(tags::PIXEL_DATA)
@@ -1245,8 +1426,10 @@ mod tests {
             if with_for {
                 put_str(&mut obj, tags::FRAME_OF_REFERENCE_UID, VR::UI, &for_uid);
             }
+            put_u16(&mut obj, tags::SAMPLES_PER_PIXEL, 1);
             put_u16(&mut obj, tags::ROWS, 2);
             put_u16(&mut obj, tags::COLUMNS, 2);
+            put_u16(&mut obj, tags::BITS_ALLOCATED, 16);
             put_str(&mut obj, tags::PIXEL_SPACING, VR::DS, "1\\1");
             put_str(
                 &mut obj,
@@ -1354,8 +1537,10 @@ mod tests {
             put_str(&mut obj, tags::PATIENT_ID, VR::LO, pid);
             put_str(&mut obj, tags::ISSUER_OF_PATIENT_ID, VR::LO, issuer);
             put_str(&mut obj, tags::PATIENT_NAME, VR::PN, "DOE^JANE");
+            put_u16(&mut obj, tags::SAMPLES_PER_PIXEL, 1);
             put_u16(&mut obj, tags::ROWS, 2);
             put_u16(&mut obj, tags::COLUMNS, 2);
+            put_u16(&mut obj, tags::BITS_ALLOCATED, 16);
             put_str(&mut obj, tags::PIXEL_SPACING, VR::DS, "1\\1");
             put_str(
                 &mut obj,
@@ -1719,8 +1904,10 @@ mod tests {
             put_str(&mut obj, tags::STUDY_INSTANCE_UID, VR::UI, &study_uid);
             put_str(&mut obj, tags::FRAME_OF_REFERENCE_UID, VR::UI, &for_uid);
             put_str(&mut obj, tags::PATIENT_ID, VR::LO, "P1");
+            put_u16(&mut obj, tags::SAMPLES_PER_PIXEL, 1);
             put_u16(&mut obj, tags::ROWS, 2);
             put_u16(&mut obj, tags::COLUMNS, 2);
+            put_u16(&mut obj, tags::BITS_ALLOCATED, 16);
             put_str(
                 &mut obj,
                 tags::PIXEL_SPACING,

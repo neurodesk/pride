@@ -49,8 +49,10 @@ jobs:
           if not sections:
               sys.exit("THIRD_PARTY_NOTICES.txt contains no notice sections")
           covered_with_body = set()
-          dcmtk_ok = False
-          ijg_ok = False
+          resolved_dcmtk = {(n, v) for n, v in resolved if n == "dicom-dictionary-std"}
+          resolved_ijg = {(n, v) for n, v in resolved if n == "jpeg-encoder"}
+          covered_dcmtk = set()
+          covered_ijg = set()
           for idx, sec in enumerate(sections, 1):
               lines = sec.splitlines()
               if not lines or not lines[0].startswith("Applies to: "):
@@ -66,12 +68,14 @@ jobs:
                   sys.exit(f"Notice {idx} has unparseable 'Applies to:' header: {applies!r}")
               for pair in section_crates:
                   covered_with_body.add(pair)
-                  if pair[0] == "dicom-dictionary-std" and "OFFIS" in body and "DCMTK" in body:
-                      dcmtk_ok = True
-                  if pair[0] == "jpeg-encoder" and "Independent JPEG Group" in body:
-                      ijg_ok = True
+                  if pair in resolved_dcmtk and "OFFIS" in body and "DCMTK" in body:
+                      covered_dcmtk.add(pair)
+                  if pair in resolved_ijg and "Independent JPEG Group" in body:
+                      covered_ijg.add(pair)
           missing_summary = sorted(f"{n} {v}" for n, v in resolved if (n, v) not in summary_crates)
           missing_notice = sorted(f"{n} {v}" for n, v in resolved if (n, v) not in covered_with_body)
+          dcmtk_ok = bool(resolved_dcmtk) and resolved_dcmtk.issubset(covered_dcmtk)
+          ijg_ok = bool(resolved_ijg) and resolved_ijg.issubset(covered_ijg)
           if missing_summary or missing_notice or not dcmtk_ok or not ijg_ok:
               sys.exit(
                   f"THIRD_PARTY_NOTICES.txt check failed — missing_summary={missing_summary}, "

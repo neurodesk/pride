@@ -10,7 +10,7 @@ use dicom::object::{DefaultDicomObject, FileMetaTable, InMemDicomObject};
 use serde::Serialize;
 
 use crate::philips::{decode_private_f64, open_dicom_file, PhilipsIntensityScaling};
-use crate::writer::{has_non_empty_pixel_data, read_raw_part10_meta};
+use crate::writer::{read_raw_part10_meta, validate_mr_pixel_data};
 use crate::{DicomError, Result, CLASSIC_MR_IMAGE_STORAGE, ENHANCED_MR_IMAGE_STORAGE};
 
 /// Storage representation of an ingested MR frame.
@@ -320,10 +320,13 @@ fn extract_mr_frames(
         return ExtractedFile::NonMr;
     };
 
-    if !has_non_empty_pixel_data(inner) {
-        return ExtractedFile::Malformed(
-            "MR image has missing, truncated, or empty PixelData".to_string(),
-        );
+    let transfer_syntax = raw_meta
+        .unwrap_or_else(|| object.meta())
+        .transfer_syntax()
+        .trim_end_matches(['\0', ' ']);
+    let transfer_syntax_opt = (!transfer_syntax.is_empty()).then_some(transfer_syntax);
+    if let Err(reason) = validate_mr_pixel_data(inner, &sop_class_uid, transfer_syntax_opt) {
+        return ExtractedFile::Malformed(reason);
     }
     let Some(sop_instance_uid) = dataset_sop else {
         return ExtractedFile::Malformed("MR image is missing SOPInstanceUID".to_string());
