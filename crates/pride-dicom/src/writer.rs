@@ -734,7 +734,6 @@ fn canonicalize_dicom_element(element: &InMemElement) -> Option<CanonicalDicomVa
         return (!normalized.is_empty()).then_some(CanonicalDicomValue::Text(normalized));
     }
     if let Ok(text) = element.to_str() {
-        const OTHER_PATIENT_IDS_TAG: Tag = Tag(0x0010, 0x1000);
         if element.tag() == OTHER_PATIENT_IDS_TAG {
             let mut ids: Vec<&str> = text
                 .split('\\')
@@ -760,100 +759,102 @@ fn canonicalize_dicom_element(element: &InMemElement) -> Option<CanonicalDicomVa
     None
 }
 
-/// DICOM PS3.3 Table C.7-1 (Patient Module) and Patient Identification/Demographic elements in
-/// group `0x0010`, explicitly excluding Patient Study Module (Table C.7-4a, e.g. `0010,1010`
-/// PatientAge, `0010,1020` PatientSize, `0010,1030` PatientWeight, `0010,2180` Occupation,
-/// `0010,21B0` AdditionalPatientHistory, `0010,2203` PatientSexNeutered) whose formatting can vary
-/// across acquisitions for the same patient.
-const PATIENT_MODULE_ELEMENTS: &[u16] = &[
-    0x0010, // PatientName
-    0x0020, // PatientID
-    0x0021, // IssuerOfPatientID
-    0x0022, // TypeOfPatientID
-    0x0024, // IssuerOfPatientIDQualifiersSequence
-    0x0026, // SourcePatientGroupIdentificationSequence
-    0x0027, // GroupOfPatientsIdentificationSequence
-    0x0030, // PatientBirthDate
-    0x0032, // PatientBirthTime
-    0x0033, // PatientBirthDateInAlternativeCalendar
-    0x0034, // PatientDeathDateInAlternativeCalendar
-    0x0035, // PatientAlternativeCalendar
-    0x0040, // PatientSex
-    0x0050, // PatientInsurancePlanCodeSequence
-    0x0101, // PatientPrimaryLanguageCodeSequence
-    0x0102, // PatientPrimaryLanguageModifierCodeSequence
-    0x0200, // QualityControlSubject
-    0x0212, // StrainDescription
-    0x0213, // StrainNomenclature
-    0x0214, // StrainStockSequence
-    0x0215, // StrainSourceRegistryCodeSequence
-    0x0216, // StrainAdditionalInformation
-    0x0218, // StrainCodeSequence
-    0x0219, // GeneticModificationsSequence
-    0x1000, // OtherPatientIDs (retired, set-compared)
-    0x1001, // OtherPatientNames (set-compared)
-    0x1002, // OtherPatientIDsSequence
-    0x1005, // PatientBirthName
-    0x1040, // PatientAddress
-    0x1060, // PatientMotherBirthName
-    0x1080, // MilitaryRank
-    0x1081, // BranchOfService
-    0x1090, // MedicalRecordLocator
-    0x1100, // ReferencedPatientPhotoSequence
-    0x2150, // CountryOfResidence
-    0x2152, // RegionOfResidence
-    0x2154, // PatientTelephoneNumbers
-    0x2155, // PatientTelecomInformation
-    0x2160, // EthnicGroup
-    0x21F0, // PatientReligiousPreference
-    0x2201, // PatientSpeciesDescription
-    0x2202, // PatientSpeciesCodeSequence
-    0x2292, // PatientBreedDescription
-    0x2293, // PatientBreedCodeSequence
-    0x2294, // BreedRegistrationSequence
-    0x2297, // ResponsiblePerson
-    0x2298, // ResponsiblePersonRole
-    0x2299, // ResponsibleOrganization
-    0x4000, // PatientComments
+/// Retired DICOM Patient Module tags kept as explicit `Tag` constants to avoid deprecated
+/// dictionary constant warnings under `-D warnings`.
+const OTHER_PATIENT_IDS_TAG: Tag = Tag(0x0010, 0x1000);
+const MEDICAL_RECORD_LOCATOR_TAG: Tag = Tag(0x0010, 0x1090);
+const ETHNIC_GROUP_RETIRED_TAG: Tag = Tag(0x0010, 0x2160);
+
+/// Authoritative DICOM PS3.3 Patient Module (Table C.7-1, including Issuer of Patient ID Macro
+/// Table 10-18 and Patient Group Macro Table C.7.1.4-1), Patient Identification/Demographic
+/// attributes (Tables C.2-2 / C.2-3), and Clinical Trial Subject Module (Table C.7-2b).
+///
+/// Explicitly excludes Study/Series/Context attributes such as Patient Study Module (Table C.7-4a:
+/// `PatientAge`, `PatientSize`, `PatientWeight`, `Occupation`, `AdditionalPatientHistory`,
+/// `PatientSexNeutered`, etc.), Clinical Trial Study Module (Table C.7-4b: time-point tags and
+/// `ConsentForClinicalTrialUseSequence` `0012,0083..=0085`), Clinical Trial Series Module
+/// (`0012,0060`, `0012,0071..=0073`), and Clinical Trial Context Module (`0012,0086..=0087`).
+const PATIENT_IDENTITY_TAGS: &[Tag] = &[
+    // Patient Module (PS3.3 Table C.7-1) & Patient Identification/Demographic Modules
+    tags::REFERENCED_PATIENT_SEQUENCE,
+    tags::PATIENT_NAME,
+    tags::PATIENT_ID,
+    tags::ISSUER_OF_PATIENT_ID,
+    tags::TYPE_OF_PATIENT_ID,
+    tags::ISSUER_OF_PATIENT_ID_QUALIFIERS_SEQUENCE,
+    tags::SOURCE_PATIENT_GROUP_IDENTIFICATION_SEQUENCE,
+    tags::GROUP_OF_PATIENTS_IDENTIFICATION_SEQUENCE,
+    tags::PATIENT_BIRTH_DATE,
+    tags::PATIENT_BIRTH_TIME,
+    tags::PATIENT_BIRTH_DATE_IN_ALTERNATIVE_CALENDAR,
+    tags::PATIENT_DEATH_DATE_IN_ALTERNATIVE_CALENDAR,
+    tags::PATIENT_ALTERNATIVE_CALENDAR,
+    tags::PATIENT_SEX,
+    tags::PATIENT_INSURANCE_PLAN_CODE_SEQUENCE,
+    tags::PATIENT_PRIMARY_LANGUAGE_CODE_SEQUENCE,
+    tags::PATIENT_PRIMARY_LANGUAGE_MODIFIER_CODE_SEQUENCE,
+    tags::QUALITY_CONTROL_SUBJECT,
+    tags::QUALITY_CONTROL_SUBJECT_TYPE_CODE_SEQUENCE,
+    tags::STRAIN_DESCRIPTION,
+    tags::STRAIN_NOMENCLATURE,
+    tags::STRAIN_STOCK_SEQUENCE,
+    tags::STRAIN_ADDITIONAL_INFORMATION,
+    tags::STRAIN_CODE_SEQUENCE,
+    tags::GENETIC_MODIFICATIONS_SEQUENCE,
+    OTHER_PATIENT_IDS_TAG,
+    tags::OTHER_PATIENT_NAMES,
+    tags::OTHER_PATIENT_I_DS_SEQUENCE,
+    tags::PATIENT_BIRTH_NAME,
+    tags::PATIENT_ADDRESS,
+    tags::PATIENT_MOTHER_BIRTH_NAME,
+    tags::MILITARY_RANK,
+    tags::BRANCH_OF_SERVICE,
+    MEDICAL_RECORD_LOCATOR_TAG,
+    tags::REFERENCED_PATIENT_PHOTO_SEQUENCE,
+    tags::COUNTRY_OF_RESIDENCE,
+    tags::REGION_OF_RESIDENCE,
+    tags::PATIENT_TELEPHONE_NUMBERS,
+    tags::PATIENT_TELECOM_INFORMATION,
+    ETHNIC_GROUP_RETIRED_TAG,
+    tags::ETHNIC_GROUP_CODE_SEQUENCE,
+    tags::ETHNIC_GROUPS,
+    tags::PATIENT_RELIGIOUS_PREFERENCE,
+    tags::PATIENT_SPECIES_DESCRIPTION,
+    tags::PATIENT_SPECIES_CODE_SEQUENCE,
+    tags::PATIENT_BREED_DESCRIPTION,
+    tags::PATIENT_BREED_CODE_SEQUENCE,
+    tags::BREED_REGISTRATION_SEQUENCE,
+    tags::RESPONSIBLE_PERSON,
+    tags::RESPONSIBLE_PERSON_ROLE,
+    tags::RESPONSIBLE_ORGANIZATION,
+    tags::PATIENT_COMMENTS,
+    tags::PATIENT_IDENTITY_REMOVED,
+    tags::DEIDENTIFICATION_METHOD,
+    tags::DEIDENTIFICATION_METHOD_CODE_SEQUENCE,
+    // Clinical Trial Subject Module (PS3.3 Table C.7-2b)
+    tags::CLINICAL_TRIAL_SPONSOR_NAME,
+    tags::CLINICAL_TRIAL_PROTOCOL_ID,
+    tags::CLINICAL_TRIAL_PROTOCOL_NAME,
+    tags::ISSUER_OF_CLINICAL_TRIAL_PROTOCOL_ID,
+    tags::OTHER_CLINICAL_TRIAL_PROTOCOL_I_DS_SEQUENCE,
+    tags::CLINICAL_TRIAL_SITE_ID,
+    tags::CLINICAL_TRIAL_SITE_NAME,
+    tags::ISSUER_OF_CLINICAL_TRIAL_SITE_ID,
+    tags::CLINICAL_TRIAL_SUBJECT_ID,
+    tags::ISSUER_OF_CLINICAL_TRIAL_SUBJECT_ID,
+    tags::CLINICAL_TRIAL_SUBJECT_READING_ID,
+    tags::ISSUER_OF_CLINICAL_TRIAL_SUBJECT_READING_ID,
+    tags::CLINICAL_TRIAL_PROTOCOL_ETHICS_COMMITTEE_NAME,
+    tags::CLINICAL_TRIAL_PROTOCOL_ETHICS_COMMITTEE_APPROVAL_NUMBER,
 ];
 
-/// Complete DICOM PS3.3 Table C.7-2b (Clinical Trial Subject Module) and Patient Module
-/// de-identification tags in group `0x0012` (excluding Study/Series tags such as `0012,0050`
-/// Time Point ID and `0012,0071` Clinical Trial Series ID).
-const CLINICAL_TRIAL_SUBJECT_ELEMENTS: &[u16] = &[
-    0x0010, // ClinicalTrialSponsorName
-    0x0020, // ClinicalTrialProtocolID
-    0x0021, // ClinicalTrialProtocolName
-    0x0030, // ClinicalTrialSiteID
-    0x0031, // ClinicalTrialSiteName
-    0x0040, // ClinicalTrialSubjectID
-    0x0041, // IssuerOfClinicalTrialSubjectID
-    0x0042, // ClinicalTrialSubjectReadingID
-    0x0043, // IssuerOfClinicalTrialSubjectReadingID
-    0x0062, // PatientIdentityRemoved
-    0x0063, // DeidentificationMethod
-    0x0064, // DeidentificationMethodCodeSequence
-    0x0081, // ClinicalTrialProtocolEthicsCommitteeName
-    0x0082, // ClinicalTrialProtocolEthicsCommitteeApprovalNumber
-    0x0083, // ConsentForClinicalTrialUseSequence
-    0x0084, // DistributionType
-    0x0085, // ConsentForDistributionFlag
-    0x0086, // EthicsCommitteeApprovalStatus
-];
-
-/// Extract a canonical fingerprint of the DICOM Patient Module (group `0x0010` Patient Module
-/// tags only, excluding Patient Study Module tags like `PatientWeight`),
-/// `ReferencedPatientSequence` (`0008,1120`), and Clinical Trial Subject Module attributes
-/// (group `0x0012` subject-level tags only, excluding series/timepoint tags).
+/// Extract a canonical fingerprint of DICOM Patient Module (Table C.7-1) and Clinical Trial
+/// Subject Module (Table C.7-2b) attributes, excluding Study/Series/Context attributes.
 fn extract_patient_identity(object: &InMemDicomObject) -> PatientIdentity {
     let mut patient_module_attrs = BTreeMap::new();
     for element in object.iter() {
         let tag = element.tag();
-        let is_patient_tag = (tag.group() == 0x0010
-            && PATIENT_MODULE_ELEMENTS.contains(&tag.element()))
-            || (tag.group() == 0x0012 && CLINICAL_TRIAL_SUBJECT_ELEMENTS.contains(&tag.element()))
-            || tag == tags::REFERENCED_PATIENT_SEQUENCE;
-        if is_patient_tag {
+        if PATIENT_IDENTITY_TAGS.contains(&tag) {
             if let Some(val) = canonicalize_dicom_element(element) {
                 patient_module_attrs.insert(tag, val);
             }
@@ -1401,19 +1402,95 @@ mod tests {
             write_derived_classic_series(&vol, &[alias_1, alias_2], &out_alias, 1, &mode).unwrap();
         assert_eq!(alias_written.len(), 2);
 
-        // Patient Study Module tags in group 0x0010 (e.g. PatientWeight "70" vs "70.0") must not
-        // trigger false patient identity conflicts.
+        // Patient Study Module tags in group 0x0010 (e.g. PatientWeight "70" vs "70.0") and
+        // Clinical Trial Study Module tags (e.g. ConsentForClinicalTrialUseSequence 0012,0083)
+        // must not trigger false patient identity conflicts.
         let wt_1 = make_patient_slice("wt1.dcm", 0.0, "P1", "HOSP_A");
         let wt_2 = make_patient_slice("wt2.dcm", 3.0, "P1", "HOSP_A");
-        for (p, weight) in [(&wt_1, "70"), (&wt_2, "70.0")] {
-            let mut obj = open_file(p).unwrap();
-            put_str(&mut obj, tags::PATIENT_WEIGHT, VR::DS, weight);
-            obj.write_to_file(p).unwrap();
+        {
+            let mut obj1 = open_file(&wt_1).unwrap();
+            put_str(&mut obj1, tags::PATIENT_WEIGHT, VR::DS, "70");
+            let mut consent_item = InMemDicomObject::new_empty();
+            put_str(&mut consent_item, tags::DISTRIBUTION_TYPE, VR::CS, "PUBLIC");
+            put_str(
+                &mut consent_item,
+                tags::CONSENT_FOR_DISTRIBUTION_FLAG,
+                VR::CS,
+                "YES",
+            );
+            obj1.put_element(DataElement::new(
+                tags::CONSENT_FOR_CLINICAL_TRIAL_USE_SEQUENCE,
+                VR::SQ,
+                DataSetSequence::from(vec![consent_item]),
+            ));
+            obj1.write_to_file(&wt_1).unwrap();
+            let mut obj2 = open_file(&wt_2).unwrap();
+            put_str(&mut obj2, tags::PATIENT_WEIGHT, VR::DS, "70.0");
+            obj2.write_to_file(&wt_2).unwrap();
         }
-        let out_wt = temp.path().join("out_patient_weight_format");
+        let out_wt = temp.path().join("out_patient_weight_and_consent");
         let wt_written =
             write_derived_classic_series(&vol, &[wt_1, wt_2], &out_wt, 1, &mode).unwrap();
         assert_eq!(wt_written.len(), 2);
+
+        // Conflicting Clinical Trial Protocol/Site issuers (0012,0022 / 0012,0032) and Patient
+        // Module sequences such as GeneticModificationsSequence (0010,0221) must be rejected.
+        for (label, tag, val_a, val_b) in [
+            (
+                "protocol_issuer",
+                tags::ISSUER_OF_CLINICAL_TRIAL_PROTOCOL_ID,
+                "PROTO_ISS_A",
+                "PROTO_ISS_B",
+            ),
+            (
+                "site_issuer",
+                tags::ISSUER_OF_CLINICAL_TRIAL_SITE_ID,
+                "SITE_ISS_A",
+                "SITE_ISS_B",
+            ),
+        ] {
+            let s1 = make_patient_slice(&format!("{label}_1.dcm"), 0.0, "P1", "HOSP_A");
+            let s2 = make_patient_slice(&format!("{label}_2.dcm"), 3.0, "P1", "HOSP_A");
+            for (p, val) in [(&s1, val_a), (&s2, val_b)] {
+                let mut obj = open_file(p).unwrap();
+                put_str(
+                    &mut obj,
+                    tags::CLINICAL_TRIAL_PROTOCOL_ID,
+                    VR::LO,
+                    "PROTO-1",
+                );
+                put_str(&mut obj, tags::CLINICAL_TRIAL_SITE_ID, VR::LO, "SITE-1");
+                put_str(&mut obj, tag, VR::LO, val);
+                obj.write_to_file(p).unwrap();
+            }
+            let out_conflict = temp.path().join(format!("out_{label}_conflict"));
+            assert!(
+                write_derived_classic_series(&vol, &[s1, s2], &out_conflict, 1, &mode).is_err()
+            );
+            assert!(!out_conflict.exists());
+        }
+
+        let gm_1 = make_patient_slice("gm1.dcm", 0.0, "P1", "HOSP_A");
+        let gm_2 = make_patient_slice("gm2.dcm", 3.0, "P1", "HOSP_A");
+        for (p, desc) in [(&gm_1, "MOD_ALPHA"), (&gm_2, "MOD_BETA")] {
+            let mut obj = open_file(p).unwrap();
+            let mut item = InMemDicomObject::new_empty();
+            put_str(
+                &mut item,
+                tags::GENETIC_MODIFICATIONS_DESCRIPTION,
+                VR::UC,
+                desc,
+            );
+            obj.put_element(DataElement::new(
+                tags::GENETIC_MODIFICATIONS_SEQUENCE,
+                VR::SQ,
+                DataSetSequence::from(vec![item]),
+            ));
+            obj.write_to_file(p).unwrap();
+        }
+        let out_gm = temp.path().join("out_genetic_mod_conflict");
+        assert!(write_derived_classic_series(&vol, &[gm_1, gm_2], &out_gm, 1, &mode).is_err());
+        assert!(!out_gm.exists());
 
         // Quantitative range [-f32::MAX, f32::MAX] whose intercept overflows finite f32 must be
         // rejected before writing infinite Philips private ScaleIntercept tags.

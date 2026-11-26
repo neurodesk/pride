@@ -1173,23 +1173,6 @@ mod tests {
             1000
         ));
 
-        // Non-UTF-8 bytes AND >4096 leading ASCII or Unicode whitespace bytes must still surface a diagnostic excerpt.
-        let log_temp = tempfile::tempdir().unwrap();
-        let bad_utf8_log = log_temp.path().join("bad.log");
-        let mut padded = "\u{00A0}".repeat(2600).into_bytes(); // 5,200 bytes of UTF-8 NBSP
-        padded.extend_from_slice(b"fatal error \xFF\xFE occurred\n");
-        fs::write(&bad_utf8_log, padded).unwrap();
-        let enriched = enrich_private_log_error(
-            pride_core::PrideError::ProcessFailed {
-                program: "check".to_string(),
-                detail: "exited with 1".to_string(),
-            },
-            &bad_utf8_log,
-        );
-        let msg = enriched.to_string();
-        assert!(msg.contains("fatal error"));
-        assert!(msg.contains("occurred"));
-
         // An executable named `self-check.log` must never collide with the default private log.
         let temp = tempfile::tempdir().unwrap();
         let bundle = temp.path().join("bundle");
@@ -1221,5 +1204,45 @@ mod tests {
         .unwrap();
         let manifest = AppManifest::load(&manifest_path).unwrap();
         run_self_check(&manifest, &bundle, None).unwrap();
+    }
+
+    #[test]
+    fn enrich_private_log_error_skips_split_unicode_whitespace_and_invalid_utf8() {
+        let log_temp = tempfile::tempdir().unwrap();
+
+        // 1 ASCII space + 2,600 two-byte NBSPs (5,201 bytes total): splits a 2-byte UTF-8 NBSP
+        // right across the 4,096-byte read boundary (byte 4095 = 0xC2, byte 4096 = 0xA0).
+        let split_nbsp_log = log_temp.path().join("split_nbsp.log");
+        let mut padded_2 = vec![b' '];
+        padded_2.extend_from_slice("\u{00A0}".repeat(2600).as_bytes());
+        padded_2.extend_from_slice(b"fatal error \xFF\xFE occurred\n");
+        fs::write(&split_nbsp_log, padded_2).unwrap();
+        let enriched = enrich_private_log_error(
+            pride_core::PrideError::ProcessFailed {
+                program: "check".to_string(),
+                detail: "exited with 1".to_string(),
+            },
+            &split_nbsp_log,
+        );
+        let msg = enriched.to_string();
+        assert!(msg.contains("fatal error"));
+        assert!(msg.contains("occurred"));
+        assert!(!msg.contains('\u{00A0}'));
+
+        // 2 ASCII spaces + 1,400 three-byte EM SPACEs (4,202 bytes): splits a 3-byte UTF-8
+        // whitespace character across the 4,096-byte read boundary as well.
+        let split_em_log = log_temp.path().join("split_em.log");
+        let mut padded_3 = vec![b' ', b' '];
+        padded_3.extend_from_slice("\u{2003}".repeat(1400).as_bytes());
+        padded_3.extend_from_slice(b"split-3byte-ok\n");
+        fs::write(&split_em_log, padded_3).unwrap();
+        let enriched_3 = enrich_private_log_error(
+            pride_core::PrideError::ProcessFailed {
+                program: "check".to_string(),
+                detail: "exited with 2".to_string(),
+            },
+            &split_em_log,
+        );
+        assert!(enriched_3.to_string().contains("split-3byte-ok"));
     }
 }

@@ -229,6 +229,24 @@ mod win_no_reparse {
             });
         }
 
+        // Reject drive-relative Windows paths (e.g. `C:child.log`, which have a Prefix without a
+        // RootDir): `Path::join` leaves them drive-relative rather than rooted, and silently
+        // re-rooting them at `C:\` would open/truncate the wrong file.
+        if log_path
+            .components()
+            .any(|c| matches!(c, Component::Prefix(_)))
+            && !log_path.is_absolute()
+        {
+            return Err(PrideError::Io {
+                action: "validating Windows drive-relative child log path",
+                path: log_path.to_path_buf(),
+                source: std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "drive-relative Windows child log paths (e.g. C:file.log) are not supported",
+                ),
+            });
+        }
+
         let abs = if log_path.is_absolute() {
             log_path.to_path_buf()
         } else {
@@ -240,6 +258,16 @@ mod win_no_reparse {
                 })?
                 .join(log_path)
         };
+        if !abs.is_absolute() {
+            return Err(PrideError::Io {
+                action: "verifying resolved Windows child log path",
+                path: abs,
+                source: std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "resolved Windows child log path must be fully rooted",
+                ),
+            });
+        }
 
         let mut nt_root: Option<String> = None;
         let mut normal_parts: Vec<&OsStr> = Vec::new();
@@ -445,34 +473,60 @@ fn open_log_no_symlink(log_path: &Path) -> Result<File> {
     #[cfg(not(windows))]
     {
         use std::fs::{self, OpenOptions};
-        use std::path::PathBuf;
+        use std::path::Component;
 
-        let cleaned: PathBuf = log_path.components().collect();
+        // Validate that the caller-supplied path itself ends in a regular filename BEFORE any
+        // path handling so directory-form paths (`existing_file/`, `existing_file/.`,
+        // `existing_file/..`) can never open or truncate an existing regular file.
+        #[cfg(unix)]
+        let ends_with_sep_or_dot = {
+            use std::os::unix::ffi::OsStrExt;
+            let raw = log_path.as_os_str().as_bytes();
+            raw.ends_with(b"/") || raw.ends_with(b"/.")
+        };
+        #[cfg(not(unix))]
+        let ends_with_sep_or_dot = false;
+        if ends_with_sep_or_dot
+            || !matches!(
+                log_path.components().next_back(),
+                Some(Component::Normal(_))
+            )
+        {
+            return Err(PrideError::Io {
+                action: "validating child log filename",
+                path: log_path.to_path_buf(),
+                source: std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "child log path must end in a regular filename, not a directory or '..'",
+                ),
+            });
+        }
+
         match OpenOptions::new()
             .write(true)
             .create_new(true)
-            .open(&cleaned)
+            .open(log_path)
         {
             Ok(file) => return Ok(file),
             Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {}
             Err(source) => {
                 return Err(PrideError::Io {
                     action: "creating child log",
-                    path: cleaned,
+                    path: log_path.to_path_buf(),
                     source,
                 });
             }
         }
 
-        let lstat = fs::symlink_metadata(&cleaned).map_err(|source| PrideError::Io {
+        let lstat = fs::symlink_metadata(log_path).map_err(|source| PrideError::Io {
             action: "inspecting existing child log",
-            path: cleaned.clone(),
+            path: log_path.to_path_buf(),
             source,
         })?;
         if lstat.file_type().is_symlink() || !lstat.is_file() {
             return Err(PrideError::Io {
                 action: "refusing to follow symlink or non-regular file for child log",
-                path: cleaned,
+                path: log_path.to_path_buf(),
                 source: std::io::Error::new(
                     std::io::ErrorKind::PermissionDenied,
                     "child log path must be a regular file, not a symbolic link",
@@ -484,15 +538,15 @@ fn open_log_no_symlink(log_path: &Path) -> Result<File> {
         // only then truncate via `set_len(0)` so a racing symlink swap can never truncate a victim.
         let file = OpenOptions::new()
             .write(true)
-            .open(&cleaned)
+            .open(log_path)
             .map_err(|source| PrideError::Io {
                 action: "opening existing child log",
-                path: cleaned.clone(),
+                path: log_path.to_path_buf(),
                 source,
             })?;
         let fstat = file.metadata().map_err(|source| PrideError::Io {
             action: "verifying opened child log identity",
-            path: cleaned.clone(),
+            path: log_path.to_path_buf(),
             source,
         })?;
         #[cfg(unix)]
@@ -501,7 +555,7 @@ fn open_log_no_symlink(log_path: &Path) -> Result<File> {
             if fstat.dev() != lstat.dev() || fstat.ino() != lstat.ino() || !fstat.is_file() {
                 return Err(PrideError::Io {
                     action: "refusing child log whose path changed during open",
-                    path: cleaned,
+                    path: log_path.to_path_buf(),
                     source: std::io::Error::new(
                         std::io::ErrorKind::PermissionDenied,
                         "child log file identity changed between lstat and open",
@@ -514,7 +568,7 @@ fn open_log_no_symlink(log_path: &Path) -> Result<File> {
             if !fstat.is_file() {
                 return Err(PrideError::Io {
                     action: "refusing non-regular child log",
-                    path: cleaned,
+                    path: log_path.to_path_buf(),
                     source: std::io::Error::new(
                         std::io::ErrorKind::PermissionDenied,
                         "child log path is not a regular file",
@@ -524,7 +578,7 @@ fn open_log_no_symlink(log_path: &Path) -> Result<File> {
         }
         file.set_len(0).map_err(|source| PrideError::Io {
             action: "truncating child log",
-            path: cleaned,
+            path: log_path.to_path_buf(),
             source,
         })?;
         Ok(file)
@@ -591,6 +645,17 @@ mod tests {
         let err = run_captured("/bin/true", std::iter::empty::<&str>(), &symlink_log).unwrap_err();
         assert!(matches!(err, PrideError::Io { .. }));
         assert_eq!(fs::read_to_string(&victim).unwrap(), "keep-me-intact");
+
+        // Directory-form paths (`victim/`, `victim/.`, `victim/..`) must never truncate `victim`.
+        for bad in [
+            std::path::PathBuf::from(format!("{}/", victim.display())),
+            victim.join("."),
+            victim.join(".."),
+        ] {
+            let err = open_log_no_symlink(&bad).unwrap_err();
+            assert!(matches!(err, PrideError::Io { .. }));
+            assert_eq!(fs::read_to_string(&victim).unwrap(), "keep-me-intact");
+        }
     }
 }
 
@@ -601,7 +666,7 @@ mod windows_tests {
     use super::*;
 
     #[test]
-    fn windows_log_opener_creates_log_and_rejects_parent_dir_leaf() {
+    fn windows_log_opener_creates_log_and_rejects_parent_dir_and_drive_relative_paths() {
         let temp = tempfile::tempdir().unwrap();
         let ok_log = temp.path().join("child.log");
         run_captured("cmd.exe", ["/C", "echo", "hello-pride"], &ok_log).unwrap();
@@ -614,6 +679,9 @@ mod windows_tests {
         assert!(matches!(err, PrideError::Io { .. }));
         let dot_path = victim.join(".");
         let err = open_log_no_symlink(&dot_path).unwrap_err();
+        assert!(matches!(err, PrideError::Io { .. }));
+        let drive_rel = Path::new("C:existing.txt");
+        let err = open_log_no_symlink(drive_rel).unwrap_err();
         assert!(matches!(err, PrideError::Io { .. }));
         assert_eq!(fs::read_to_string(&victim).unwrap(), "keep-me-intact");
     }
