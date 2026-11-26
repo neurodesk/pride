@@ -499,4 +499,162 @@ mod tests {
         assert_eq!(report.series[0].distinct_scaling_count, 2);
         assert_eq!(report.series[0].timing_scaling_groups.len(), 2);
     }
+
+    #[test]
+    fn probes_on_disk_explicit_vr_undefined_length_un_2005_xx0f_and_rejects_empty_shared_fg() {
+        use dicom::transfer_syntax::entries::IMPLICIT_VR_LITTLE_ENDIAN;
+
+        let temp = tempfile::tempdir().unwrap();
+
+        // 1. Build a real on-disk Explicit VR Little Endian Part 10 Enhanced MR file whose
+        //    per-frame 2005,xx0F element is encoded as VR=UN with Undefined Length (0xFFFF_FFFF)
+        //    containing an Implicit VR Little Endian item with ScaleSlope = 0.25 (DICOM PS3.5 §6.2.2).
+        let mut priv_inner = InMemDicomObject::new_empty();
+        priv_inner.put_element(DataElement::new(
+            Tag(PHILIPS_MR_GROUP, 0x0010),
+            VR::LO,
+            PHILIPS_MR_IMAGING_DD_001,
+        ));
+        priv_inner.put_element(DataElement::new(
+            private_tag(PHILIPS_MR_GROUP, 0x10, PHILIPS_MR_SCALE_SLOPE),
+            VR::FL,
+            PrimitiveValue::from(0.25_f32),
+        ));
+        let mut inner_bytes = Vec::new();
+        priv_inner
+            .write_dataset_with_ts(&mut inner_bytes, &IMPLICIT_VR_LITTLE_ENDIAN.erased())
+            .unwrap();
+
+        // Build per-frame item raw Explicit VR LE bytes:
+        //   (2005,0014) LO "Philips MR Imaging DD 005 "
+        //   (2005,140F) UN FFFFFFFF -> (FFFE,E000) FFFFFFFF <inner_bytes> (FFFE,E00D) 0 (FFFE,E0DD) 0
+        let mut pf_item = Vec::new();
+        let creator_padded = b"Philips MR Imaging DD 005 "; // even length 26
+        pf_item.extend_from_slice(&[0x05, 0x20, 0x14, 0x00]); // tag (2005,0014)
+        pf_item.extend_from_slice(b"LO");
+        pf_item.extend_from_slice(&(creator_padded.len() as u16).to_le_bytes());
+        pf_item.extend_from_slice(creator_padded);
+
+        pf_item.extend_from_slice(&[0x05, 0x20, 0x0F, 0x14]); // tag (2005,140F)
+        pf_item.extend_from_slice(b"UN");
+        pf_item.extend_from_slice(&[0x00, 0x00]); // reserved
+        pf_item.extend_from_slice(&0xFFFF_FFFF_u32.to_le_bytes()); // undefined length UN
+        pf_item.extend_from_slice(&[0xFE, 0xFF, 0x00, 0xE0]); // Item tag
+        pf_item.extend_from_slice(&0xFFFF_FFFF_u32.to_le_bytes()); // undefined item len
+        pf_item.extend_from_slice(&inner_bytes);
+        pf_item.extend_from_slice(&[0xFE, 0xFF, 0x0D, 0xE0, 0x00, 0x00, 0x00, 0x00]); // Item delim
+        pf_item.extend_from_slice(&[0xFE, 0xFF, 0xDD, 0xE0, 0x00, 0x00, 0x00, 0x00]); // Seq delim
+
+        // Base Enhanced MR dataset (everything except PerFrameFunctionalGroupsSequence & PixelData).
+        let sop = "1.2.840.10008.88.1.1";
+        let mut base = InMemDicomObject::new_empty();
+        base.put_element(DataElement::new(
+            tags::SOP_CLASS_UID,
+            VR::UI,
+            ENHANCED_MR_IMAGE_STORAGE,
+        ));
+        base.put_element(DataElement::new(tags::SOP_INSTANCE_UID, VR::UI, sop));
+        base.put_element(DataElement::new(
+            tags::SERIES_INSTANCE_UID,
+            VR::UI,
+            "1.2.840.10008.88.1",
+        ));
+        base.put_element(DataElement::new(
+            tags::STUDY_INSTANCE_UID,
+            VR::UI,
+            "1.2.840.10008.88.0",
+        ));
+        base.put_element(DataElement::new(tags::NUMBER_OF_FRAMES, VR::IS, "1"));
+        base.put_element(DataElement::new(
+            tags::SHARED_FUNCTIONAL_GROUPS_SEQUENCE,
+            VR::SQ,
+            DataSetSequence::from(vec![InMemDicomObject::new_empty()]),
+        ));
+        let mut full_bytes = Vec::new();
+        base.with_meta(
+            FileMetaTableBuilder::new()
+                .transfer_syntax(uids::EXPLICIT_VR_LITTLE_ENDIAN)
+                .media_storage_sop_class_uid(ENHANCED_MR_IMAGE_STORAGE)
+                .media_storage_sop_instance_uid(sop),
+        )
+        .unwrap()
+        .write_all(&mut full_bytes)
+        .unwrap();
+
+        // Append PerFrameFunctionalGroupsSequence (5200,9230) SQ (undefined length) with our pf_item,
+        // followed by PixelData (7FE0,0010) OW.
+        full_bytes.extend_from_slice(&[0x00, 0x52, 0x30, 0x92]); // (5200,9230)
+        full_bytes.extend_from_slice(b"SQ");
+        full_bytes.extend_from_slice(&[0x00, 0x00]);
+        full_bytes.extend_from_slice(&0xFFFF_FFFF_u32.to_le_bytes());
+        full_bytes.extend_from_slice(&[0xFE, 0xFF, 0x00, 0xE0]);
+        full_bytes.extend_from_slice(&(pf_item.len() as u32).to_le_bytes());
+        full_bytes.extend_from_slice(&pf_item);
+        full_bytes.extend_from_slice(&[0xFE, 0xFF, 0xDD, 0xE0, 0x00, 0x00, 0x00, 0x00]);
+        // PixelData (7FE0,0010) OW 2 bytes
+        full_bytes.extend_from_slice(&[0xE0, 0x7F, 0x10, 0x00]);
+        full_bytes.extend_from_slice(b"OW");
+        full_bytes.extend_from_slice(&[0x00, 0x00]);
+        full_bytes.extend_from_slice(&2_u32.to_le_bytes());
+        full_bytes.extend_from_slice(&[10, 0]);
+
+        fs::write(temp.path().join("enhanced_undef_un.dcm"), &full_bytes).unwrap();
+
+        let (catalog, report) = probe_directory(temp.path(), false).unwrap();
+        assert!(catalog.unreadable_files.is_empty());
+        assert!(catalog.malformed_mr_files.is_empty());
+        assert_eq!(report.series.len(), 1);
+        assert!(report.series[0].has_philips_scale_slope);
+        assert_eq!(
+            report.series[0].timing_scaling_groups[0].philips_scale_slope,
+            Some(0.25)
+        );
+
+        // 2. Enhanced MR with 0 items in SharedFunctionalGroupsSequence must be flagged malformed.
+        let empty_shared_dir = tempfile::tempdir().unwrap();
+        let mut bad_emr = InMemDicomObject::new_empty();
+        bad_emr.put_element(DataElement::new(
+            tags::SOP_CLASS_UID,
+            VR::UI,
+            ENHANCED_MR_IMAGE_STORAGE,
+        ));
+        bad_emr.put_element(DataElement::new(
+            tags::SOP_INSTANCE_UID,
+            VR::UI,
+            "1.2.840.10008.88.2.1",
+        ));
+        bad_emr.put_element(DataElement::new(
+            tags::SERIES_INSTANCE_UID,
+            VR::UI,
+            "1.2.840.10008.88.2",
+        ));
+        bad_emr.put_element(DataElement::new(tags::NUMBER_OF_FRAMES, VR::IS, "1"));
+        bad_emr.put_element(DataElement::new(
+            tags::SHARED_FUNCTIONAL_GROUPS_SEQUENCE,
+            VR::SQ,
+            DataSetSequence::empty(),
+        ));
+        bad_emr.put_element(DataElement::new(
+            tags::PER_FRAME_FUNCTIONAL_GROUPS_SEQUENCE,
+            VR::SQ,
+            DataSetSequence::from(vec![InMemDicomObject::new_empty()]),
+        ));
+        bad_emr.put_element(DataElement::new(
+            tags::PIXEL_DATA,
+            VR::OW,
+            PrimitiveValue::U16(vec![1_u16].into()),
+        ));
+        bad_emr
+            .with_meta(
+                FileMetaTableBuilder::new()
+                    .transfer_syntax(uids::EXPLICIT_VR_LITTLE_ENDIAN)
+                    .media_storage_sop_class_uid(ENHANCED_MR_IMAGE_STORAGE)
+                    .media_storage_sop_instance_uid("1.2.840.10008.88.2.1"),
+            )
+            .unwrap()
+            .write_to_file(empty_shared_dir.path().join("bad_shared.dcm"))
+            .unwrap();
+        let (bad_cat, _) = probe_directory(empty_shared_dir.path(), false).unwrap();
+        assert_eq!(bad_cat.malformed_mr_files.len(), 1);
+    }
 }

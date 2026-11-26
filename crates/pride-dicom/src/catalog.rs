@@ -6,10 +6,10 @@ use std::path::{Path, PathBuf};
 
 use dicom::core::Tag;
 use dicom::dictionary_std::tags;
-use dicom::object::{open_file, DefaultDicomObject, InMemDicomObject};
+use dicom::object::{DefaultDicomObject, InMemDicomObject};
 use serde::Serialize;
 
-use crate::philips::{decode_private_f64, PhilipsIntensityScaling};
+use crate::philips::{decode_private_f64, open_dicom_file, PhilipsIntensityScaling};
 use crate::{DicomError, Result, CLASSIC_MR_IMAGE_STORAGE, ENHANCED_MR_IMAGE_STORAGE};
 
 /// Storage representation of an ingested MR frame.
@@ -142,7 +142,7 @@ impl DicomCatalog {
                 if file_type.is_dir() {
                     pending.push(path);
                 } else if file_type.is_file() {
-                    match open_file(&path) {
+                    match open_dicom_file(&path) {
                         Ok(object) => match extract_mr_frames(&path, &object) {
                             ExtractedFile::NonMr => {
                                 skipped_non_mr_files += 1;
@@ -271,9 +271,9 @@ fn extract_mr_frames(path: &Path, object: &DefaultDicomObject) -> ExtractedFile 
                     "Enhanced MR image is missing SharedFunctionalGroupsSequence".to_string(),
                 );
             };
-            let Some(shared_items) = shared_el.items().filter(|items| items.len() <= 1) else {
+            let Some(shared_items) = shared_el.items().filter(|items| items.len() == 1) else {
                 return ExtractedFile::Malformed(
-                    "Enhanced MR SharedFunctionalGroupsSequence must contain at most one item"
+                    "Enhanced MR SharedFunctionalGroupsSequence must contain exactly one item"
                         .to_string(),
                 );
             };

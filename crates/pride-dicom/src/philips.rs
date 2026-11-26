@@ -1,13 +1,15 @@
 //! Philips private DICOM creator resolution, Implicit/Explicit VR private decoding,
 //! floating-point intensity decoding, and write-side scaling/window normalization.
 
+use std::fs;
 use std::io::Cursor;
+use std::path::Path;
 
 use dicom::core::header::HasLength;
 use dicom::core::{DataElement, PrimitiveValue, Tag, VR};
-use dicom::dictionary_std::tags;
+use dicom::dictionary_std::{tags, uids};
 use dicom::object::mem::InMemElement;
-use dicom::object::InMemDicomObject;
+use dicom::object::{from_reader, open_file, DefaultDicomObject, FileMetaTable, InMemDicomObject};
 use dicom::transfer_syntax::entries::IMPLICIT_VR_LITTLE_ENDIAN;
 use serde::Serialize;
 
@@ -62,6 +64,303 @@ const PHILIPS_MR_STALE_DD001_OFFSETS: &[u8] = &[
     0x79, 0x7a, 0x7e, 0x81, 0x86, 0x87, 0x95, 0x9e,
 ];
 const PHILIPS_MR_STALE_DD005_OFFSETS: &[u8] = &[0x0f, 0x3c];
+
+/// Open a DICOM file from disk, transparently normalizing Explicit VR Little Endian files that
+/// contain DICOM PS3.5 §6.2.2 undefined-length `VR::UN` sequences (which `dicom-rs` 0.9 otherwise
+/// rejects because it decodes their Implicit-VR items using the outer Explicit VR syntax).
+///
+/// # Errors
+/// Returns [`DicomError::DicomRead`] or [`DicomError::Io`].
+pub fn open_dicom_file(path: &Path) -> Result<DefaultDicomObject> {
+    if let Ok(obj) = open_file(path) {
+        return Ok(obj);
+    }
+    let raw = fs::read(path).map_err(|source| DicomError::Io {
+        action: "reading DICOM file",
+        path: path.to_path_buf(),
+        source,
+    })?;
+    if let Some(normalized) = normalize_part10_undef_un(&raw) {
+        if let Ok(obj) = from_reader(Cursor::new(normalized)) {
+            return Ok(obj);
+        }
+    }
+    open_file(path).map_err(|err| DicomError::DicomRead {
+        path: path.to_path_buf(),
+        detail: err.to_string(),
+    })
+}
+
+fn normalize_part10_undef_un(raw: &[u8]) -> Option<Vec<u8>> {
+    let meta_start = if raw.len() >= 132 && &raw[128..132] == b"DICM" {
+        128
+    } else if raw.len() >= 4 && &raw[0..4] == b"DICM" {
+        0
+    } else {
+        return None;
+    };
+    let mut cursor = Cursor::new(&raw[meta_start..]);
+    let meta = FileMetaTable::from_reader(&mut cursor).ok()?;
+    if meta.transfer_syntax().trim_end_matches(['\0', ' ']) != uids::EXPLICIT_VR_LITTLE_ENDIAN {
+        return None;
+    }
+    let dataset_start = meta_start + usize::try_from(cursor.position()).ok()?;
+    let (normalized_ds, changed) = normalize_explicit_vr_le_elements(&raw[dataset_start..], false)?;
+    if !changed {
+        return None;
+    }
+    let mut out = Vec::with_capacity(dataset_start + normalized_ds.len());
+    out.extend_from_slice(&raw[..dataset_start]);
+    out.extend_from_slice(&normalized_ds);
+    Some(out)
+}
+
+fn is_long_explicit_vr(vr: [u8; 2]) -> bool {
+    matches!(
+        &vr,
+        b"OB"
+            | b"OD"
+            | b"OF"
+            | b"OL"
+            | b"OV"
+            | b"OW"
+            | b"SQ"
+            | b"SV"
+            | b"UC"
+            | b"UN"
+            | b"UR"
+            | b"UT"
+            | b"UV"
+    )
+}
+
+fn read_u16_le(data: &[u8], pos: usize) -> Option<u16> {
+    let slice = data.get(pos..pos + 2)?;
+    Some(u16::from_le_bytes([slice[0], slice[1]]))
+}
+
+fn read_u32_le(data: &[u8], pos: usize) -> Option<u32> {
+    let slice = data.get(pos..pos + 4)?;
+    Some(u32::from_le_bytes([slice[0], slice[1], slice[2], slice[3]]))
+}
+
+fn normalize_explicit_vr_le_elements(
+    data: &[u8],
+    stop_at_item_delim: bool,
+) -> Option<(Vec<u8>, bool)> {
+    const UNDEF_LEN: u32 = 0xFFFF_FFFF;
+    let mut pos = 0usize;
+    let mut out = Vec::with_capacity(data.len());
+    let mut changed = false;
+
+    while pos < data.len() {
+        let group = read_u16_le(data, pos)?;
+        let elem = read_u16_le(data, pos + 2)?;
+        if group == 0xFFFE && elem == 0xE00D {
+            let len = read_u32_le(data, pos + 4)?;
+            if len != 0 || !stop_at_item_delim {
+                return None;
+            }
+            out.extend_from_slice(&data[pos..pos + 8]);
+            return Some((out, changed));
+        }
+        if group == 0xFFFE {
+            return None;
+        }
+        let vr = [*data.get(pos + 4)?, *data.get(pos + 5)?];
+        if is_long_explicit_vr(vr) {
+            let len = read_u32_le(data, pos + 8)?;
+            let val_start = pos + 12;
+            if &vr == b"UN" && len == UNDEF_LEN {
+                let (body_end, after_delim) = scan_implicit_vr_sequence_body(data, val_start)?;
+                let body = &data[val_start..body_end];
+                let defined_len = u32::try_from(body.len()).ok()?;
+                out.extend_from_slice(&data[pos..pos + 8]);
+                out.extend_from_slice(&defined_len.to_le_bytes());
+                out.extend_from_slice(body);
+                pos = after_delim;
+                changed = true;
+            } else if &vr == b"SQ" {
+                if len == UNDEF_LEN {
+                    let (seq_out, after_seq, sub_changed) =
+                        normalize_explicit_vr_le_sequence(&data[val_start..], true)?;
+                    out.extend_from_slice(&data[pos..pos + 12]);
+                    out.extend_from_slice(&seq_out);
+                    pos = val_start + after_seq;
+                    changed |= sub_changed;
+                } else {
+                    let end = val_start
+                        .checked_add(len as usize)
+                        .filter(|&e| e <= data.len())?;
+                    let (seq_out, _, sub_changed) =
+                        normalize_explicit_vr_le_sequence(&data[val_start..end], false)?;
+                    let new_len = u32::try_from(seq_out.len()).ok()?;
+                    out.extend_from_slice(&data[pos..pos + 8]);
+                    out.extend_from_slice(&new_len.to_le_bytes());
+                    out.extend_from_slice(&seq_out);
+                    pos = end;
+                    changed |= sub_changed;
+                }
+            } else if len == UNDEF_LEN {
+                // Encapsulated PixelData fragments (FFFE,E000 ... FFFE,E0DD): copy verbatim.
+                let (_, after_delim) = scan_implicit_vr_sequence_body(data, val_start)?;
+                out.extend_from_slice(&data[pos..after_delim]);
+                pos = after_delim;
+            } else {
+                let end = val_start
+                    .checked_add(len as usize)
+                    .filter(|&e| e <= data.len())?;
+                out.extend_from_slice(&data[pos..end]);
+                pos = end;
+            }
+        } else {
+            let len = usize::from(read_u16_le(data, pos + 6)?);
+            let end = (pos + 8).checked_add(len).filter(|&e| e <= data.len())?;
+            out.extend_from_slice(&data[pos..end]);
+            pos = end;
+        }
+    }
+
+    if stop_at_item_delim {
+        return None;
+    }
+    Some((out, changed))
+}
+
+fn normalize_explicit_vr_le_sequence(
+    data: &[u8],
+    undef_seq: bool,
+) -> Option<(Vec<u8>, usize, bool)> {
+    const UNDEF_LEN: u32 = 0xFFFF_FFFF;
+    let mut pos = 0usize;
+    let mut out = Vec::with_capacity(data.len());
+    let mut changed = false;
+
+    while pos < data.len() {
+        let group = read_u16_le(data, pos)?;
+        let elem = read_u16_le(data, pos + 2)?;
+        let len = read_u32_le(data, pos + 4)?;
+        if group == 0xFFFE && elem == 0xE0DD {
+            if len != 0 || !undef_seq {
+                return None;
+            }
+            out.extend_from_slice(&data[pos..pos + 8]);
+            return Some((out, pos + 8, changed));
+        }
+        if group != 0xFFFE || elem != 0xE000 {
+            return None;
+        }
+        let item_start = pos + 8;
+        if len == UNDEF_LEN {
+            let (item_out, sub_changed) =
+                normalize_explicit_vr_le_elements(&data[item_start..], true)?;
+            out.extend_from_slice(&data[pos..pos + 8]);
+            out.extend_from_slice(&item_out);
+            // Find exact consumed length in input slice by scanning item end.
+            let consumed = scan_explicit_vr_le_undefined_item(data, item_start)? - item_start;
+            pos = item_start + consumed;
+            changed |= sub_changed;
+        } else {
+            let end = item_start
+                .checked_add(len as usize)
+                .filter(|&e| e <= data.len())?;
+            let (item_out, sub_changed) =
+                normalize_explicit_vr_le_elements(&data[item_start..end], false)?;
+            let new_len = u32::try_from(item_out.len()).ok()?;
+            out.extend_from_slice(&data[pos..pos + 4]);
+            out.extend_from_slice(&new_len.to_le_bytes());
+            out.extend_from_slice(&item_out);
+            pos = end;
+            changed |= sub_changed;
+        }
+    }
+
+    if undef_seq {
+        return None;
+    }
+    Some((out, pos, changed))
+}
+
+fn scan_explicit_vr_le_undefined_item(data: &[u8], start: usize) -> Option<usize> {
+    const UNDEF_LEN: u32 = 0xFFFF_FFFF;
+    let mut pos = start;
+    while pos < data.len() {
+        let group = read_u16_le(data, pos)?;
+        let elem = read_u16_le(data, pos + 2)?;
+        if group == 0xFFFE && elem == 0xE00D {
+            let len = read_u32_le(data, pos + 4)?;
+            return (len == 0).then_some(pos + 8);
+        }
+        if group == 0xFFFE {
+            return None;
+        }
+        let vr = [*data.get(pos + 4)?, *data.get(pos + 5)?];
+        if is_long_explicit_vr(vr) {
+            let len = read_u32_le(data, pos + 8)?;
+            let val_start = pos + 12;
+            if (&vr == b"UN" || &vr != b"SQ") && len == UNDEF_LEN {
+                let (_, after_delim) = scan_implicit_vr_sequence_body(data, val_start)?;
+                pos = after_delim;
+            } else if &vr == b"SQ" && len == UNDEF_LEN {
+                let (_, after_seq, _) =
+                    normalize_explicit_vr_le_sequence(&data[val_start..], true)?;
+                pos = val_start + after_seq;
+            } else {
+                pos = val_start
+                    .checked_add(len as usize)
+                    .filter(|&e| e <= data.len())?;
+            }
+        } else {
+            let len = usize::from(read_u16_le(data, pos + 6)?);
+            pos = (pos + 8).checked_add(len).filter(|&e| e <= data.len())?;
+        }
+    }
+    None
+}
+
+fn scan_implicit_vr_sequence_body(data: &[u8], start: usize) -> Option<(usize, usize)> {
+    const UNDEF_LEN: u32 = 0xFFFF_FFFF;
+    let mut pos = start;
+    while pos < data.len() {
+        let group = read_u16_le(data, pos)?;
+        let elem = read_u16_le(data, pos + 2)?;
+        let len = read_u32_le(data, pos + 4)?;
+        if group == 0xFFFE && elem == 0xE0DD {
+            return (len == 0).then_some((pos, pos + 8));
+        }
+        if group != 0xFFFE || elem != 0xE000 {
+            return None;
+        }
+        pos += 8;
+        if len == UNDEF_LEN {
+            pos = scan_implicit_vr_undefined_item(data, pos)?;
+        } else {
+            pos = pos.checked_add(len as usize).filter(|&e| e <= data.len())?;
+        }
+    }
+    None
+}
+
+fn scan_implicit_vr_undefined_item(data: &[u8], start: usize) -> Option<usize> {
+    const UNDEF_LEN: u32 = 0xFFFF_FFFF;
+    let mut pos = start;
+    while pos < data.len() {
+        let group = read_u16_le(data, pos)?;
+        let elem = read_u16_le(data, pos + 2)?;
+        let len = read_u32_le(data, pos + 4)?;
+        if group == 0xFFFE && elem == 0xE00D {
+            return (len == 0).then_some(pos + 8);
+        }
+        pos += 8;
+        if len == UNDEF_LEN {
+            let (_, after_seq) = scan_implicit_vr_sequence_body(data, pos)?;
+            pos = after_seq;
+        } else {
+            pos = pos.checked_add(len as usize).filter(|&e| e <= data.len())?;
+        }
+    }
+    None
+}
 
 /// Construct a private DICOM tag from its odd group, creator block (`0x10..=0xFF`), and offset.
 pub const fn private_tag(group: u16, block: u8, offset: u8) -> Tag {

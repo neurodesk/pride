@@ -96,29 +96,31 @@ impl QuantitativeRescale {
     /// `1..=65535` = valid quantitative value).
     ///
     /// # Errors
-    /// Returns [`DicomError::Scaling`] if a finite value falls outside the representable range
-    /// `[intercept + 1 * slope, intercept + 65535 * slope]` (beyond `f32` rounding tolerance of
-    /// `1e-4` quantization steps) rather than silently clamping.
+    /// Returns [`DicomError::Scaling`] if a finite `f32` value falls outside the representable
+    /// `[min_phys, max_phys]` endpoints (compared in `f32` precision) rather than silently clamping.
     pub fn encode(self, value: Option<f32>) -> Result<u16> {
         let Some(v) = value.filter(|v| v.is_finite()) else {
             return Ok(0);
         };
-        let raw = (f64::from(v) - self.intercept) / self.slope;
         let min_stored = f64::from(QUANTITATIVE_MIN_STORED);
         let max_stored = f64::from(u16::MAX);
-        const BOUNDARY_TOLERANCE_STEPS: f64 = 1e-4;
-        if !raw.is_finite()
-            || raw < min_stored - BOUNDARY_TOLERANCE_STEPS
-            || raw > max_stored + BOUNDARY_TOLERANCE_STEPS
-        {
-            let min_phys = min_stored * self.slope + self.intercept;
-            let max_phys = max_stored * self.slope + self.intercept;
+        let min_phys = min_stored * self.slope + self.intercept;
+        let max_phys = max_stored * self.slope + self.intercept;
+        let min_phys_f32 = min_phys as f32;
+        let max_phys_f32 = max_phys as f32;
+        if v < min_phys_f32 || v > max_phys_f32 {
             return Err(DicomError::Scaling {
                 reason: format!(
                     "quantitative value {v} is outside representable range [{min_phys}, {max_phys}] \
                      (slope={}, intercept={})",
                     self.slope, self.intercept
                 ),
+            });
+        }
+        let raw = (f64::from(v) - self.intercept) / self.slope;
+        if !raw.is_finite() {
+            return Err(DicomError::Scaling {
+                reason: format!("non-finite encoded pixel for value {v}"),
             });
         }
         Ok(raw.round().clamp(min_stored, max_stored) as u16)
@@ -273,17 +275,20 @@ mod tests {
         assert_eq!(scale.encode(Some(45.23)).unwrap(), 4523);
         let decoded = f64::from(scale.encode(Some(45.23)).unwrap()) * scale.slope + scale.intercept;
         assert!((decoded - 45.23).abs() < 1e-6);
-        // Out-of-range values (including within half a step beyond the declared endpoints) must fail.
+        // Exact f32 endpoint comparison: reject values strictly outside [min_phys, max_phys].
         assert_eq!(scale.encode(Some(0.01)).unwrap(), 1);
         assert_eq!(scale.encode(Some(655.35)).unwrap(), u16::MAX);
         assert!(scale.encode(Some(0.0)).is_err());
         assert!(scale.encode(Some(0.006)).is_err());
+        assert!(scale.encode(Some(0.009_999_5)).is_err());
         assert!(scale.encode(Some(655.354)).is_err());
         assert!(scale.encode(Some(1000.0)).is_err());
 
-        // Shifting intercept by -0.01 allows exact 0.00 ms at SV = 1 while keeping SV = 0 reserved.
+        // Shifting intercept by -0.01 allows exact [0.00, 655.34] ms while keeping SV = 0 reserved.
         let zero_inclusive = QuantitativeRescale::fixed(0.01, -0.01).unwrap();
         assert_eq!(zero_inclusive.encode(Some(0.0)).unwrap(), 1);
+        assert_eq!(zero_inclusive.encode(Some(655.34)).unwrap(), u16::MAX);
+        assert!(zero_inclusive.encode(Some(655.35)).is_err());
     }
 
     #[test]

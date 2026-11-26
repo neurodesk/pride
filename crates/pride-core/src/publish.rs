@@ -37,9 +37,9 @@ pub fn is_valid_derived_filename(name: &str) -> bool {
 ///
 /// Every file is first copied, flushed (`sync_all`), and size-verified in a private sibling staging
 /// directory so partial copies are never visible under final names in `output_dir`. Completed files
-/// are then exposed via atomic non-overwriting links (`hard_link`, with `create_new` fallback).
-/// Rollback removes only files created by this call and never deletes pre-existing files belonging
-/// to another writer.
+/// are then exposed via atomic non-overwriting same-volume hard links (`fs::hard_link`), failing
+/// loudly if the destination filesystem does not support hard links. Rollback removes only files
+/// created by this call and never deletes pre-existing files belonging to another writer.
 ///
 /// Originals remain intact inside `derived_dir` for post-job inspection.
 ///

@@ -12,6 +12,4 @@ pride-core = { path = "../pride-core" }
 pride-dicom = { path = "../pride-dicom" }
 serde_json = { workspace = true }
 sysinfo = { workspace = true }
-
-[dev-dependencies]
 tempfile = { workspace = true }

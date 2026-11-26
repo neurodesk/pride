@@ -382,31 +382,83 @@ fn run_self_check(
                     cmd_rel
                 )
             })?;
-        let actual_cmd_sha = sha256_reader(&mut cmd_file, &cmd_path)?;
-        if !actual_cmd_sha.eq_ignore_ascii_case(expected_cmd_sha) {
-            bail!(
-                "SHA-256 mismatch for self-check command {}: expected {}, got {}",
-                cmd_path.display(),
-                expected_cmd_sha,
-                actual_cmd_sha
-            );
-        }
         let fallback_log = canon_bundle_dir.join("self-check.log");
         let target_log = log_path.unwrap_or(&fallback_log);
-        // On Linux, execute the already-verified open file descriptor via /proc/self/fd/<fd> so
-        // path substitution after hashing is impossible. On Windows, open_confined_file opens
-        // cmd_file with FILE_SHARE_READ only, blocking write/rename/delete while held open here.
-        #[cfg(target_os = "linux")]
-        let exec_target = {
-            use std::os::fd::AsRawFd;
-            PathBuf::from(format!("/proc/self/fd/{}", cmd_file.as_raw_fd()))
-        };
-        #[cfg(not(target_os = "linux"))]
-        let exec_target = cmd_path.clone();
 
-        run_captured(&exec_target, &manifest.self_check.args, target_log)
-            .with_context(|| format!("running preflight self-check {}", cmd_path.display()))?;
-        drop(cmd_file);
+        #[cfg(unix)]
+        {
+            use std::io::{Cursor, Read, Write};
+            use std::os::unix::fs::OpenOptionsExt;
+
+            let mut verified_bytes = Vec::new();
+            cmd_file
+                .read_to_end(&mut verified_bytes)
+                .with_context(|| format!("reading self-check command {}", cmd_path.display()))?;
+            let actual_cmd_sha = sha256_reader(&mut Cursor::new(&verified_bytes), &cmd_path)?;
+            if !actual_cmd_sha.eq_ignore_ascii_case(expected_cmd_sha) {
+                bail!(
+                    "SHA-256 mismatch for self-check command {}: expected {}, got {}",
+                    cmd_path.display(),
+                    expected_cmd_sha,
+                    actual_cmd_sha
+                );
+            }
+            // Write the verified bytes to a private 0700 directory with mode 0500 (read+exec only)
+            // and close the handle before execution so neither concurrent writers in bundle_dir nor
+            // O_CLOEXEC script-interpreter issues can occur.
+            let exec_dir = tempfile::Builder::new()
+                .prefix("pride-selfcheck-")
+                .tempdir()
+                .context("creating private self-check execution directory")?;
+            let exec_name = cmd_path
+                .file_name()
+                .unwrap_or_else(|| std::ffi::OsStr::new("self-check-cmd"));
+            let immutable_copy = exec_dir.path().join(exec_name);
+            {
+                let mut out = fs::OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .mode(0o500)
+                    .open(&immutable_copy)
+                    .with_context(|| {
+                        format!(
+                            "staging immutable self-check binary {}",
+                            immutable_copy.display()
+                        )
+                    })?;
+                out.write_all(&verified_bytes).with_context(|| {
+                    format!(
+                        "writing immutable self-check binary {}",
+                        immutable_copy.display()
+                    )
+                })?;
+                out.sync_all().with_context(|| {
+                    format!(
+                        "flushing immutable self-check binary {}",
+                        immutable_copy.display()
+                    )
+                })?;
+            }
+            run_captured(&immutable_copy, &manifest.self_check.args, target_log)
+                .with_context(|| format!("running preflight self-check {}", cmd_path.display()))?;
+        }
+        #[cfg(not(unix))]
+        {
+            let actual_cmd_sha = sha256_reader(&mut cmd_file, &cmd_path)?;
+            if !actual_cmd_sha.eq_ignore_ascii_case(expected_cmd_sha) {
+                bail!(
+                    "SHA-256 mismatch for self-check command {}: expected {}, got {}",
+                    cmd_path.display(),
+                    expected_cmd_sha,
+                    actual_cmd_sha
+                );
+            }
+            // On Windows, open_confined_file holds FILE_SHARE_READ only, preventing concurrent
+            // modification, rename, or deletion while cmd_file remains open during execution.
+            run_captured(&cmd_path, &manifest.self_check.args, target_log)
+                .with_context(|| format!("running preflight self-check {}", cmd_path.display()))?;
+            drop(cmd_file);
+        }
     }
     Ok(())
 }
@@ -447,17 +499,20 @@ mod tests {
         .unwrap();
         assert!(run_self_check(&manifest, &real_dir, None).is_ok());
         assert!(run_self_check(&manifest, &link_dir, None).is_err());
+        // Trailing separator must NOT bypass symlink detection on Unix.
+        let link_with_slash = PathBuf::from(format!("{}/", link_dir.display()));
+        assert!(run_self_check(&manifest, &link_with_slash, None).is_err());
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(unix)]
     #[test]
-    fn self_check_executes_verified_binary_via_open_fd() {
+    fn self_check_executes_verified_binary_and_script_from_immutable_copy() {
         let temp = tempfile::tempdir().unwrap();
         let bundle = temp.path().join("bundle");
         fs::create_dir_all(&bundle).unwrap();
         let bin_copy = bundle.join("true_bin");
         fs::copy("/bin/true", &bin_copy).unwrap();
-        let sha = pride_core::manifest::sha256_file(&bin_copy).unwrap();
+        let sha_bin = pride_core::manifest::sha256_file(&bin_copy).unwrap();
         let manifest_path = bundle.join("app.toml");
         fs::write(
             &manifest_path,
@@ -475,13 +530,43 @@ mod tests {
                  max_series = 1\n\
                  [self_check]\n\
                  command = \"true_bin\"\n\
-                 command_sha256 = \"{sha}\"\n\
+                 command_sha256 = \"{sha_bin}\"\n\
                  min_free_ram_mib = 1\n"
             ),
         )
         .unwrap();
         let manifest = AppManifest::load(&manifest_path).unwrap();
-        let log_path = temp.path().join("sc.log");
+        let log_path = temp.path().join("sc_bin.log");
         run_self_check(&manifest, &bundle, Some(&log_path)).unwrap();
+
+        // Executable #!/bin/sh scripts must also succeed through the immutable staging path.
+        let script_path = bundle.join("check.sh");
+        fs::write(&script_path, "#!/bin/sh\necho ok\n").unwrap();
+        let sha_script = pride_core::manifest::sha256_file(&script_path).unwrap();
+        fs::write(
+            &manifest_path,
+            format!(
+                "id = \"test\"\n\
+                 version = \"0.1.0\"\n\
+                 runtime_tier = \"native-cli\"\n\
+                 [pride]\n\
+                 package_name = \"Test\"\n\
+                 install_dir = \"inlineTest\"\n\
+                 entrypoint = \"pride-launch.pl\"\n\
+                 work_dir_name = \"test-work\"\n\
+                 [inputs]\n\
+                 min_series = 1\n\
+                 max_series = 1\n\
+                 [self_check]\n\
+                 command = \"check.sh\"\n\
+                 command_sha256 = \"{sha_script}\"\n\
+                 min_free_ram_mib = 1\n"
+            ),
+        )
+        .unwrap();
+        let script_manifest = AppManifest::load(&manifest_path).unwrap();
+        let script_log = temp.path().join("sc_script.log");
+        run_self_check(&script_manifest, &bundle, Some(&script_log)).unwrap();
+        assert!(fs::read_to_string(&script_log).unwrap().contains("ok"));
     }
 }

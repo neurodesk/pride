@@ -366,13 +366,21 @@ impl AppManifest {
         Ok(())
     }
 
-    /// Validate that `bundle_dir` is an existing real directory (not a symbolic link) and return
-    /// its canonical path.
+    /// Validate that `bundle_dir` is an existing real directory (not a symbolic link, even when
+    /// passed with a trailing path separator) and return its canonical path.
     ///
     /// # Errors
     /// Returns [`PrideError::SymlinkRefused`] or [`PrideError::Io`].
     pub fn validate_bundle_root(bundle_dir: &Path) -> Result<PathBuf> {
-        let root_meta = fs::symlink_metadata(bundle_dir).map_err(|source| PrideError::Io {
+        // Strip trailing path separators via Path::components() so Unix symlink_metadata inspects
+        // the directory entry itself rather than following a symlinked directory.
+        let normalized: PathBuf = bundle_dir.components().collect();
+        let target = if normalized.as_os_str().is_empty() {
+            bundle_dir
+        } else {
+            normalized.as_path()
+        };
+        let root_meta = fs::symlink_metadata(target).map_err(|source| PrideError::Io {
             action: "inspecting bundle root",
             path: bundle_dir.to_path_buf(),
             source,
@@ -392,7 +400,7 @@ impl AppManifest {
                 ),
             });
         }
-        fs::canonicalize(bundle_dir).map_err(|source| PrideError::Io {
+        fs::canonicalize(target).map_err(|source| PrideError::Io {
             action: "canonicalizing bundle root",
             path: bundle_dir.to_path_buf(),
             source,
