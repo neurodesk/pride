@@ -108,19 +108,21 @@ impl QuantitativeRescale {
         let max_phys = max_stored * self.slope + self.intercept;
         let min_phys_f32 = min_phys as f32;
         let max_phys_f32 = max_phys as f32;
-        if v < min_phys_f32 || v > max_phys_f32 {
+        let raw = (f64::from(v) - self.intercept) / self.slope;
+        if !raw.is_finite()
+            || !min_phys_f32.is_finite()
+            || !max_phys_f32.is_finite()
+            || v < min_phys_f32
+            || v > max_phys_f32
+            || raw < min_stored - 0.5
+            || raw > max_stored + 0.5
+        {
             return Err(DicomError::Scaling {
                 reason: format!(
                     "quantitative value {v} is outside representable range [{min_phys}, {max_phys}] \
                      (slope={}, intercept={})",
                     self.slope, self.intercept
                 ),
-            });
-        }
-        let raw = (f64::from(v) - self.intercept) / self.slope;
-        if !raw.is_finite() {
-            return Err(DicomError::Scaling {
-                reason: format!("non-finite encoded pixel for value {v}"),
             });
         }
         Ok(raw.round().clamp(min_stored, max_stored) as u16)
@@ -289,6 +291,10 @@ mod tests {
         assert_eq!(zero_inclusive.encode(Some(0.0)).unwrap(), 1);
         assert_eq!(zero_inclusive.encode(Some(655.34)).unwrap(), u16::MAX);
         assert!(zero_inclusive.encode(Some(655.35)).is_err());
+
+        // Underflowed positive f32 range (both endpoints rounding to 0.0_f32) must still reject 0.0.
+        let subnormal_scale = QuantitativeRescale::fixed(1e-50, 0.0).unwrap();
+        assert!(subnormal_scale.encode(Some(0.0)).is_err());
     }
 
     #[test]

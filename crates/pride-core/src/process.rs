@@ -39,9 +39,9 @@ where
         .stdout(Stdio::from(stdout_file))
         .stderr(Stdio::from(stderr_file))
         .status()
-        .map_err(|err| PrideError::ProcessFailed {
+        .map_err(|source| PrideError::ProcessStart {
             program: program_label.clone(),
-            detail: format!("could not start process: {err}"),
+            source,
         })?;
 
     if !status.success() {

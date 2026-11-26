@@ -80,7 +80,15 @@ pub enum PrideError {
     #[error("required asset not found: '{path}'")]
     MissingAsset { path: PathBuf },
 
-    /// Child process failed to spawn or returned a non-zero exit status.
+    /// Child process failed to start (e.g. missing binary or `noexec` mount).
+    #[error("failed to start command '{program}': {source}")]
+    ProcessStart {
+        program: String,
+        #[source]
+        source: std::io::Error,
+    },
+
+    /// Child process returned a non-zero exit status.
     #[error("command '{program}' failed: {detail}")]
     ProcessFailed { program: String, detail: String },
 

@@ -510,6 +510,13 @@ mod tests {
         //    per-frame 2005,xx0F element is encoded as VR=UN with Undefined Length (0xFFFF_FFFF)
         //    containing an Implicit VR Little Endian item with ScaleSlope = 0.25 (DICOM PS3.5 §6.2.2).
         let mut priv_inner = InMemDicomObject::new_empty();
+        // Include InStackPositionNumber before Philips tags (triggers silent misparse in dicom-rs
+        // 0.9 if open_dicom_file does not normalize undefined-length UN before parsing).
+        priv_inner.put_element(DataElement::new(
+            tags::IN_STACK_POSITION_NUMBER,
+            VR::UL,
+            PrimitiveValue::from(1_u32),
+        ));
         priv_inner.put_element(DataElement::new(
             Tag(PHILIPS_MR_GROUP, 0x0010),
             VR::LO,

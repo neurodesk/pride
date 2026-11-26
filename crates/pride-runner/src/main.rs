@@ -388,7 +388,7 @@ fn run_self_check(
         #[cfg(unix)]
         {
             use std::io::{Cursor, Read, Write};
-            use std::os::unix::fs::OpenOptionsExt;
+            use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 
             let mut verified_bytes = Vec::new();
             cmd_file
@@ -403,44 +403,107 @@ fn run_self_check(
                     actual_cmd_sha
                 );
             }
-            // Write the verified bytes to a private 0700 directory with mode 0500 (read+exec only)
-            // and close the handle before execution so neither concurrent writers in bundle_dir nor
-            // O_CLOEXEC script-interpreter issues can occur.
-            let exec_dir = tempfile::Builder::new()
-                .prefix("pride-selfcheck-")
-                .tempdir()
-                .context("creating private self-check execution directory")?;
+            // Stage the verified bytes into an explicit owner-only (0700) directory with mode 0500
+            // (read+exec only) so neither concurrent bundle writers nor group members can swap the
+            // entry. Try std::env::temp_dir() first; if that mount is `noexec` (PermissionDenied on
+            // spawn), fall back to an owner-only staging directory beside the bundle or log dir.
             let exec_name = cmd_path
                 .file_name()
                 .unwrap_or_else(|| std::ffi::OsStr::new("self-check-cmd"));
-            let immutable_copy = exec_dir.path().join(exec_name);
-            {
-                let mut out = fs::OpenOptions::new()
-                    .write(true)
-                    .create_new(true)
-                    .mode(0o500)
-                    .open(&immutable_copy)
-                    .with_context(|| {
-                        format!(
-                            "staging immutable self-check binary {}",
-                            immutable_copy.display()
-                        )
+            let stage_and_run =
+                |parent_opt: Option<&Path>| -> std::result::Result<(), pride_core::PrideError> {
+                    let mut builder = tempfile::Builder::new();
+                    builder
+                        .prefix(".pride-selfcheck-")
+                        .permissions(fs::Permissions::from_mode(0o700));
+                    let exec_dir = match parent_opt {
+                        Some(parent) => builder.tempdir_in(parent),
+                        None => builder.tempdir(),
+                    }
+                    .map_err(|source| pride_core::PrideError::Io {
+                        action: "creating private 0700 self-check directory",
+                        path: parent_opt
+                            .map(Path::to_path_buf)
+                            .unwrap_or_else(std::env::temp_dir),
+                        source,
                     })?;
-                out.write_all(&verified_bytes).with_context(|| {
-                    format!(
-                        "writing immutable self-check binary {}",
-                        immutable_copy.display()
-                    )
-                })?;
-                out.sync_all().with_context(|| {
-                    format!(
-                        "flushing immutable self-check binary {}",
-                        immutable_copy.display()
-                    )
-                })?;
+                    // Explicitly apply 0700 post-create as well so restrictive/permissive umask never
+                    // leaves group/other bits set.
+                    fs::set_permissions(exec_dir.path(), fs::Permissions::from_mode(0o700))
+                        .map_err(|source| pride_core::PrideError::Io {
+                            action: "enforcing 0700 permissions on self-check directory",
+                            path: exec_dir.path().to_path_buf(),
+                            source,
+                        })?;
+                    let immutable_copy = exec_dir.path().join(exec_name);
+                    {
+                        let mut out = fs::OpenOptions::new()
+                            .write(true)
+                            .create_new(true)
+                            .mode(0o500)
+                            .open(&immutable_copy)
+                            .map_err(|source| pride_core::PrideError::Io {
+                                action: "staging immutable self-check binary",
+                                path: immutable_copy.clone(),
+                                source,
+                            })?;
+                        out.write_all(&verified_bytes).map_err(|source| {
+                            pride_core::PrideError::Io {
+                                action: "writing immutable self-check binary",
+                                path: immutable_copy.clone(),
+                                source,
+                            }
+                        })?;
+                        out.sync_all()
+                            .map_err(|source| pride_core::PrideError::Io {
+                                action: "flushing immutable self-check binary",
+                                path: immutable_copy.clone(),
+                                source,
+                            })?;
+                    }
+                    run_captured(&immutable_copy, &manifest.self_check.args, target_log)
+                };
+
+            match stage_and_run(None) {
+                Ok(()) => {}
+                Err(pride_core::PrideError::ProcessStart { source, .. })
+                    if source.kind() == std::io::ErrorKind::PermissionDenied =>
+                {
+                    // Temporary mount may be `noexec`; retry in writable log parent or bundle dir.
+                    let mut fallback_err = None;
+                    let mut succeeded = false;
+                    for alt in [
+                        log_path.and_then(|p| p.parent()),
+                        Some(canon_bundle_dir.as_path()),
+                    ]
+                    .into_iter()
+                    .flatten()
+                    {
+                        match stage_and_run(Some(alt)) {
+                            Ok(()) => {
+                                succeeded = true;
+                                break;
+                            }
+                            Err(err) => fallback_err = Some(err),
+                        }
+                    }
+                    if !succeeded {
+                        if let Some(err) = fallback_err {
+                            return Err(err).with_context(|| {
+                                format!(
+                                    "running preflight self-check {} after noexec fallback",
+                                    cmd_path.display()
+                                )
+                            });
+                        }
+                    }
+                }
+                Err(err) => {
+                    return Err(err).with_context(|| {
+                        format!("running preflight self-check {}", cmd_path.display())
+                    });
+                }
             }
-            run_captured(&immutable_copy, &manifest.self_check.args, target_log)
-                .with_context(|| format!("running preflight self-check {}", cmd_path.display()))?;
         }
         #[cfg(not(unix))]
         {
@@ -539,9 +602,13 @@ mod tests {
         let log_path = temp.path().join("sc_bin.log");
         run_self_check(&manifest, &bundle, Some(&log_path)).unwrap();
 
-        // Executable #!/bin/sh scripts must also succeed through the immutable staging path.
+        // Executable #!/bin/sh scripts must also succeed through the immutable 0700 staging path.
         let script_path = bundle.join("check.sh");
-        fs::write(&script_path, "#!/bin/sh\necho ok\n").unwrap();
+        fs::write(
+            &script_path,
+            "#!/bin/sh\necho ok\nstat -c '%a' \"$(dirname \"$0\")\"\n",
+        )
+        .unwrap();
         let sha_script = pride_core::manifest::sha256_file(&script_path).unwrap();
         fs::write(
             &manifest_path,
@@ -567,6 +634,8 @@ mod tests {
         let script_manifest = AppManifest::load(&manifest_path).unwrap();
         let script_log = temp.path().join("sc_script.log");
         run_self_check(&script_manifest, &bundle, Some(&script_log)).unwrap();
-        assert!(fs::read_to_string(&script_log).unwrap().contains("ok"));
+        let log_body = fs::read_to_string(&script_log).unwrap();
+        assert!(log_body.contains("ok"));
+        assert!(log_body.contains("700"));
     }
 }
