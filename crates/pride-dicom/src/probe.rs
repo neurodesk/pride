@@ -712,7 +712,8 @@ mod tests {
 
         // 4. Conflicting Part 10 File Meta vs Dataset identifiers (MR-in-meta / CT-in-dataset,
         // CT-in-meta / MR-in-dataset, and genuinely absent MediaStorageSOPInstanceUID), empty
-        // PixelData, and text-VR PixelData must all be flagged with their specific reasons.
+        // PixelData, text-VR PixelData, and truncated native PixelData must all be flagged with
+        // their specific reasons.
         let bad_meta_dir = tempfile::tempdir().unwrap();
         let ct_class = "1.2.840.10008.5.1.4.1.1.2";
         let write_part10 = |name: &str,
@@ -720,7 +721,9 @@ mod tests {
                             ds_cls: &str,
                             meta_sop: Option<&str>,
                             ds_sop: &str,
+                            dims: Option<(u16, u16, u16)>,
                             pixel_elem: DataElement<InMemDicomObject>| {
+            use dicom::transfer_syntax::entries::EXPLICIT_VR_LITTLE_ENDIAN;
             let mut obj = InMemDicomObject::new_empty();
             obj.put_element(DataElement::new(tags::SOP_CLASS_UID, VR::UI, ds_cls));
             obj.put_element(DataElement::new(tags::SOP_INSTANCE_UID, VR::UI, ds_sop));
@@ -729,18 +732,84 @@ mod tests {
                 VR::UI,
                 "1.2.840.10008.88.10",
             ));
-            obj.put_element(pixel_elem);
-            let mut meta_builder = FileMetaTableBuilder::new()
-                .transfer_syntax(uids::EXPLICIT_VR_LITTLE_ENDIAN)
-                .media_storage_sop_class_uid(meta_cls);
-            if let Some(msop) = meta_sop {
-                meta_builder = meta_builder.media_storage_sop_instance_uid(msop);
+            if let Some((rows, cols, bits_alloc)) = dims {
+                obj.put_element(DataElement::new(
+                    tags::SAMPLES_PER_PIXEL,
+                    VR::US,
+                    PrimitiveValue::from(1_u16),
+                ));
+                obj.put_element(DataElement::new(
+                    tags::ROWS,
+                    VR::US,
+                    PrimitiveValue::from(rows),
+                ));
+                obj.put_element(DataElement::new(
+                    tags::COLUMNS,
+                    VR::US,
+                    PrimitiveValue::from(cols),
+                ));
+                obj.put_element(DataElement::new(
+                    tags::BITS_ALLOCATED,
+                    VR::US,
+                    PrimitiveValue::from(bits_alloc),
+                ));
             }
-            let mut file_obj = obj.with_exact_meta(meta_builder.build().unwrap());
-            file_obj.meta_mut().update_information_group_length();
-            file_obj
-                .write_to_file(bad_meta_dir.path().join(name))
-                .unwrap();
+            obj.put_element(pixel_elem);
+            let out_path = bad_meta_dir.path().join(name);
+            if let Some(msop) = meta_sop {
+                let meta = FileMetaTableBuilder::new()
+                    .transfer_syntax(uids::EXPLICIT_VR_LITTLE_ENDIAN)
+                    .media_storage_sop_class_uid(meta_cls)
+                    .media_storage_sop_instance_uid(msop)
+                    .build()
+                    .unwrap();
+                let mut file_obj = obj.with_exact_meta(meta);
+                file_obj.meta_mut().update_information_group_length();
+                file_obj.write_to_file(&out_path).unwrap();
+            } else {
+                // Build raw Part 10 bytes omitting tag (0002,0003) completely (since
+                // FileMetaTable::write always emits a zero-length (0002,0003) element).
+                let pad_ui = |uid: &str| -> Vec<u8> {
+                    let mut b = uid.as_bytes().to_vec();
+                    if b.len() % 2 == 1 {
+                        b.push(0);
+                    }
+                    b
+                };
+                let cls_bytes = pad_ui(meta_cls);
+                let ts_bytes = pad_ui(uids::EXPLICIT_VR_LITTLE_ENDIAN);
+                let mut meta_body = Vec::new();
+                // (0002,0001) FileMetaInformationVersion OB 00 01
+                meta_body.extend_from_slice(&[0x02, 0x00, 0x01, 0x00]);
+                meta_body.extend_from_slice(b"OB\0\0");
+                meta_body.extend_from_slice(&2_u32.to_le_bytes());
+                meta_body.extend_from_slice(&[0x00, 0x01]);
+                // (0002,0002) MediaStorageSOPClassUID UI
+                meta_body.extend_from_slice(&[0x02, 0x00, 0x02, 0x00]);
+                meta_body.extend_from_slice(b"UI");
+                meta_body.extend_from_slice(&(cls_bytes.len() as u16).to_le_bytes());
+                meta_body.extend_from_slice(&cls_bytes);
+                // (0002,0010) TransferSyntaxUID UI (no (0002,0003) tag written at all)
+                meta_body.extend_from_slice(&[0x02, 0x00, 0x10, 0x00]);
+                meta_body.extend_from_slice(b"UI");
+                meta_body.extend_from_slice(&(ts_bytes.len() as u16).to_le_bytes());
+                meta_body.extend_from_slice(&ts_bytes);
+                assert!(
+                    !meta_body.windows(4).any(|w| w == [0x02, 0x00, 0x03, 0x00]),
+                    "(0002,0003) tag must be genuinely absent from raw Part 10 file meta"
+                );
+                let mut raw = vec![0_u8; 128];
+                raw.extend_from_slice(b"DICM");
+                // (0002,0000) FileMetaInformationGroupLength UL
+                raw.extend_from_slice(&[0x02, 0x00, 0x00, 0x00]);
+                raw.extend_from_slice(b"UL");
+                raw.extend_from_slice(&4_u16.to_le_bytes());
+                raw.extend_from_slice(&(meta_body.len() as u32).to_le_bytes());
+                raw.extend_from_slice(&meta_body);
+                obj.write_dataset_with_ts(&mut raw, &EXPLICIT_VR_LITTLE_ENDIAN.erased())
+                    .unwrap();
+                fs::write(&out_path, &raw).unwrap();
+            }
         };
 
         write_part10(
@@ -749,6 +818,7 @@ mod tests {
             ct_class,
             Some("1.2.840.10008.88.10.1"),
             "1.2.840.10008.88.10.99",
+            None,
             DataElement::new(
                 tags::PIXEL_DATA,
                 VR::OW,
@@ -761,19 +831,21 @@ mod tests {
             CLASSIC_MR_IMAGE_STORAGE,
             Some("1.2.840.10008.88.10.2"),
             "1.2.840.10008.88.10.2",
+            None,
             DataElement::new(
                 tags::PIXEL_DATA,
                 VR::OW,
                 PrimitiveValue::U16(vec![1_u16].into()),
             ),
         );
-        // Correctly encoded Part 10 file with (0002,0003) MediaStorageSOPInstanceUID absent.
+        // Correctly encoded Part 10 file with (0002,0003) MediaStorageSOPInstanceUID truly absent.
         write_part10(
             "missing_meta_sop.dcm",
             CLASSIC_MR_IMAGE_STORAGE,
             CLASSIC_MR_IMAGE_STORAGE,
             None,
             "1.2.840.10008.88.10.3",
+            None,
             DataElement::new(
                 tags::PIXEL_DATA,
                 VR::OW,
@@ -786,6 +858,7 @@ mod tests {
             CLASSIC_MR_IMAGE_STORAGE,
             Some("1.2.840.10008.88.10.4"),
             "1.2.840.10008.88.10.4",
+            None,
             DataElement::new(
                 tags::PIXEL_DATA,
                 VR::OW,
@@ -798,13 +871,28 @@ mod tests {
             CLASSIC_MR_IMAGE_STORAGE,
             Some("1.2.840.10008.88.10.5"),
             "1.2.840.10008.88.10.5",
+            None,
             DataElement::new(tags::PIXEL_DATA, VR::LO, "AB"),
+        );
+        // 2x2 16-bit native MR image containing only 1 sample (2 bytes < 8 bytes required).
+        write_part10(
+            "truncated_pixels.dcm",
+            CLASSIC_MR_IMAGE_STORAGE,
+            CLASSIC_MR_IMAGE_STORAGE,
+            Some("1.2.840.10008.88.10.6"),
+            "1.2.840.10008.88.10.6",
+            Some((2, 2, 16)),
+            DataElement::new(
+                tags::PIXEL_DATA,
+                VR::OW,
+                PrimitiveValue::U16(vec![1_u16].into()),
+            ),
         );
 
         let (bad_meta_cat, bad_meta_report) = probe_directory(bad_meta_dir.path(), false).unwrap();
         assert!(bad_meta_cat.unreadable_files.is_empty());
-        assert_eq!(bad_meta_cat.malformed_mr_files.len(), 5);
-        assert_eq!(bad_meta_report.malformed_mr_file_count, 5);
+        assert_eq!(bad_meta_cat.malformed_mr_files.len(), 6);
+        assert_eq!(bad_meta_report.malformed_mr_file_count, 6);
         assert!(bad_meta_report.series.is_empty());
         let reasons: std::collections::BTreeMap<String, String> = bad_meta_cat
             .malformed_mr_files
@@ -825,6 +913,7 @@ mod tests {
         );
         assert!(reasons["empty_pixels.dcm"].contains("empty PixelData"));
         assert!(reasons["text_pixels.dcm"].contains("empty PixelData"));
+        assert!(reasons["truncated_pixels.dcm"].contains("truncated"));
 
         // 5. Symlinked root directory must be refused by DicomCatalog::scan (with or without
         // trailing `/` or `/.`).

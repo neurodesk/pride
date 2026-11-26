@@ -950,10 +950,23 @@ fn extract_patient_identity(object: &InMemDicomObject) -> PatientIdentity {
     }
 }
 
+fn read_optional_positive_u64(object: &InMemDicomObject, tag: Tag) -> Option<Option<u64>> {
+    let Ok(elem) = object.element(tag) else {
+        return Some(None);
+    };
+    let parsed = elem.to_int::<u64>().ok().or_else(|| {
+        elem.to_str()
+            .ok()
+            .and_then(|s| s.trim_matches(['\0', ' ']).trim().parse::<u64>().ok())
+    })?;
+    (parsed > 0).then_some(Some(parsed))
+}
+
 /// Return true iff `PixelData` `(7FE0,0010)` exists with a valid pixel VR (`OB`, `OW`, or `UN`)
-/// and carries a non-empty binary/integer payload (either non-empty native `U8`/`U16` samples or
-/// an encapsulated pixel sequence with at least one non-empty fragment). Rejects text VRs such as
-/// `LO` so non-pixel strings can never satisfy the payload check.
+/// and carries a non-empty, non-truncated binary/integer payload (either native `U8`/`U16` samples
+/// meeting the declared `Rows`/`Columns`/`SamplesPerPixel`/`BitsAllocated`/`NumberOfFrames` byte
+/// size, or an encapsulated pixel sequence with at least one non-empty fragment). Rejects text VRs
+/// such as `LO` so non-pixel strings can never satisfy the payload check.
 pub(crate) fn has_non_empty_pixel_data(object: &InMemDicomObject) -> bool {
     let Ok(elem) = object.element(tags::PIXEL_DATA) else {
         return false;
@@ -961,12 +974,35 @@ pub(crate) fn has_non_empty_pixel_data(object: &InMemDicomObject) -> bool {
     if !matches!(elem.vr(), VR::OB | VR::OW | VR::UN) {
         return false;
     }
-    match elem.value() {
-        DicomValue::Primitive(PrimitiveValue::U8(bytes)) => !bytes.is_empty(),
-        DicomValue::Primitive(PrimitiveValue::U16(words)) => !words.is_empty(),
-        DicomValue::PixelSequence(seq) => seq.fragments().iter().any(|f| !f.is_empty()),
-        _ => false,
+    let actual_bytes: u64 = match elem.value() {
+        DicomValue::Primitive(PrimitiveValue::U8(bytes)) => bytes.len() as u64,
+        DicomValue::Primitive(PrimitiveValue::U16(words)) => (words.len() as u64).saturating_mul(2),
+        DicomValue::PixelSequence(seq) => return seq.fragments().iter().any(|f| !f.is_empty()),
+        _ => return false,
+    };
+    if actual_bytes == 0 {
+        return false;
     }
+    let (Some(rows), Some(cols), Some(samples), Some(bits_allocated), Some(frames)) = (
+        read_optional_positive_u64(object, tags::ROWS),
+        read_optional_positive_u64(object, tags::COLUMNS),
+        read_optional_positive_u64(object, tags::SAMPLES_PER_PIXEL),
+        read_optional_positive_u64(object, tags::BITS_ALLOCATED),
+        read_optional_positive_u64(object, tags::NUMBER_OF_FRAMES),
+    ) else {
+        return false;
+    };
+    let bits = bits_allocated.unwrap_or(if elem.vr() == VR::OW { 16 } else { 8 });
+    let Some(expected_bits) = rows
+        .unwrap_or(1)
+        .checked_mul(cols.unwrap_or(1))
+        .and_then(|v| v.checked_mul(samples.unwrap_or(1)))
+        .and_then(|v| v.checked_mul(frames.unwrap_or(1)))
+        .and_then(|v| v.checked_mul(bits))
+    else {
+        return false;
+    };
+    actual_bytes >= expected_bits.div_ceil(8)
 }
 
 pub(crate) fn read_raw_part10_meta(path: &Path) -> Result<Option<FileMetaTable>> {

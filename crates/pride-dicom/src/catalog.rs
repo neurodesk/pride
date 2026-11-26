@@ -321,7 +321,9 @@ fn extract_mr_frames(
     };
 
     if !has_non_empty_pixel_data(inner) {
-        return ExtractedFile::Malformed("MR image is missing or has empty PixelData".to_string());
+        return ExtractedFile::Malformed(
+            "MR image has missing, truncated, or empty PixelData".to_string(),
+        );
     }
     let Some(sop_instance_uid) = dataset_sop else {
         return ExtractedFile::Malformed("MR image is missing SOPInstanceUID".to_string());
