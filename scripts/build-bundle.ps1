@@ -59,6 +59,13 @@ function Move-PathNoReplace([string]$Source, [string]$Destination) {
 
 function Resolve-PSProviderPath([string]$RawPath) {
     $Resolved = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($RawPath)
+    if ($RunningOnLinux) {
+        $Resolved = [regex]::Replace($Resolved, '/+', '/')
+    }
+    $Resolved = [IO.Path]::GetFullPath($Resolved)
+    if ($RunningOnLinux) {
+        $Resolved = [regex]::Replace($Resolved, '/+', '/')
+    }
     $Root = [IO.Path]::GetPathRoot($Resolved)
     if (-not [string]::IsNullOrEmpty($Root) -and $Resolved.Length -gt $Root.Length) {
         return $Resolved.TrimEnd('\', '/')
