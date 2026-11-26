@@ -711,44 +711,16 @@ mod tests {
         assert!(dup_report.series.is_empty());
 
         // 4. Conflicting Part 10 File Meta vs Dataset identifiers (MR-in-meta / CT-in-dataset,
-        // CT-in-meta / MR-in-dataset, and missing raw MediaStorageSOPInstanceUID) and zero-length
-        // PixelData must all be flagged malformed and excluded from frame counts.
+        // CT-in-meta / MR-in-dataset, and genuinely absent MediaStorageSOPInstanceUID), empty
+        // PixelData, and text-VR PixelData must all be flagged with their specific reasons.
         let bad_meta_dir = tempfile::tempdir().unwrap();
         let ct_class = "1.2.840.10008.5.1.4.1.1.2";
-        for (name, meta_cls, ds_cls, meta_sop, ds_sop, px) in [
-            (
-                "meta_mr_ds_ct.dcm",
-                CLASSIC_MR_IMAGE_STORAGE,
-                ct_class,
-                "1.2.840.10008.88.10.1",
-                "1.2.840.10008.88.10.99",
-                vec![1_u16],
-            ),
-            (
-                "meta_ct_ds_mr.dcm",
-                ct_class,
-                CLASSIC_MR_IMAGE_STORAGE,
-                "1.2.840.10008.88.10.2",
-                "1.2.840.10008.88.10.2",
-                vec![1_u16],
-            ),
-            (
-                "missing_meta_sop.dcm",
-                CLASSIC_MR_IMAGE_STORAGE,
-                CLASSIC_MR_IMAGE_STORAGE,
-                "",
-                "1.2.840.10008.88.10.3",
-                vec![1_u16],
-            ),
-            (
-                "empty_pixels.dcm",
-                CLASSIC_MR_IMAGE_STORAGE,
-                CLASSIC_MR_IMAGE_STORAGE,
-                "1.2.840.10008.88.10.4",
-                "1.2.840.10008.88.10.4",
-                Vec::new(),
-            ),
-        ] {
+        let write_part10 = |name: &str,
+                            meta_cls: &str,
+                            ds_cls: &str,
+                            meta_sop: Option<&str>,
+                            ds_sop: &str,
+                            pixel_elem: DataElement<InMemDicomObject>| {
             let mut obj = InMemDicomObject::new_empty();
             obj.put_element(DataElement::new(tags::SOP_CLASS_UID, VR::UI, ds_cls));
             obj.put_element(DataElement::new(tags::SOP_INSTANCE_UID, VR::UI, ds_sop));
@@ -757,55 +729,125 @@ mod tests {
                 VR::UI,
                 "1.2.840.10008.88.10",
             ));
-            obj.put_element(DataElement::new(
-                tags::PIXEL_DATA,
-                VR::OW,
-                PrimitiveValue::U16(px.into()),
-            ));
-            let mut file_obj = obj
-                .with_meta(
-                    FileMetaTableBuilder::new()
-                        .transfer_syntax(uids::EXPLICIT_VR_LITTLE_ENDIAN)
-                        .media_storage_sop_class_uid(meta_cls)
-                        .media_storage_sop_instance_uid(if meta_sop.is_empty() {
-                            ds_sop
-                        } else {
-                            meta_sop
-                        }),
-                )
-                .unwrap();
-            file_obj.meta_mut().media_storage_sop_class_uid = meta_cls.to_string();
-            file_obj.meta_mut().media_storage_sop_instance_uid = meta_sop.to_string();
+            obj.put_element(pixel_elem);
+            let mut meta_builder = FileMetaTableBuilder::new()
+                .transfer_syntax(uids::EXPLICIT_VR_LITTLE_ENDIAN)
+                .media_storage_sop_class_uid(meta_cls);
+            if let Some(msop) = meta_sop {
+                meta_builder = meta_builder.media_storage_sop_instance_uid(msop);
+            }
+            let mut file_obj = obj.with_exact_meta(meta_builder.build().unwrap());
+            file_obj.meta_mut().update_information_group_length();
             file_obj
                 .write_to_file(bad_meta_dir.path().join(name))
                 .unwrap();
-        }
-        let (bad_meta_cat, bad_meta_report) = probe_directory(bad_meta_dir.path(), false).unwrap();
-        assert_eq!(
-            bad_meta_cat.malformed_mr_files.len() + bad_meta_cat.unreadable_files.len(),
-            4,
-            "malformed={:?}, unreadable={:?}",
-            bad_meta_cat.malformed_mr_files,
-            bad_meta_cat.unreadable_files
+        };
+
+        write_part10(
+            "meta_mr_ds_ct.dcm",
+            CLASSIC_MR_IMAGE_STORAGE,
+            ct_class,
+            Some("1.2.840.10008.88.10.1"),
+            "1.2.840.10008.88.10.99",
+            DataElement::new(
+                tags::PIXEL_DATA,
+                VR::OW,
+                PrimitiveValue::U16(vec![1_u16].into()),
+            ),
         );
+        write_part10(
+            "meta_ct_ds_mr.dcm",
+            ct_class,
+            CLASSIC_MR_IMAGE_STORAGE,
+            Some("1.2.840.10008.88.10.2"),
+            "1.2.840.10008.88.10.2",
+            DataElement::new(
+                tags::PIXEL_DATA,
+                VR::OW,
+                PrimitiveValue::U16(vec![1_u16].into()),
+            ),
+        );
+        // Correctly encoded Part 10 file with (0002,0003) MediaStorageSOPInstanceUID absent.
+        write_part10(
+            "missing_meta_sop.dcm",
+            CLASSIC_MR_IMAGE_STORAGE,
+            CLASSIC_MR_IMAGE_STORAGE,
+            None,
+            "1.2.840.10008.88.10.3",
+            DataElement::new(
+                tags::PIXEL_DATA,
+                VR::OW,
+                PrimitiveValue::U16(vec![1_u16].into()),
+            ),
+        );
+        write_part10(
+            "empty_pixels.dcm",
+            CLASSIC_MR_IMAGE_STORAGE,
+            CLASSIC_MR_IMAGE_STORAGE,
+            Some("1.2.840.10008.88.10.4"),
+            "1.2.840.10008.88.10.4",
+            DataElement::new(
+                tags::PIXEL_DATA,
+                VR::OW,
+                PrimitiveValue::U16(Vec::new().into()),
+            ),
+        );
+        write_part10(
+            "text_pixels.dcm",
+            CLASSIC_MR_IMAGE_STORAGE,
+            CLASSIC_MR_IMAGE_STORAGE,
+            Some("1.2.840.10008.88.10.5"),
+            "1.2.840.10008.88.10.5",
+            DataElement::new(tags::PIXEL_DATA, VR::LO, "AB"),
+        );
+
+        let (bad_meta_cat, bad_meta_report) = probe_directory(bad_meta_dir.path(), false).unwrap();
+        assert!(bad_meta_cat.unreadable_files.is_empty());
+        assert_eq!(bad_meta_cat.malformed_mr_files.len(), 5);
+        assert_eq!(bad_meta_report.malformed_mr_file_count, 5);
         assert!(bad_meta_report.series.is_empty());
+        let reasons: std::collections::BTreeMap<String, String> = bad_meta_cat
+            .malformed_mr_files
+            .iter()
+            .map(|(p, r)| {
+                (
+                    p.file_name().unwrap().to_string_lossy().into_owned(),
+                    r.clone(),
+                )
+            })
+            .collect();
+        assert!(reasons["meta_mr_ds_ct.dcm"].contains("MediaStorageSOPClassUID"));
+        assert!(reasons["meta_ct_ds_mr.dcm"].contains("MediaStorageSOPClassUID"));
+        assert!(
+            reasons["missing_meta_sop.dcm"].contains("missing MediaStorageSOPInstanceUID"),
+            "unexpected missing_meta_sop reason: {}",
+            reasons["missing_meta_sop.dcm"]
+        );
+        assert!(reasons["empty_pixels.dcm"].contains("empty PixelData"));
+        assert!(reasons["text_pixels.dcm"].contains("empty PixelData"));
 
         // 5. Symlinked root directory must be refused by DicomCatalog::scan (with or without
-        // trailing separator).
+        // trailing `/` or `/.`).
         #[cfg(unix)]
         {
             let link_parent = tempfile::tempdir().unwrap();
             let link_root = link_parent.path().join("symlink_root");
             std::os::unix::fs::symlink(dup_sop_dir.path(), &link_root).unwrap();
-            assert!(matches!(
-                probe_directory(&link_root, false),
-                Err(crate::DicomError::SymlinkRefused { .. })
-            ));
-            let link_with_slash = std::path::PathBuf::from(format!("{}/", link_root.display()));
-            assert!(matches!(
-                probe_directory(&link_with_slash, false),
-                Err(crate::DicomError::SymlinkRefused { .. })
-            ));
+            for variant in [
+                link_root.clone(),
+                std::path::PathBuf::from(format!("{}/", link_root.display())),
+                link_root.join("."),
+                std::path::PathBuf::from(format!("{}/./.", link_root.display())),
+            ] {
+                assert!(
+                    matches!(
+                        probe_directory(&variant, false),
+                        Err(crate::DicomError::SymlinkRefused { .. })
+                    ),
+                    "expected SymlinkRefused for {}",
+                    variant.display()
+                );
+            }
         }
     }
 }

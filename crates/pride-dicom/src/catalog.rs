@@ -109,29 +109,10 @@ impl DicomCatalog {
     /// # Errors
     /// Returns [`DicomError::SymlinkRefused`] or [`DicomError::Io`].
     pub fn scan(root: &Path) -> Result<Self> {
-        // Refuse a symlink supplied as the scan root itself (stripping trailing separators on Unix
-        // so `symlink_metadata` inspects the symlink rather than following it to its target).
-        let check_root: PathBuf = {
-            #[cfg(unix)]
-            {
-                use std::ffi::OsStr;
-                use std::os::unix::ffi::OsStrExt;
-                let bytes = root.as_os_str().as_bytes();
-                let trimmed = if bytes.len() > 1 {
-                    bytes
-                        .iter()
-                        .rposition(|&b| b != b'/')
-                        .map_or(&bytes[..1], |idx| &bytes[..=idx])
-                } else {
-                    bytes
-                };
-                PathBuf::from(OsStr::from_bytes(trimmed))
-            }
-            #[cfg(not(unix))]
-            {
-                root.to_path_buf()
-            }
-        };
+        // Refuse a symlink supplied as the scan root itself (`Path::components` strips trailing
+        // separators and `.` segments cross-platform so `symlink_metadata` inspects the symlink
+        // rather than following it).
+        let check_root: PathBuf = root.components().collect();
         let root_meta = fs::symlink_metadata(&check_root).map_err(|source| DicomError::Io {
             action: "inspecting DICOM root directory",
             path: root.to_path_buf(),

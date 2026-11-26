@@ -5,6 +5,7 @@ This bundle distributes `pride-runner` built from the `neurodesk-pride` workspac
 (Apache-2.0) together with the third-party Rust crates listed below (resolved from
 `cargo tree --locked -p pride-runner --target x86_64-pc-windows-msvc --edges normal`).
 Every listed crate has at least one non-empty verbatim license or notice record below.
+This software is based in part on the work of the Independent JPEG Group.
 
 Bundled third-party crates (138 total):
 
@@ -4665,6 +4666,85 @@ IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
 --- Notice 48 ---
+Applies to: jpeg-encoder 0.6.1 (src/fdct.rs IJG attribution)
+
+This software is based in part on the work of the Independent JPEG Group.
+
+Verbatim header notice from jpeg-encoder 0.6.1 (src/fdct.rs):
+/*
+ * Ported from mozjpeg to rust
+ *
+ * This file was part of the Independent JPEG Group's software:
+ * Copyright (C) 1991-1996, Thomas G. Lane.
+ * libjpeg-turbo Modifications:
+ * Copyright (C) 2015, 2020, D. R. Commander.
+ *
+ * Conditions of distribution and use:
+ * In plain English:
+ *
+ * 1. We don't promise that this software works.  (But if you find any bugs,
+ *    please let us know!)
+ * 2. You can use this software for whatever you want.  You don't have to pay us.
+ * 3. You may not pretend that you wrote this software.  If you use it in a
+ *    program, you must acknowledge somewhere in your documentation that
+ *    you've used the IJG code.
+ *
+ * In legalese:
+ *
+ * The authors make NO WARRANTY or representation, either express or implied,
+ * with respect to this software, its quality, accuracy, merchantability, or
+ * fitness for a particular purpose.  This software is provided "AS IS", and you,
+ * its user, assume the entire risk as to its quality and accuracy.
+ *
+ * This software is copyright (C) 1991-2020, Thomas G. Lane, Guido Vollbeding.
+ * All Rights Reserved except as specified below.
+ *
+ * Permission is hereby granted to use, copy, modify, and distribute this
+ * software (or portions thereof) for any purpose, without fee, subject to these
+ * conditions:
+ * (1) If any part of the source code for this software is distributed, then this
+ * README file must be included, with this copyright and no-warranty notice
+ * unaltered; and any additions, deletions, or changes to the original files
+ * must be clearly indicated in accompanying documentation.
+ * (2) If only executable code is distributed, then the accompanying
+ * documentation must state that "this software is based in part on the work of
+ * the Independent JPEG Group".
+ * (3) Permission for use of this software is granted only if the user accepts
+ * full responsibility for any undesirable consequences; the authors accept
+ * NO LIABILITY for damages of any kind.
+ *
+ * These conditions apply to any software derived from or based on the IJG code,
+ * not just to the unmodified library.  If you use our work, you ought to
+ * acknowledge us.
+ *
+ * Permission is NOT granted for the use of any IJG author's name or company name
+ * in advertising or publicity relating to this software or products derived from
+ * it.  This software may be referred to only as "the Independent JPEG Group's
+ * software".
+ *
+ * We specifically permit and encourage the use of this software as the basis of
+ * commercial products, provided that all warranty or liability claims are
+ * assumed by the product vendor.
+ *
+ * This file contains a slower but more accurate integer implementation of the
+ * forward DCT (Discrete Cosine Transform).
+ *
+ * A 2-D DCT can be done by 1-D DCT on each row followed by 1-D DCT
+ * on each column.  Direct algorithms are also available, but they are
+ * much more complex and seem not to be any faster when reduced to code.
+ *
+ * This implementation is based on an algorithm described in
+ *   C. Loeffler, A. Ligtenberg and G. Moschytz, "Practical Fast 1-D DCT
+ *   Algorithms with 11 Multiplications", Proc. Int'l. Conf. on Acoustics,
+ *   Speech, and Signal Processing 1989 (ICASSP '89), pp. 988-991.
+ * The primary algorithm described there uses 11 multiplies and 29 adds.
+ * We use their alternate method with 12 multiplies and 32 adds.
+ * The advantage of this method is that no data path contains more than one
+ * multiplication; this allows a very simple and accurate implementation in
+ * scaled fixed-point arithmetic, with a minimal number of shifts.
+ */
+
+--- Notice 49 ---
 Applies to: libc 0.2.191 (LICENSE-MIT)
 
 Copyright (c) The Rust Project Developers
@@ -4693,7 +4773,7 @@ OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
 IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
---- Notice 49 ---
+--- Notice 50 ---
 Applies to: matrixmultiply 0.3.11 (LICENSE-MIT)
 
 Copyright (c) 2016 - 2023 Ulrik Sverdrup "bluss"
@@ -4724,7 +4804,7 @@ OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
 IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
---- Notice 50 ---
+--- Notice 51 ---
 Applies to: miniz_oxide 0.9.1 (LICENSE)
 
 MIT License
@@ -4753,7 +4833,7 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
---- Notice 51 ---
+--- Notice 52 ---
 Applies to: miniz_oxide 0.9.1 (LICENSE-APACHE.md), pin-project-lite 0.2.18 (LICENSE-APACHE)
 
 Apache License
@@ -4933,7 +5013,7 @@ Apache License
 
    END OF TERMS AND CONDITIONS
 
---- Notice 52 ---
+--- Notice 53 ---
 Applies to: miniz_oxide 0.9.1 (LICENSE-MIT.md)
 
 MIT License
@@ -4961,7 +5041,7 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
---- Notice 53 ---
+--- Notice 54 ---
 Applies to: miniz_oxide 0.9.1 (LICENSE-ZLIB.md)
 
 Copyright 2013-2014 RAD Game Tools and Valve Software
@@ -4979,7 +5059,7 @@ Permission is granted to anyone to use this software for any purpose, including 
 
 3. This notice may not be removed or altered from any source distribution.
 
---- Notice 54 ---
+--- Notice 55 ---
 Applies to: nalgebra 0.33.3 (LICENSE), nalgebra-macros 0.2.2 (parent nalgebra LICENSE), simba 0.9.1 (LICENSE)
 
 Apache License
@@ -5184,7 +5264,7 @@ Apache License
    See the License for the specific language governing permissions and
    limitations under the License.
 
---- Notice 55 ---
+--- Notice 56 ---
 Applies to: ndarray 0.16.1 (LICENSE-MIT)
 
 Copyright (c) 2015 - 2021 Ulrik Sverdrup "bluss",
@@ -5215,7 +5295,7 @@ OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
 IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
---- Notice 56 ---
+--- Notice 57 ---
 Applies to: nifti 0.17.0 (LICENSE-APACHE)
 
 Apache License
@@ -5420,7 +5500,7 @@ Apache License
    See the License for the specific language governing permissions and
    limitations under the License.
 
---- Notice 57 ---
+--- Notice 58 ---
 Applies to: nifti 0.17.0 (LICENSE-MIT)
 
 Copyright (c) 2017 Eduardo Pinho
@@ -5449,7 +5529,7 @@ OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
 IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
---- Notice 58 ---
+--- Notice 59 ---
 Applies to: ntapi 0.4.3 (LICENSE-MIT)
 
 Permission is hereby granted, free of charge, to any person obtaining a copy
@@ -5470,7 +5550,7 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE 
 SOFTWARE.
 
---- Notice 59 ---
+--- Notice 60 ---
 Applies to: num-complex 0.4.6 (LICENSE-MIT), num-derive 0.4.2 (LICENSE-MIT), num-integer 0.1.47 (LICENSE-MIT), num-rational 0.4.2 (LICENSE-MIT), num-traits 0.2.19 (LICENSE-MIT)
 
 Copyright (c) 2014 The Rust Project Developers
@@ -5499,7 +5579,7 @@ OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
 IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
---- Notice 60 ---
+--- Notice 61 ---
 Applies to: owo-colors 4.4.0 (LICENSE)
 
 MIT License
@@ -5524,7 +5604,7 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
---- Notice 61 ---
+--- Notice 62 ---
 Applies to: quick-error 2.0.1 (LICENSE-MIT)
 
 Copyright (c) 2015 The quick-error Developers
@@ -5547,7 +5627,7 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
---- Notice 62 ---
+--- Notice 63 ---
 Applies to: rayon 1.10.0 (LICENSE-MIT), rayon-core 1.13.0 (LICENSE-MIT)
 
 Copyright (c) 2010 The Rust Project Developers
@@ -5576,7 +5656,7 @@ OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
 IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
---- Notice 63 ---
+--- Notice 64 ---
 Applies to: rgb 0.8.53 (LICENSE)
 
 MIT License
@@ -5601,7 +5681,7 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
---- Notice 64 ---
+--- Notice 65 ---
 Applies to: safe-transmute 0.11.3 (LICENSE)
 
 The MIT License (MIT)
@@ -5626,7 +5706,7 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
---- Notice 65 ---
+--- Notice 66 ---
 Applies to: safe_arch 0.7.4 (LICENSE-MIT.md)
 
 MIT License
@@ -5639,7 +5719,7 @@ The above copyright notice and this permission notice (including the next paragr
 
 THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 
---- Notice 66 ---
+--- Notice 67 ---
 Applies to: safe_arch 0.7.4 (LICENSE-ZLIB.md), wide 0.7.33 (LICENSE-ZLIB.md)
 
 Copyright (c) 2020 Daniel "Lokathor" Gee.
@@ -5654,7 +5734,7 @@ Permission is granted to anyone to use this software for any purpose, including 
 
 3. This notice may not be removed or altered from any source distribution.
 
---- Notice 67 ---
+--- Notice 68 ---
 Applies to: sha2 0.10.9 (LICENSE-MIT)
 
 Copyright (c) 2006-2009 Graydon Hoare
@@ -5685,7 +5765,7 @@ OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
 IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
---- Notice 68 ---
+--- Notice 69 ---
 Applies to: simd-adler32 0.3.10 (LICENSE.md)
 
 MIT License
@@ -5710,7 +5790,7 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
---- Notice 69 ---
+--- Notice 70 ---
 Applies to: smallvec 1.16.6 (LICENSE-MIT)
 
 Copyright (c) 2018 The Servo Project Developers
@@ -5739,7 +5819,7 @@ OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
 IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
---- Notice 70 ---
+--- Notice 71 ---
 Applies to: snafu 0.8.9 (LICENSE-APACHE), snafu-derive 0.8.9 (LICENSE-APACHE)
 
 Apache License
@@ -5944,7 +6024,7 @@ WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 See the License for the specific language governing permissions and
 limitations under the License.
 
---- Notice 71 ---
+--- Notice 72 ---
 Applies to: snafu 0.8.9 (LICENSE-MIT), snafu-derive 0.8.9 (LICENSE-MIT)
 
 Copyright (c) 2019- Jake Goulding
@@ -5973,7 +6053,7 @@ OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
 IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
---- Notice 72 ---
+--- Notice 73 ---
 Applies to: strsim 0.11.1 (LICENSE)
 
 The MIT License (MIT)
@@ -6000,7 +6080,7 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
---- Notice 73 ---
+--- Notice 74 ---
 Applies to: supports-color 2.1.0 (LICENSE), supports-color 3.0.2 (LICENSE)
 
 Apache License
@@ -6233,7 +6313,7 @@ governing permissions and
 
 limitations under the License.
 
---- Notice 74 ---
+--- Notice 75 ---
 Applies to: sysinfo 0.33.1 (LICENSE)
 
 The MIT License (MIT)
@@ -6258,7 +6338,7 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
---- Notice 75 ---
+--- Notice 76 ---
 Applies to: tempfile 3.27.0 (LICENSE-MIT)
 
 Copyright (c) 2015 Steven Allen
@@ -6287,7 +6367,7 @@ OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
 IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
---- Notice 76 ---
+--- Notice 77 ---
 Applies to: terminal_size 0.4.4 (LICENSE-MIT)
 
 Copyright (c) 2015 The terminal-size Developers
@@ -6310,7 +6390,7 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
---- Notice 77 ---
+--- Notice 78 ---
 Applies to: tracing 0.1.44 (LICENSE), tracing-attributes 0.1.31 (LICENSE), tracing-core 0.1.36 (LICENSE)
 
 Copyright (c) 2019 Tokio Contributors
@@ -6339,7 +6419,7 @@ OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
 IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
---- Notice 78 ---
+--- Notice 79 ---
 Applies to: typenum 1.20.1 (LICENSE-APACHE)
 
 Apache License
@@ -6544,7 +6624,7 @@ WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 See the License for the specific language governing permissions and
 limitations under the License.
 
---- Notice 79 ---
+--- Notice 80 ---
 Applies to: typenum 1.20.1 (LICENSE-MIT)
 
 The MIT License (MIT)
@@ -6569,7 +6649,7 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
---- Notice 80 ---
+--- Notice 81 ---
 Applies to: unicode-ident 1.0.27 (LICENSE-UNICODE)
 
 UNICODE LICENSE V3
@@ -6612,7 +6692,7 @@ not be used in advertising or otherwise to promote the sale, use or other
 dealings in these Data Files or Software without prior written
 authorization of the copyright holder.
 
---- Notice 81 ---
+--- Notice 82 ---
 Applies to: utf8parse 0.2.2 (LICENSE-MIT)
 
 Copyright (c) 2016 Joe Wilm
@@ -6641,7 +6721,7 @@ OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
 IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
---- Notice 82 ---
+--- Notice 83 ---
 Applies to: uuid 1.29.3 (LICENSE-MIT)
 
 Copyright (c) 2014 The Rust Project Developers
@@ -6671,7 +6751,7 @@ OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
 IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
---- Notice 83 ---
+--- Notice 84 ---
 Applies to: winapi 0.3.9 (LICENSE-MIT)
 
 Copyright (c) 2015-2018 The winapi-rs Developers
@@ -6694,7 +6774,7 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
---- Notice 84 ---
+--- Notice 85 ---
 Applies to: windows 0.57.0 (license-apache-2.0), windows-core 0.57.0 (license-apache-2.0), windows-implement 0.57.0 (license-apache-2.0), windows-interface 0.57.0 (license-apache-2.0), windows-link 0.2.1 (license-apache-2.0), windows-result 0.1.2 (license-apache-2.0), windows-sys 0.61.2 (license-apache-2.0), windows-targets 0.52.6 (license-apache-2.0), windows_x86_64_msvc 0.52.6 (license-apache-2.0)
 
 Apache License
@@ -6899,7 +6979,7 @@ Apache License
    See the License for the specific language governing permissions and
    limitations under the License.
 
---- Notice 85 ---
+--- Notice 86 ---
 Applies to: windows 0.57.0 (license-mit), windows-core 0.57.0 (license-mit), windows-implement 0.57.0 (license-mit), windows-interface 0.57.0 (license-mit), windows-link 0.2.1 (license-mit), windows-result 0.1.2 (license-mit), windows-sys 0.61.2 (license-mit), windows-targets 0.52.6 (license-mit), windows_x86_64_msvc 0.52.6 (license-mit)
 
 MIT License
@@ -6924,7 +7004,7 @@ MIT License
     OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
     SOFTWARE
 
---- Notice 86 ---
+--- Notice 87 ---
 Applies to: winnow 0.7.15 (LICENSE-MIT)
 
 Permission is hereby granted, free of charge, to any person obtaining
