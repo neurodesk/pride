@@ -25,36 +25,49 @@ jobs:
             cargo run --locked -p pride-runner -- check-xml --manifest "$manifest" --xml "$xml"
           done
           python3 - <<'PY'
-          import json, subprocess, sys
-          meta = json.loads(subprocess.check_output(["cargo", "metadata", "--format-version", "1", "--locked", "--filter-platform", "x86_64-pc-windows-msvc"]))
-          pkgs = {p["id"]: p for p in meta["packages"]}
-          nodes = {n["id"]: n for n in meta["resolve"]["nodes"]}
-          ws = set(meta["workspace_members"])
-          runner = [p["id"] for p in meta["packages"] if p["name"] == "pride-runner"][0]
-          seen, stack = set(), [runner]
-          while stack:
-              cur = stack.pop()
-              if cur in seen:
-                  continue
-              seen.add(cur)
-              for d in nodes[cur]["deps"]:
-                  if any(k["kind"] is None for k in d["dep_kinds"]):
-                      stack.append(d["pkg"])
+          import json, re, subprocess, sys
+          tree = subprocess.check_output([
+              "cargo", "tree", "--locked", "-p", "pride-runner",
+              "--target", "x86_64-pc-windows-msvc", "--edges", "normal",
+              "--prefix", "none", "--format", "{p}",
+          ], text=True)
+          meta = json.loads(subprocess.check_output([
+              "cargo", "metadata", "--format-version", "1", "--locked",
+              "--filter-platform", "x86_64-pc-windows-msvc",
+          ]))
+          ws_names = {p["name"] for p in meta["packages"] if p["id"] in set(meta["workspace_members"])}
+          resolved = set()
+          for line in tree.splitlines():
+              m = re.match(r"^([A-Za-z0-9_-]+)\s+v([0-9][^\s]*)", line.strip())
+              if m and m.group(1) not in ws_names:
+                  resolved.add((m.group(1), m.group(2)))
           notices = open("THIRD_PARTY_NOTICES.txt", encoding="utf-8").read()
-          applies_lines = "\n".join(line for line in notices.splitlines() if line.startswith("Applies to: "))
-          missing_summary = []
-          missing_notice = []
-          for pkg_id in seen:
-              if pkg_id in ws:
-                  continue
-              label = "{} {}".format(pkgs[pkg_id]["name"], pkgs[pkg_id]["version"])
-              if f"- {label} " not in notices:
-                  missing_summary.append(label)
-              if f"{label} (" not in applies_lines:
-                  missing_notice.append(label)
-          if missing_summary or missing_notice:
-              sys.exit(f"Missing in THIRD_PARTY_NOTICES.txt — summary: {missing_summary}, notice records: {missing_notice}")
-          print(f"Verified all {sum(1 for i in seen if i not in ws)} Windows runtime crates and notice records in THIRD_PARTY_NOTICES.txt")
+          sections = re.split(r"(?m)^--- Notice \d+ ---\n", notices)[1:]
+          if not sections:
+              sys.exit("THIRD_PARTY_NOTICES.txt contains no notice sections")
+          covered_with_body = set()
+          dcmtk_ok = False
+          for idx, sec in enumerate(sections, 1):
+              lines = sec.splitlines()
+              if not lines or not lines[0].startswith("Applies to: "):
+                  sys.exit(f"Notice {idx} missing 'Applies to:' header")
+              applies = lines[0][len("Applies to: "):]
+              body = "\n".join(lines[1:]).strip()
+              if len(body) < 40:
+                  sys.exit(f"Notice {idx} has empty or trivially short body ({len(body)} chars)")
+              for name, ver in resolved:
+                  if f"{name} {ver} (" in applies:
+                      covered_with_body.add((name, ver))
+                      if name == "dicom-dictionary-std" and "OFFIS" in body and "DCMTK" in body:
+                          dcmtk_ok = True
+          missing_summary = sorted(f"{n} {v}" for n, v in resolved if f"- {n} {v} " not in notices)
+          missing_notice = sorted(f"{n} {v}" for n, v in resolved if (n, v) not in covered_with_body)
+          if missing_summary or missing_notice or not dcmtk_ok:
+              sys.exit(
+                  f"THIRD_PARTY_NOTICES.txt check failed — missing_summary={missing_summary}, "
+                  f"missing_notice={missing_notice}, dcmtk_ok={dcmtk_ok}"
+              )
+          print(f"Verified all {len(resolved)} feature-resolved Windows crates, {len(sections)} non-empty notices, and DCMTK/OFFIS attribution")
           PY
       - name: Check Perl trampoline syntax and tests
         run: |

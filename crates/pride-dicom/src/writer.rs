@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 
 use dicom::core::header::Header;
 use dicom::core::value::DataSetSequence;
-use dicom::core::{DataElement, PrimitiveValue, Tag, VR};
+use dicom::core::{DataElement, DicomValue, PrimitiveValue, Tag, VR};
 use dicom::dictionary_std::{tags, uids};
 use dicom::object::mem::InMemElement;
 use dicom::object::{open_file, FileMetaTable, FileMetaTableBuilder, InMemDicomObject};
@@ -80,6 +80,8 @@ const STALE_STANDARD_TAGS: &[Tag] = &[
     tags::LOSSY_IMAGE_COMPRESSION_RATIO,
     tags::LOSSY_IMAGE_COMPRESSION_METHOD,
     tags::NUMBER_OF_FRAMES,
+    tags::EXTENDED_OFFSET_TABLE,
+    tags::EXTENDED_OFFSET_TABLE_LENGTHS,
 ];
 
 /// Write a 3D NIfTI volume as a derived Classic MR series by cloning every validated slice in
@@ -412,11 +414,11 @@ fn load_and_validate_stack(paths: &[PathBuf]) -> Result<Vec<ValidatedSourceSlice
             detail: err.to_string(),
         })?;
         let inner: &InMemDicomObject = &obj;
-        if inner.element(tags::PIXEL_DATA).is_err() {
+        if !has_non_empty_pixel_data(inner) {
             return Err(DicomError::InvalidAttribute {
                 path: path.clone(),
                 attribute: "PixelData",
-                detail: "source MR image is missing PixelData".to_string(),
+                detail: "source MR image is missing or has empty PixelData".to_string(),
             });
         }
         let sop_class = read_trimmed_str(inner, tags::SOP_CLASS_UID).ok_or_else(|| {
@@ -945,7 +947,21 @@ fn extract_patient_identity(object: &InMemDicomObject) -> PatientIdentity {
     }
 }
 
-fn read_raw_part10_meta(path: &Path) -> Result<Option<FileMetaTable>> {
+/// Return true iff `PixelData` `(7FE0,0010)` exists and carries a non-empty payload
+/// (either non-empty native primitive bytes or an encapsulated pixel sequence with at least one
+/// non-empty fragment).
+pub(crate) fn has_non_empty_pixel_data(object: &InMemDicomObject) -> bool {
+    let Ok(elem) = object.element(tags::PIXEL_DATA) else {
+        return false;
+    };
+    match elem.value() {
+        DicomValue::Primitive(p) => !p.to_bytes().is_empty(),
+        DicomValue::PixelSequence(seq) => seq.fragments().iter().any(|f| !f.is_empty()),
+        DicomValue::Sequence(_) => false,
+    }
+}
+
+pub(crate) fn read_raw_part10_meta(path: &Path) -> Result<Option<FileMetaTable>> {
     let mut file = File::open(path).map_err(|source| DicomError::Io {
         action: "opening DICOM file for Part 10 meta",
         path: path.to_path_buf(),
@@ -1035,6 +1051,16 @@ mod tests {
             put_u16(&mut obj, tags::COLUMNS, 2);
             put_u16(&mut obj, tags::SMALLEST_IMAGE_PIXEL_VALUE, 10);
             put_u16(&mut obj, tags::LARGEST_IMAGE_PIXEL_VALUE, 999);
+            obj.put_element(DataElement::new(
+                tags::EXTENDED_OFFSET_TABLE,
+                VR::OV,
+                PrimitiveValue::U64(vec![0_u64].into()),
+            ));
+            obj.put_element(DataElement::new(
+                tags::EXTENDED_OFFSET_TABLE_LENGTHS,
+                VR::OV,
+                PrimitiveValue::U64(vec![8_u64].into()),
+            ));
             put_str(&mut obj, tags::PIXEL_SPACING, VR::DS, "1\\1");
             put_str(
                 &mut obj,
@@ -1119,6 +1145,8 @@ mod tests {
         );
         assert!(first.element(tags::SMALLEST_IMAGE_PIXEL_VALUE).is_err());
         assert!(first.element(tags::LARGEST_IMAGE_PIXEL_VALUE).is_err());
+        assert!(first.element(tags::EXTENDED_OFFSET_TABLE).is_err());
+        assert!(first.element(tags::EXTENDED_OFFSET_TABLE_LENGTHS).is_err());
 
         let pixels = first
             .element(tags::PIXEL_DATA)

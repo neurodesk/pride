@@ -6,10 +6,11 @@ use std::path::{Path, PathBuf};
 
 use dicom::core::Tag;
 use dicom::dictionary_std::tags;
-use dicom::object::{DefaultDicomObject, InMemDicomObject};
+use dicom::object::{DefaultDicomObject, FileMetaTable, InMemDicomObject};
 use serde::Serialize;
 
 use crate::philips::{decode_private_f64, open_dicom_file, PhilipsIntensityScaling};
+use crate::writer::{has_non_empty_pixel_data, read_raw_part10_meta};
 use crate::{DicomError, Result, CLASSIC_MR_IMAGE_STORAGE, ENHANCED_MR_IMAGE_STORAGE};
 
 /// Storage representation of an ingested MR frame.
@@ -108,6 +109,40 @@ impl DicomCatalog {
     /// # Errors
     /// Returns [`DicomError::SymlinkRefused`] or [`DicomError::Io`].
     pub fn scan(root: &Path) -> Result<Self> {
+        // Refuse a symlink supplied as the scan root itself (stripping trailing separators on Unix
+        // so `symlink_metadata` inspects the symlink rather than following it to its target).
+        let check_root: PathBuf = {
+            #[cfg(unix)]
+            {
+                use std::ffi::OsStr;
+                use std::os::unix::ffi::OsStrExt;
+                let bytes = root.as_os_str().as_bytes();
+                let trimmed = if bytes.len() > 1 {
+                    bytes
+                        .iter()
+                        .rposition(|&b| b != b'/')
+                        .map_or(&bytes[..1], |idx| &bytes[..=idx])
+                } else {
+                    bytes
+                };
+                PathBuf::from(OsStr::from_bytes(trimmed))
+            }
+            #[cfg(not(unix))]
+            {
+                root.to_path_buf()
+            }
+        };
+        let root_meta = fs::symlink_metadata(&check_root).map_err(|source| DicomError::Io {
+            action: "inspecting DICOM root directory",
+            path: root.to_path_buf(),
+            source,
+        })?;
+        if root_meta.file_type().is_symlink() {
+            return Err(DicomError::SymlinkRefused {
+                path: root.to_path_buf(),
+            });
+        }
+
         let mut skipped_non_mr_files = 0usize;
         let mut unreadable_files = Vec::new();
         let mut malformed_mr_files = Vec::new();
@@ -147,6 +182,13 @@ impl DicomCatalog {
                 if file_type.is_dir() {
                     pending.push(path);
                 } else if file_type.is_file() {
+                    let raw_meta = match read_raw_part10_meta(&path) {
+                        Ok(meta) => meta,
+                        Err(_) => {
+                            unreadable_files.push(path);
+                            continue;
+                        }
+                    };
                     match open_dicom_file(&path) {
                         Ok(object) => {
                             let mut file_sops: BTreeSet<String> = BTreeSet::new();
@@ -154,17 +196,18 @@ impl DicomCatalog {
                             {
                                 file_sops.insert(ds_sop);
                             }
-                            let meta_sop = object
-                                .meta()
-                                .media_storage_sop_instance_uid()
-                                .trim_end_matches(['\0', ' ']);
-                            if !meta_sop.is_empty() {
-                                file_sops.insert(meta_sop.to_string());
+                            if let Some(ref meta) = raw_meta {
+                                let meta_sop = meta
+                                    .media_storage_sop_instance_uid()
+                                    .trim_end_matches(['\0', ' ']);
+                                if !meta_sop.is_empty() {
+                                    file_sops.insert(meta_sop.to_string());
+                                }
                             }
                             for sop in file_sops {
                                 *sop_file_counts.entry(sop).or_insert(0) += 1;
                             }
-                            match extract_mr_frames(&path, &object) {
+                            match extract_mr_frames(&path, &object, raw_meta.as_ref()) {
                                 ExtractedFile::NonMr => {
                                     skipped_non_mr_files += 1;
                                 }
@@ -213,22 +256,76 @@ impl DicomCatalog {
     }
 }
 
-fn extract_mr_frames(path: &Path, object: &DefaultDicomObject) -> ExtractedFile {
+fn is_mr_sop_class(uid: &str) -> bool {
+    uid == CLASSIC_MR_IMAGE_STORAGE || uid == ENHANCED_MR_IMAGE_STORAGE
+}
+
+fn extract_mr_frames(
+    path: &Path,
+    object: &DefaultDicomObject,
+    raw_meta: Option<&FileMetaTable>,
+) -> ExtractedFile {
     let inner: &InMemDicomObject = object;
-    let meta_class = object
-        .meta()
-        .media_storage_sop_class_uid()
-        .trim_end_matches(['\0', ' ']);
+    let raw_meta_class = raw_meta
+        .map(|m| {
+            m.media_storage_sop_class_uid()
+                .trim_end_matches(['\0', ' '])
+        })
+        .filter(|s| !s.is_empty());
+    let raw_meta_sop = raw_meta
+        .map(|m| {
+            m.media_storage_sop_instance_uid()
+                .trim_end_matches(['\0', ' '])
+        })
+        .filter(|s| !s.is_empty());
     let dataset_class = read_trimmed_str(inner, tags::SOP_CLASS_UID);
+    let dataset_sop = read_trimmed_str(inner, tags::SOP_INSTANCE_UID);
+
+    let meta_claims_mr = raw_meta_class.is_some_and(is_mr_sop_class);
+    let dataset_claims_mr = dataset_class.as_deref().is_some_and(is_mr_sop_class);
+
+    // Validate raw Part 10 File Meta Information BEFORE classifying a file as MR or intentionally
+    // skipping it as non-MR so MR/non-MR class mismatches or missing MediaStorageSOPInstanceUID
+    // are never silently skipped or backfilled by dicom-rs.
+    if raw_meta.is_some() && (meta_claims_mr || dataset_claims_mr) {
+        let Some(mc) = raw_meta_class else {
+            return ExtractedFile::Malformed(
+                "Part 10 MR file is missing MediaStorageSOPClassUID".to_string(),
+            );
+        };
+        let Some(ref dc) = dataset_class else {
+            return ExtractedFile::Malformed(
+                "Part 10 MR file is missing dataset SOPClassUID".to_string(),
+            );
+        };
+        if mc != dc {
+            return ExtractedFile::Malformed(format!(
+                "MediaStorageSOPClassUID '{mc}' disagrees with dataset SOPClassUID '{dc}'"
+            ));
+        }
+        let Some(ms) = raw_meta_sop else {
+            return ExtractedFile::Malformed(
+                "Part 10 MR file is missing MediaStorageSOPInstanceUID".to_string(),
+            );
+        };
+        let Some(ref ds) = dataset_sop else {
+            return ExtractedFile::Malformed(
+                "Part 10 MR file is missing dataset SOPInstanceUID".to_string(),
+            );
+        };
+        if ms != ds {
+            return ExtractedFile::Malformed(format!(
+                "MediaStorageSOPInstanceUID '{ms}' disagrees with dataset SOPInstanceUID '{ds}'"
+            ));
+        }
+    }
+
     let sop_class_uid = match dataset_class {
         Some(uid) => uid,
         None => {
             // Non-image Part 10 files such as DICOMDIR (1.2.840.10008.1.3.10) carry their SOP Class
             // UID only in File Meta Information. Skip valid non-MR Part 10 classes intentionally.
-            if !meta_class.is_empty()
-                && meta_class != CLASSIC_MR_IMAGE_STORAGE
-                && meta_class != ENHANCED_MR_IMAGE_STORAGE
-            {
+            if raw_meta_class.is_some_and(|mc| !is_mr_sop_class(mc)) {
                 return ExtractedFile::NonMr;
             }
             return ExtractedFile::Malformed("missing SOPClassUID".to_string());
@@ -242,21 +339,12 @@ fn extract_mr_frames(path: &Path, object: &DefaultDicomObject) -> ExtractedFile 
         return ExtractedFile::NonMr;
     };
 
-    if inner.element(tags::PIXEL_DATA).is_err() {
-        return ExtractedFile::Malformed("MR image is missing PixelData".to_string());
+    if !has_non_empty_pixel_data(inner) {
+        return ExtractedFile::Malformed("MR image is missing or has empty PixelData".to_string());
     }
-    let Some(sop_instance_uid) = read_trimmed_str(inner, tags::SOP_INSTANCE_UID) else {
+    let Some(sop_instance_uid) = dataset_sop else {
         return ExtractedFile::Malformed("MR image is missing SOPInstanceUID".to_string());
     };
-    let meta_sop = object
-        .meta()
-        .media_storage_sop_instance_uid()
-        .trim_end_matches(['\0', ' ']);
-    if !meta_sop.is_empty() && meta_sop != sop_instance_uid {
-        return ExtractedFile::Malformed(format!(
-            "MediaStorageSOPInstanceUID '{meta_sop}' disagrees with dataset SOPInstanceUID '{sop_instance_uid}'"
-        ));
-    }
     let Some(series_instance_uid) = read_trimmed_str(inner, tags::SERIES_INSTANCE_UID) else {
         return ExtractedFile::Malformed("MR image is missing SeriesInstanceUID".to_string());
     };

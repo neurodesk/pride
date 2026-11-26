@@ -709,5 +709,103 @@ mod tests {
         assert_eq!(dup_cat.malformed_mr_files.len(), 2);
         assert_eq!(dup_report.malformed_mr_file_count, 2);
         assert!(dup_report.series.is_empty());
+
+        // 4. Conflicting Part 10 File Meta vs Dataset identifiers (MR-in-meta / CT-in-dataset,
+        // CT-in-meta / MR-in-dataset, and missing raw MediaStorageSOPInstanceUID) and zero-length
+        // PixelData must all be flagged malformed and excluded from frame counts.
+        let bad_meta_dir = tempfile::tempdir().unwrap();
+        let ct_class = "1.2.840.10008.5.1.4.1.1.2";
+        for (name, meta_cls, ds_cls, meta_sop, ds_sop, px) in [
+            (
+                "meta_mr_ds_ct.dcm",
+                CLASSIC_MR_IMAGE_STORAGE,
+                ct_class,
+                "1.2.840.10008.88.10.1",
+                "1.2.840.10008.88.10.99",
+                vec![1_u16],
+            ),
+            (
+                "meta_ct_ds_mr.dcm",
+                ct_class,
+                CLASSIC_MR_IMAGE_STORAGE,
+                "1.2.840.10008.88.10.2",
+                "1.2.840.10008.88.10.2",
+                vec![1_u16],
+            ),
+            (
+                "missing_meta_sop.dcm",
+                CLASSIC_MR_IMAGE_STORAGE,
+                CLASSIC_MR_IMAGE_STORAGE,
+                "",
+                "1.2.840.10008.88.10.3",
+                vec![1_u16],
+            ),
+            (
+                "empty_pixels.dcm",
+                CLASSIC_MR_IMAGE_STORAGE,
+                CLASSIC_MR_IMAGE_STORAGE,
+                "1.2.840.10008.88.10.4",
+                "1.2.840.10008.88.10.4",
+                Vec::new(),
+            ),
+        ] {
+            let mut obj = InMemDicomObject::new_empty();
+            obj.put_element(DataElement::new(tags::SOP_CLASS_UID, VR::UI, ds_cls));
+            obj.put_element(DataElement::new(tags::SOP_INSTANCE_UID, VR::UI, ds_sop));
+            obj.put_element(DataElement::new(
+                tags::SERIES_INSTANCE_UID,
+                VR::UI,
+                "1.2.840.10008.88.10",
+            ));
+            obj.put_element(DataElement::new(
+                tags::PIXEL_DATA,
+                VR::OW,
+                PrimitiveValue::U16(px.into()),
+            ));
+            let mut file_obj = obj
+                .with_meta(
+                    FileMetaTableBuilder::new()
+                        .transfer_syntax(uids::EXPLICIT_VR_LITTLE_ENDIAN)
+                        .media_storage_sop_class_uid(meta_cls)
+                        .media_storage_sop_instance_uid(if meta_sop.is_empty() {
+                            ds_sop
+                        } else {
+                            meta_sop
+                        }),
+                )
+                .unwrap();
+            file_obj.meta_mut().media_storage_sop_class_uid = meta_cls.to_string();
+            file_obj.meta_mut().media_storage_sop_instance_uid = meta_sop.to_string();
+            file_obj
+                .write_to_file(bad_meta_dir.path().join(name))
+                .unwrap();
+        }
+        let (bad_meta_cat, bad_meta_report) = probe_directory(bad_meta_dir.path(), false).unwrap();
+        assert_eq!(
+            bad_meta_cat.malformed_mr_files.len() + bad_meta_cat.unreadable_files.len(),
+            4,
+            "malformed={:?}, unreadable={:?}",
+            bad_meta_cat.malformed_mr_files,
+            bad_meta_cat.unreadable_files
+        );
+        assert!(bad_meta_report.series.is_empty());
+
+        // 5. Symlinked root directory must be refused by DicomCatalog::scan (with or without
+        // trailing separator).
+        #[cfg(unix)]
+        {
+            let link_parent = tempfile::tempdir().unwrap();
+            let link_root = link_parent.path().join("symlink_root");
+            std::os::unix::fs::symlink(dup_sop_dir.path(), &link_root).unwrap();
+            assert!(matches!(
+                probe_directory(&link_root, false),
+                Err(crate::DicomError::SymlinkRefused { .. })
+            ));
+            let link_with_slash = std::path::PathBuf::from(format!("{}/", link_root.display()));
+            assert!(matches!(
+                probe_directory(&link_with_slash, false),
+                Err(crate::DicomError::SymlinkRefused { .. })
+            ));
+        }
     }
 }
