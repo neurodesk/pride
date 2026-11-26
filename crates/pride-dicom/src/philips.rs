@@ -514,7 +514,7 @@ fn validate_implicit_vr_le_wire(data: &[u8]) -> std::result::Result<(), String> 
             ));
         }
         if len == UNDEF_LEN {
-            let (_, after_seq) = scan_implicit_vr_sequence_body(data, val_start, 0)?;
+            let (_, after_seq) = scan_implicit_vr_sequence_body(data, val_start, 1)?;
             pos = after_seq;
         } else {
             pos = val_start
@@ -570,7 +570,13 @@ fn validate_explicit_vr_le_wire(
             let len = read_u32_le(data, pos + 8)
                 .ok_or_else(|| "truncated long Explicit VR length".to_string())?;
             let val_start = pos + 12;
-            if depth == 0 && group == 0x7FE0 && elem == 0x0010 && len == UNDEF_LEN {
+            if group == 0x7FE0 && elem == 0x0010 && len == UNDEF_LEN {
+                if &vr != b"OB" {
+                    let vr_label = String::from_utf8_lossy(&vr);
+                    return Err(format!(
+                        "encapsulated MR image PixelData must use VR OB (got {vr_label})"
+                    ));
+                }
                 pos = validate_encapsulated_pixel_data_wire(data, val_start)?;
             } else if &vr == b"SQ" {
                 if len == UNDEF_LEN {
@@ -593,6 +599,22 @@ fn validate_explicit_vr_le_wire(
                     "unexpected undefined-length element ({group:04X},{elem:04X})"
                 ));
             } else {
+                if depth == 0 && group == 0x7FE0 && matches!(elem, 0x0001 | 0x0002) {
+                    let name = if elem == 0x0001 {
+                        "ExtendedOffsetTable"
+                    } else {
+                        "ExtendedOffsetTableLengths"
+                    };
+                    if &vr != b"OV" {
+                        let vr_label = String::from_utf8_lossy(&vr);
+                        return Err(format!("MR image {name} must use VR OV (got {vr_label})"));
+                    }
+                    if len % 8 != 0 {
+                        return Err(format!(
+                            "MR image {name} has byte length {len} that is not a multiple of 8"
+                        ));
+                    }
+                }
                 pos = val_start
                     .checked_add(len as usize)
                     .filter(|&e| e <= data.len())
@@ -610,6 +632,15 @@ fn validate_explicit_vr_le_wire(
                 return Err(format!(
                     "MR image NumberOfFrames has odd on-disk value length {len} (DICOM PS3.5 requires even value lengths)"
                 ));
+            }
+            if depth == 0 && group == 0x7FE0 && matches!(elem, 0x0001 | 0x0002) {
+                let name = if elem == 0x0001 {
+                    "ExtendedOffsetTable"
+                } else {
+                    "ExtendedOffsetTableLengths"
+                };
+                let vr_label = String::from_utf8_lossy(&vr);
+                return Err(format!("MR image {name} must use VR OV (got {vr_label})"));
             }
             pos = val_start
                 .checked_add(len)
@@ -657,14 +688,14 @@ fn skip_explicit_vr_le_sequence(
         }
         let body_start = pos + 8;
         if len == UNDEF_LEN {
-            let consumed = validate_explicit_vr_le_wire(&data[body_start..], true, depth + 1)?;
+            let consumed = validate_explicit_vr_le_wire(&data[body_start..], true, depth)?;
             pos = body_start + consumed;
         } else {
             let end = body_start
                 .checked_add(len as usize)
                 .filter(|&e| e <= data.len())
                 .ok_or_else(|| "defined-length sequence item exceeds input buffer".to_string())?;
-            validate_explicit_vr_le_wire(&data[body_start..end], false, depth + 1)?;
+            validate_explicit_vr_le_wire(&data[body_start..end], false, depth)?;
             pos = end;
         }
     }

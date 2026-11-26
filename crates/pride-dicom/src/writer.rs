@@ -1131,6 +1131,8 @@ pub(crate) fn validate_mr_pixel_data(
             if fragments.is_empty() {
                 return Err("MR image has empty encapsulated PixelData".to_string());
             }
+            let mut fragment_starts: Vec<u64> = Vec::with_capacity(fragments.len());
+            let mut cursor: u64 = 0;
             for (idx, frag) in fragments.iter().enumerate() {
                 if frag.is_empty() {
                     return Err("MR image has empty encapsulated PixelData fragment".to_string());
@@ -1141,6 +1143,13 @@ pub(crate) fn validate_mr_pixel_data(
                         frag.len()
                     ));
                 }
+                fragment_starts.push(cursor);
+                cursor = cursor
+                    .checked_add(8)
+                    .and_then(|v| v.checked_add(frag.len() as u64))
+                    .ok_or_else(|| {
+                        "encapsulated MR image PixelData fragment offsets overflow".to_string()
+                    })?;
             }
             if transfer_syntax_uid == Some(uids::RLE_LOSSLESS) {
                 if fragments.len() as u64 != frames {
@@ -1170,17 +1179,6 @@ pub(crate) fn validate_mr_pixel_data(
                         "encapsulated MR image Basic Offset Table has {} entries for {frames} declared frames",
                         offset_table.len()
                     ));
-                }
-                let mut fragment_starts: Vec<u64> = Vec::with_capacity(fragments.len());
-                let mut cursor: u64 = 0;
-                for frag in fragments {
-                    fragment_starts.push(cursor);
-                    cursor = cursor
-                        .checked_add(8)
-                        .and_then(|v| v.checked_add(frag.len() as u64))
-                        .ok_or_else(|| {
-                            "encapsulated MR image PixelData fragment offsets overflow".to_string()
-                        })?;
                 }
                 let valid_starts: BTreeSet<u64> = fragment_starts.iter().copied().collect();
                 let mut prev_offset: Option<u64> = None;
@@ -1212,6 +1210,8 @@ pub(crate) fn validate_mr_pixel_data(
                     }
                     prev_offset = Some(offset);
                 }
+            } else {
+                validate_extended_offset_table(object, fragments, &fragment_starts, frames)?;
             }
             Ok(())
         }
@@ -1220,6 +1220,106 @@ pub(crate) fn validate_mr_pixel_data(
         }
         _ => Err("MR image has unsupported PixelData value encoding".to_string()),
     }
+}
+
+fn read_ov_u64_values(
+    elem: &DataElement<InMemDicomObject>,
+    name: &str,
+) -> std::result::Result<Vec<u64>, String> {
+    if elem.vr() != VR::OV {
+        return Err(format!(
+            "MR image {name} must use VR OV (got {})",
+            elem.vr()
+        ));
+    }
+    match elem.value() {
+        DicomValue::Primitive(PrimitiveValue::U64(vals)) => Ok(vals.iter().copied().collect()),
+        DicomValue::Primitive(PrimitiveValue::U8(bytes)) => {
+            let (chunks, remainder) = bytes.as_chunks::<8>();
+            if !remainder.is_empty() {
+                return Err(format!(
+                    "MR image {name} has byte length {} that is not a multiple of 8",
+                    bytes.len()
+                ));
+            }
+            Ok(chunks.iter().copied().map(u64::from_le_bytes).collect())
+        }
+        DicomValue::Primitive(PrimitiveValue::Empty) => Ok(Vec::new()),
+        _ => Err(format!("MR image {name} has unsupported value encoding")),
+    }
+}
+
+fn validate_extended_offset_table(
+    object: &InMemDicomObject,
+    fragments: &[Vec<u8>],
+    fragment_starts: &[u64],
+    frames: u64,
+) -> std::result::Result<(), String> {
+    let eot_elem = object.element(tags::EXTENDED_OFFSET_TABLE).ok();
+    let eot_lengths_elem = object.element(tags::EXTENDED_OFFSET_TABLE_LENGTHS).ok();
+    let Some(eot_elem) = eot_elem else {
+        return if eot_lengths_elem.is_some() {
+            Err(
+                "encapsulated MR image has ExtendedOffsetTableLengths without ExtendedOffsetTable"
+                    .to_string(),
+            )
+        } else {
+            Ok(())
+        };
+    };
+
+    if fragments.len() as u64 != frames {
+        return Err(format!(
+            "encapsulated MR image with ExtendedOffsetTable requires one fragment per frame (got {} fragment(s) for {frames} declared frame(s))",
+            fragments.len()
+        ));
+    }
+    let offsets = read_ov_u64_values(eot_elem, "ExtendedOffsetTable")?;
+    if offsets.is_empty() {
+        return Err("encapsulated MR image ExtendedOffsetTable cannot be empty".to_string());
+    }
+    if offsets.len() as u64 != frames {
+        return Err(format!(
+            "encapsulated MR image ExtendedOffsetTable has {} entries for {frames} declared frames",
+            offsets.len()
+        ));
+    }
+    for (idx, &offset) in offsets.iter().enumerate() {
+        if idx == 0 && offset != 0 {
+            return Err(format!(
+                "encapsulated MR image ExtendedOffsetTable entry 0 must be 0 (got {offset})"
+            ));
+        }
+        let expected = fragment_starts.get(idx).copied().unwrap_or(0);
+        if offset != expected {
+            return Err(format!(
+                "encapsulated MR image ExtendedOffsetTable entry {idx} (offset {offset}) does not match fragment {idx} boundary ({expected})"
+            ));
+        }
+    }
+
+    let Some(eot_lengths_elem) = eot_lengths_elem else {
+        return Err(
+            "encapsulated MR image with ExtendedOffsetTable requires ExtendedOffsetTableLengths (7FE0,0002)"
+                .to_string(),
+        );
+    };
+    let lengths = read_ov_u64_values(eot_lengths_elem, "ExtendedOffsetTableLengths")?;
+    if lengths.len() as u64 != frames {
+        return Err(format!(
+            "encapsulated MR image ExtendedOffsetTableLengths has {} entries for {frames} declared frames",
+            lengths.len()
+        ));
+    }
+    for (idx, &frame_len) in lengths.iter().enumerate() {
+        let frag_len = fragments.get(idx).map_or(0, |f| f.len() as u64);
+        if frame_len == 0 || (frame_len != frag_len && frame_len.saturating_add(1) != frag_len) {
+            return Err(format!(
+                "encapsulated MR image ExtendedOffsetTableLengths entry {idx} ({frame_len}) does not match fragment {idx} length ({frag_len})"
+            ));
+        }
+    }
+    Ok(())
 }
 
 #[derive(Debug, Clone, Copy)]
