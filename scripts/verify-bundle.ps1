@@ -99,7 +99,9 @@ foreach ($FileItem in $ActualFiles) {
 }
 
 foreach ($RequiredNotice in @('neurodesk-pride.LICENSE', 'THIRD_PARTY_NOTICES.txt')) {
-    $Matched = @($ActualFiles | Where-Object { $_.Name -ieq $RequiredNotice -and $_.Length -gt 0 })
+    $Matched = @($ActualFiles | Where-Object {
+        [String]::Equals($_.Name, $RequiredNotice, [StringComparison]::OrdinalIgnoreCase) -and $_.Length -gt 0
+    })
     if ($Matched.Count -eq 0) {
         throw "Required license/notice file missing or empty in bundle: $RequiredNotice"
     }
@@ -110,31 +112,40 @@ $VcRuntimeDllNames = @(
     'msvcp140_atomic_wait.dll', 'msvcp140_codecvt_ids.dll',
     'vcruntime140.dll', 'vcruntime140_1.dll', 'concrt140.dll'
 )
-$RunnerFiles = @($ActualFiles | Where-Object { $_.Name -ieq 'pride-runner.exe' })
+$VcDllSet = New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::OrdinalIgnoreCase)
+foreach ($Name in $VcRuntimeDllNames) { [void]$VcDllSet.Add($Name) }
+
+$RunnerFiles = @($ActualFiles | Where-Object {
+    [String]::Equals($_.Name, 'pride-runner.exe', [StringComparison]::OrdinalIgnoreCase)
+})
 if ($RunnerFiles.Count -ne 1) {
     throw "Expected exactly one pride-runner.exe in bundle; found $($RunnerFiles.Count)"
 }
 $PackageDir = $RunnerFiles[0].DirectoryName
 
 $BundledVcFiles = @($ActualFiles | Where-Object {
-    $VcRuntimeDllNames -contains $_.Name.ToLowerInvariant() -or $_.Name -ieq 'VC_REDIST_NOTICE.txt'
+    $VcDllSet.Contains($_.Name) -or [String]::Equals($_.Name, 'VC_REDIST_NOTICE.txt', [StringComparison]::OrdinalIgnoreCase)
 })
 if ($BundledVcFiles.Count -gt 0) {
     foreach ($VcFile in $BundledVcFiles) {
-        if ($VcFile.DirectoryName -ine $PackageDir) {
+        if (-not [String]::Equals($VcFile.DirectoryName, $PackageDir, [StringComparison]::Ordinal)) {
             throw "Visual C++ runtime file '$($VcFile.Name)' must reside in the package directory ($PackageDir), not $($VcFile.DirectoryName)"
         }
     }
     foreach ($RequiredDll in $VcRuntimeDllNames) {
         $MatchedDll = @($ActualFiles | Where-Object {
-            $_.DirectoryName -ieq $PackageDir -and $_.Name -ieq $RequiredDll -and $_.Length -gt 0
+            [String]::Equals($_.DirectoryName, $PackageDir, [StringComparison]::Ordinal) `
+                -and [String]::Equals($_.Name, $RequiredDll, [StringComparison]::OrdinalIgnoreCase) `
+                -and $_.Length -gt 0
         })
         if ($MatchedDll.Count -eq 0) {
             throw "Incomplete Visual C++ runtime bundle: missing or empty $RequiredDll in $PackageDir"
         }
     }
     $VcNotice = @($ActualFiles | Where-Object {
-        $_.DirectoryName -ieq $PackageDir -and $_.Name -ieq 'VC_REDIST_NOTICE.txt' -and $_.Length -gt 0
+        [String]::Equals($_.DirectoryName, $PackageDir, [StringComparison]::Ordinal) `
+            -and [String]::Equals($_.Name, 'VC_REDIST_NOTICE.txt', [StringComparison]::OrdinalIgnoreCase) `
+            -and $_.Length -gt 0
     })
     if ($VcNotice.Count -eq 0) {
         throw "Bundled Visual C++ runtime DLLs require non-empty VC_REDIST_NOTICE.txt in $PackageDir"

@@ -1,4 +1,4 @@
-param(
+﻿param(
     [Parameter(Mandatory = $true)]
     # Only apps whose runtime assets and adapters are implemented may be packaged.
     [ValidateSet('probe')]
@@ -13,6 +13,49 @@ param(
 
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
+
+Add-Type -AssemblyName System.IO.Compression.FileSystem
+
+$RunningOnLinux = [bool](Get-Variable -Name IsLinux -ValueOnly -ErrorAction SilentlyContinue)
+if ($RunningOnLinux -and -not ('PrideBundleNativeRename' -as [type])) {
+    Add-Type -TypeDefinition @'
+using System;
+using System.ComponentModel;
+using System.Runtime.InteropServices;
+
+public static class PrideBundleNativeRename
+{
+    private const int AT_FDCWD = -100;
+    private const uint RENAME_NOREPLACE = 1;
+
+    [DllImport("libc", EntryPoint = "renameat2", SetLastError = true)]
+    private static extern int RenameAt2(int oldDirFd, string oldPath, int newDirFd, string newPath, uint flags);
+
+    public static void MoveNoReplace(string source, string destination)
+    {
+        if (RenameAt2(AT_FDCWD, source, AT_FDCWD, destination, RENAME_NOREPLACE) != 0)
+        {
+            int err = Marshal.GetLastWin32Error();
+            throw new System.IO.IOException(
+                string.Format("Atomic rename '{0}' -> '{1}' failed: {2}", source, destination, new Win32Exception(err).Message),
+                err);
+        }
+    }
+}
+'@
+}
+
+function Move-PathNoReplace([string]$Source, [string]$Destination) {
+    if ($RunningOnLinux) {
+        [PrideBundleNativeRename]::MoveNoReplace($Source, $Destination)
+    }
+    elseif (Test-Path -LiteralPath $Source -PathType Container) {
+        [IO.Directory]::Move($Source, $Destination)
+    }
+    else {
+        [IO.File]::Move($Source, $Destination)
+    }
+}
 
 function Resolve-PSProviderPath([string]$RawPath) {
     return $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($RawPath)
@@ -91,7 +134,7 @@ $VcDlls = @(
 )
 $VcNoticeName = 'VC_REDIST_NOTICE.txt'
 $ExpectedVcFiles = @($VcDlls + $VcNoticeName)
-$PinnedVcHashes = @{}
+$PinnedVcHashes = New-Object 'System.Collections.Generic.Dictionary[string,string]' ([StringComparer]::OrdinalIgnoreCase)
 
 if ($VcRuntimeChecksumsFull -and [string]::IsNullOrWhiteSpace($VcRuntimeDirFull)) {
     throw "-VcRuntimeChecksums requires -VcRuntimeDir"
@@ -110,8 +153,8 @@ if ($VcRuntimeDirFull) {
     Assert-NoReparsePointInPath $VcRuntimeDirFull 'VC++ runtime directory'
     Assert-NoReparsePointInPath $VcRuntimeChecksumsFull 'VC++ runtime checksum manifest'
 
-    $ExpectedSet = @{}
-    foreach ($Name in $ExpectedVcFiles) { $ExpectedSet[$Name.ToLowerInvariant()] = $Name }
+    $ExpectedSet = New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::OrdinalIgnoreCase)
+    foreach ($Name in $ExpectedVcFiles) { [void]$ExpectedSet.Add($Name) }
 
     foreach ($Line in Get-Content -LiteralPath $VcRuntimeChecksumsFull) {
         $Trimmed = $Line.Trim()
@@ -121,17 +164,16 @@ if ($VcRuntimeDirFull) {
         }
         $Hash = $Matches[1].ToUpperInvariant()
         $FileName = $Matches[2]
-        $Key = $FileName.ToLowerInvariant()
-        if (-not $ExpectedSet.ContainsKey($Key)) {
+        if (-not $ExpectedSet.Contains($FileName)) {
             throw "Unexpected file '$FileName' in VC++ runtime checksum manifest $VcRuntimeChecksums"
         }
-        if ($PinnedVcHashes.ContainsKey($Key)) {
+        if ($PinnedVcHashes.ContainsKey($FileName)) {
             throw "Duplicate entry '$FileName' in VC++ runtime checksum manifest $VcRuntimeChecksums"
         }
-        $PinnedVcHashes[$Key] = $Hash
+        $PinnedVcHashes[$FileName] = $Hash
     }
     foreach ($Name in $ExpectedVcFiles) {
-        if (-not $PinnedVcHashes.ContainsKey($Name.ToLowerInvariant())) {
+        if (-not $PinnedVcHashes.ContainsKey($Name)) {
             throw "Missing pinned SHA-256 entry for '$Name' in $VcRuntimeChecksums"
         }
     }
@@ -158,14 +200,15 @@ $OutParent = Split-Path -Parent $OutDirFull
 if ([string]::IsNullOrEmpty($OutParent)) { $OutParent = Resolve-PSProviderPath '.' }
 Assert-NoReparsePointInPath $OutParent 'output parent directory'
 Assert-NoReparsePointInPath $OutDirFull 'output directory'
-New-Item -ItemType Directory -Force $OutParent | Out-Null
+[void][IO.Directory]::CreateDirectory($OutParent)
 $StageDir = Join-Path $OutParent ('.stage-' + [Guid]::NewGuid().ToString('N'))
 $BackupDir = Join-Path $OutParent ('.backup-' + [Guid]::NewGuid().ToString('N'))
 
 try {
     $PackageDir = Join-Path $StageDir $InstallDirName
     $ConfigDir  = Join-Path $StageDir 'packageconfiguration'
-    New-Item -ItemType Directory -Force $PackageDir, $ConfigDir | Out-Null
+    [void][IO.Directory]::CreateDirectory($PackageDir)
+    [void][IO.Directory]::CreateDirectory($ConfigDir)
 
     Copy-Item -LiteralPath $PerlLaunchFull -Destination $PackageDir
     Copy-Item -LiteralPath $ManifestPathFull -Destination (Join-Path $PackageDir 'app.toml')
@@ -185,11 +228,11 @@ try {
             if (($StagedItem.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0) {
                 throw "Staged VC++ runtime file must not be a symbolic link or junction: $DstPath"
             }
-            if ($FileName -ieq $VcNoticeName -and $StagedItem.Length -eq 0) {
+            if ([String]::Equals($FileName, $VcNoticeName, [StringComparison]::OrdinalIgnoreCase) -and $StagedItem.Length -eq 0) {
                 throw "VC++ redistributable notice file must not be empty: $DstPath"
             }
             $StagedHash = (Get-FileHash -LiteralPath $DstPath -Algorithm SHA256).Hash.ToUpperInvariant()
-            $ExpectedHash = $PinnedVcHashes[$FileName.ToLowerInvariant()]
+            $ExpectedHash = $PinnedVcHashes[$FileName]
             if ($StagedHash -ne $ExpectedHash) {
                 throw "SHA-256 mismatch for staged VC++ runtime file ${FileName}: expected $ExpectedHash, got $StagedHash"
             }
@@ -222,7 +265,7 @@ try {
         }
     }
 
-    $SeenVcHashes = @{}
+    $SeenVcHashes = New-Object 'System.Collections.Generic.Dictionary[string,string]' ([StringComparer]::OrdinalIgnoreCase)
     $Lines = @(
         "Neurodesk PRIDE bundle: $App"
         "Commit: $Commit"
@@ -234,16 +277,15 @@ try {
         Sort-Object FullName |
         ForEach-Object {
             $FileHash = (Get-FileHash -LiteralPath $_.FullName -Algorithm SHA256).Hash.ToUpperInvariant()
-            if ($VcRuntimeDirFull -and $_.DirectoryName -ieq $PackageDirResolved) {
-                $Key = $_.Name.ToLowerInvariant()
-                if ($PinnedVcHashes.ContainsKey($Key)) {
-                    if ($_.Name -ieq $VcNoticeName -and $_.Length -eq 0) {
+            if ($VcRuntimeDirFull -and [String]::Equals($_.DirectoryName, $PackageDirResolved, [StringComparison]::Ordinal)) {
+                if ($PinnedVcHashes.ContainsKey($_.Name)) {
+                    if ([String]::Equals($_.Name, $VcNoticeName, [StringComparison]::OrdinalIgnoreCase) -and $_.Length -eq 0) {
                         throw "Staged VC++ redistributable notice file became empty before publication"
                     }
-                    if ($FileHash -ne $PinnedVcHashes[$Key]) {
+                    if ($FileHash -ne $PinnedVcHashes[$_.Name]) {
                         throw "Staged VC++ runtime file $($_.Name) changed after verification"
                     }
-                    $SeenVcHashes[$Key] = $FileHash
+                    $SeenVcHashes[$_.Name] = $FileHash
                 }
             }
             '{0}  {1}' -f $FileHash, $_.FullName.Substring($RootWithSep.Length)
@@ -251,8 +293,7 @@ try {
 
     if ($VcRuntimeDirFull) {
         foreach ($Name in $ExpectedVcFiles) {
-            $Key = $Name.ToLowerInvariant()
-            if (-not $SeenVcHashes.ContainsKey($Key)) {
+            if (-not $SeenVcHashes.ContainsKey($Name)) {
                 throw "Pinned VC++ runtime file '$Name' is missing from staged bundle before publication"
             }
         }
@@ -260,8 +301,9 @@ try {
 
     Set-Content -LiteralPath (Join-Path $StageDir 'BUNDLE-MANIFEST.txt') -Value $Lines -Encoding UTF8
 
-    # Publish with exact-destination OS renames ([IO.Directory]::Move never nests into an existing
-    # target) and without deleting concurrent writes or losing a previously verified bundle.
+    # Publish with atomic no-replace renames (renameat2 RENAME_NOREPLACE on Linux; MoveFileW on
+    # Windows) so an existing destination—even a concurrently created empty directory—is never
+    # silently replaced or nested, and any failed rollback still reports the preserved backup path.
     Assert-NoReparsePointInPath $OutDirFull 'output directory'
     $BackedUp = $false
     if (Test-Path -LiteralPath $OutDirFull) {
@@ -278,28 +320,23 @@ try {
             }
         }
         else {
-            if (Test-Path -LiteralPath $OutDirFull -PathType Container) {
-                [IO.Directory]::Move($OutDirFull, $BackupDir)
-            }
-            else {
-                [IO.File]::Move($OutDirFull, $BackupDir)
-            }
+            Move-PathNoReplace $OutDirFull $BackupDir
             $BackedUp = $true
         }
     }
 
     try {
-        [IO.Directory]::Move($StageDir, $OutDirFull)
+        Move-PathNoReplace $StageDir $OutDirFull
     }
     catch {
         $PublishError = $_
         if ($BackedUp -and (Test-Path -LiteralPath $BackupDir)) {
             if (-not (Test-Path -LiteralPath $OutDirFull)) {
-                if (Test-Path -LiteralPath $BackupDir -PathType Container) {
-                    [IO.Directory]::Move($BackupDir, $OutDirFull)
+                try {
+                    Move-PathNoReplace $BackupDir $OutDirFull
                 }
-                else {
-                    [IO.File]::Move($BackupDir, $OutDirFull)
+                catch {
+                    throw "Failed to publish staged bundle to '$OutDirFull' ($($PublishError.Exception.Message)) and failed to restore previous bundle ($($_.Exception.Message)); previous bundle preserved at '$BackupDir'"
                 }
                 throw $PublishError
             }
@@ -323,13 +360,33 @@ if ($ZipFull) {
     $ZipParent = Split-Path -Parent $ZipFull
     if ([string]::IsNullOrEmpty($ZipParent)) { $ZipParent = Resolve-PSProviderPath '.' }
     Assert-NoReparsePointInPath $ZipParent 'zip parent directory'
-    if (Test-Path -LiteralPath $ZipFull) {
-        if (-not $Force) {
-            throw "Zip archive '$Zip' already exists; pass -Force to overwrite it"
+    [void][IO.Directory]::CreateDirectory($ZipParent)
+    $ZipStage = Join-Path $ZipParent ('.zip-stage-' + [Guid]::NewGuid().ToString('N') + '.zip')
+    try {
+        # Use ZipFile::CreateFromDirectory directly on literal paths (never Compress-Archive, which
+        # expands wildcards in -DestinationPath).
+        [System.IO.Compression.ZipFile]::CreateFromDirectory(
+            $OutDirFull,
+            $ZipStage,
+            [System.IO.Compression.CompressionLevel]::Optimal,
+            $false
+        )
+        Assert-NoReparsePointInPath $ZipFull 'zip archive'
+        if (Test-Path -LiteralPath $ZipFull) {
+            if (Test-Path -LiteralPath $ZipFull -PathType Container) {
+                throw "Zip archive destination '$Zip' is an existing directory"
+            }
+            if (-not $Force) {
+                throw "Zip archive '$Zip' already exists; pass -Force to overwrite it"
+            }
+            Remove-Item -LiteralPath $ZipFull -Force
         }
-        Remove-Item -LiteralPath $ZipFull -Force
+        Move-PathNoReplace $ZipStage $ZipFull
     }
-    $ZipInputs = @(Get-ChildItem -LiteralPath $OutDirFull -Force | ForEach-Object { $_.FullName })
-    Compress-Archive -LiteralPath $ZipInputs -DestinationPath $ZipFull
+    finally {
+        if (Test-Path -LiteralPath $ZipStage) {
+            Remove-Item -LiteralPath $ZipStage -Force
+        }
+    }
 }
 Write-Host "Bundle written to $OutDir"
