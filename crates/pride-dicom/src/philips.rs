@@ -15,6 +15,7 @@ use dicom::transfer_syntax::entries::IMPLICIT_VR_LITTLE_ENDIAN;
 use dicom::transfer_syntax::TransferSyntaxRegistry;
 use serde::Serialize;
 
+use crate::writer::is_uncompressed_transfer_syntax;
 use crate::{DicomError, Result};
 
 /// Philips Imaging private group (`0x2001`).
@@ -241,7 +242,7 @@ fn normalize_explicit_vr_le_elements(
             let val_start = pos + 12;
             if &vr == b"UN" && len == UNDEF_LEN {
                 let (body_end, after_delim) =
-                    scan_implicit_vr_sequence_body(data, val_start, depth + 1)?;
+                    scan_implicit_vr_sequence_body(data, val_start, depth + 1, None)?;
                 let body = &data[val_start..body_end];
                 let defined_len = u32::try_from(body.len())
                     .map_err(|_| "normalized UN sequence exceeds 4 GiB".to_string())?;
@@ -285,7 +286,8 @@ fn normalize_explicit_vr_le_elements(
                 }
             } else if len == UNDEF_LEN {
                 // Encapsulated PixelData fragments (FFFE,E000 ... FFFE,E0DD): copy verbatim.
-                let (_, after_delim) = scan_implicit_vr_sequence_body(data, val_start, depth + 1)?;
+                let (_, after_delim) =
+                    scan_implicit_vr_sequence_body(data, val_start, depth + 1, None)?;
                 out.extend_from_slice(&data[pos..after_delim]);
                 pos = after_delim;
             } else {
@@ -387,6 +389,7 @@ fn scan_implicit_vr_sequence_body(
     data: &[u8],
     start: usize,
     depth: usize,
+    reject_encapsulated_ts: Option<&str>,
 ) -> std::result::Result<(usize, usize), String> {
     if depth > MAX_DICOM_NESTING_DEPTH {
         return Err(format!(
@@ -416,12 +419,16 @@ fn scan_implicit_vr_sequence_body(
         }
         pos += 8;
         if len == UNDEF_LEN {
-            pos = scan_implicit_vr_undefined_item(data, pos, depth)?;
+            pos = scan_implicit_vr_undefined_item(data, pos, depth, reject_encapsulated_ts)?;
         } else {
-            pos = pos
+            let end = pos
                 .checked_add(len as usize)
                 .filter(|&e| e <= data.len())
                 .ok_or_else(|| "defined Implicit VR item exceeds input buffer".to_string())?;
+            if let Some(ts_uid) = reject_encapsulated_ts {
+                validate_implicit_vr_le_wire(&data[pos..end], ts_uid, depth)?;
+            }
+            pos = end;
         }
     }
     Err("unterminated Implicit VR UN sequence".to_string())
@@ -431,6 +438,7 @@ fn scan_implicit_vr_undefined_item(
     data: &[u8],
     start: usize,
     depth: usize,
+    reject_encapsulated_ts: Option<&str>,
 ) -> std::result::Result<usize, String> {
     if depth > MAX_DICOM_NESTING_DEPTH {
         return Err(format!(
@@ -455,7 +463,15 @@ fn scan_implicit_vr_undefined_item(
         }
         pos += 8;
         if len == UNDEF_LEN {
-            let (_, after_seq) = scan_implicit_vr_sequence_body(data, pos, depth + 1)?;
+            if group == 0x7FE0 && elem == 0x0010 {
+                if let Some(ts_uid) = reject_encapsulated_ts {
+                    return Err(format!(
+                        "uncompressed transfer syntax '{ts_uid}' cannot contain encapsulated PixelData"
+                    ));
+                }
+            }
+            let (_, after_seq) =
+                scan_implicit_vr_sequence_body(data, pos, depth + 1, reject_encapsulated_ts)?;
             pos = after_seq;
         } else {
             pos = pos
@@ -489,15 +505,24 @@ pub(crate) fn validate_part10_mr_wire(path: &Path) -> std::result::Result<(), St
         .map_err(|_| "Part 10 file meta offset overflow".to_string())?;
     let dataset = &raw[meta_start + meta_len..];
     if is_uncompressed_explicit_vr_le_dataset_ts(ts_uid) {
-        validate_explicit_vr_le_wire(dataset, false, 0).map(|_| ())
+        validate_explicit_vr_le_wire(dataset, false, 0, ts_uid).map(|_| ())
     } else if ts_uid == uids::IMPLICIT_VR_LITTLE_ENDIAN {
-        validate_implicit_vr_le_wire(dataset)
+        validate_implicit_vr_le_wire(dataset, ts_uid, 0)
     } else {
         Ok(())
     }
 }
 
-fn validate_implicit_vr_le_wire(data: &[u8]) -> std::result::Result<(), String> {
+fn validate_implicit_vr_le_wire(
+    data: &[u8],
+    ts_uid: &str,
+    depth: usize,
+) -> std::result::Result<(), String> {
+    if depth > MAX_DICOM_NESTING_DEPTH {
+        return Err(format!(
+            "DICOM sequence nesting exceeded maximum supported depth ({MAX_DICOM_NESTING_DEPTH})"
+        ));
+    }
     const UNDEF_LEN: u32 = 0xFFFF_FFFF;
     let mut pos = 0usize;
     while pos < data.len() {
@@ -508,13 +533,19 @@ fn validate_implicit_vr_le_wire(data: &[u8]) -> std::result::Result<(), String> 
         let len = read_u32_le(data, pos + 4)
             .ok_or_else(|| "truncated Implicit VR value length".to_string())?;
         let val_start = pos + 8;
-        if group == 0x0028 && elem == 0x0008 && len != UNDEF_LEN && len % 2 != 0 {
+        if depth == 0 && group == 0x0028 && elem == 0x0008 && len != UNDEF_LEN && len % 2 != 0 {
             return Err(format!(
                 "MR image NumberOfFrames has odd on-disk value length {len} (DICOM PS3.5 requires even value lengths)"
             ));
         }
+        if group == 0x7FE0 && elem == 0x0010 && len == UNDEF_LEN {
+            return Err(format!(
+                "uncompressed transfer syntax '{ts_uid}' cannot contain encapsulated PixelData"
+            ));
+        }
         if len == UNDEF_LEN {
-            let (_, after_seq) = scan_implicit_vr_sequence_body(data, val_start, 1)?;
+            let (_, after_seq) =
+                scan_implicit_vr_sequence_body(data, val_start, depth + 1, Some(ts_uid))?;
             pos = after_seq;
         } else {
             pos = val_start
@@ -532,6 +563,7 @@ fn validate_explicit_vr_le_wire(
     data: &[u8],
     stop_at_item_delim: bool,
     depth: usize,
+    ts_uid: &str,
 ) -> std::result::Result<usize, String> {
     if depth > MAX_DICOM_NESTING_DEPTH {
         return Err(format!(
@@ -571,6 +603,11 @@ fn validate_explicit_vr_le_wire(
                 .ok_or_else(|| "truncated long Explicit VR length".to_string())?;
             let val_start = pos + 12;
             if group == 0x7FE0 && elem == 0x0010 && len == UNDEF_LEN {
+                if is_uncompressed_transfer_syntax(ts_uid) {
+                    return Err(format!(
+                        "uncompressed transfer syntax '{ts_uid}' cannot contain encapsulated PixelData"
+                    ));
+                }
                 if &vr != b"OB" {
                     let vr_label = String::from_utf8_lossy(&vr);
                     return Err(format!(
@@ -581,18 +618,20 @@ fn validate_explicit_vr_le_wire(
             } else if &vr == b"SQ" {
                 if len == UNDEF_LEN {
                     let consumed =
-                        skip_explicit_vr_le_sequence(&data[val_start..], true, depth + 1)?;
+                        skip_explicit_vr_le_sequence(&data[val_start..], true, depth + 1, ts_uid)?;
                     pos = val_start + consumed;
                 } else {
                     let end = val_start
                         .checked_add(len as usize)
                         .filter(|&e| e <= data.len())
                         .ok_or_else(|| "defined-length SQ exceeds input buffer".to_string())?;
-                    skip_explicit_vr_le_sequence(&data[val_start..end], false, depth + 1)?;
+                    skip_explicit_vr_le_sequence(&data[val_start..end], false, depth + 1, ts_uid)?;
                     pos = end;
                 }
             } else if &vr == b"UN" && len == UNDEF_LEN {
-                let (_, after_delim) = scan_implicit_vr_sequence_body(data, val_start, depth + 1)?;
+                let reject_ts = is_uncompressed_transfer_syntax(ts_uid).then_some(ts_uid);
+                let (_, after_delim) =
+                    scan_implicit_vr_sequence_body(data, val_start, depth + 1, reject_ts)?;
                 pos = after_delim;
             } else if len == UNDEF_LEN {
                 return Err(format!(
@@ -660,6 +699,7 @@ fn skip_explicit_vr_le_sequence(
     data: &[u8],
     undef_seq: bool,
     depth: usize,
+    ts_uid: &str,
 ) -> std::result::Result<usize, String> {
     if depth > MAX_DICOM_NESTING_DEPTH {
         return Err(format!(
@@ -688,14 +728,14 @@ fn skip_explicit_vr_le_sequence(
         }
         let body_start = pos + 8;
         if len == UNDEF_LEN {
-            let consumed = validate_explicit_vr_le_wire(&data[body_start..], true, depth)?;
+            let consumed = validate_explicit_vr_le_wire(&data[body_start..], true, depth, ts_uid)?;
             pos = body_start + consumed;
         } else {
             let end = body_start
                 .checked_add(len as usize)
                 .filter(|&e| e <= data.len())
                 .ok_or_else(|| "defined-length sequence item exceeds input buffer".to_string())?;
-            validate_explicit_vr_le_wire(&data[body_start..end], false, depth)?;
+            validate_explicit_vr_le_wire(&data[body_start..end], false, depth, ts_uid)?;
             pos = end;
         }
     }

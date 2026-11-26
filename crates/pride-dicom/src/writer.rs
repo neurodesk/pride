@@ -955,7 +955,7 @@ fn extract_patient_identity(object: &InMemDicomObject) -> PatientIdentity {
 
 const EXPLICIT_VR_BIG_ENDIAN_RETIRED: &str = "1.2.840.10008.1.2.2";
 
-fn is_uncompressed_transfer_syntax(ts: &str) -> bool {
+pub(crate) fn is_uncompressed_transfer_syntax(ts: &str) -> bool {
     matches!(
         ts,
         uids::IMPLICIT_VR_LITTLE_ENDIAN
@@ -1105,14 +1105,32 @@ pub(crate) fn validate_mr_pixel_data(
 
     match elem.value() {
         DicomValue::Primitive(PrimitiveValue::U8(bytes)) => {
+            if object.element(tags::EXTENDED_OFFSET_TABLE).is_ok()
+                || object.element(tags::EXTENDED_OFFSET_TABLE_LENGTHS).is_ok()
+            {
+                return Err(
+                    "uncompressed native MR image cannot contain ExtendedOffsetTable or ExtendedOffsetTableLengths"
+                        .to_string(),
+                );
+            }
             validate_native_pixel_bytes(bytes.len() as u64, elem.vr(), layout, transfer_syntax_uid)
         }
-        DicomValue::Primitive(PrimitiveValue::U16(words)) => validate_native_pixel_bytes(
-            (words.len() as u64).saturating_mul(2),
-            elem.vr(),
-            layout,
-            transfer_syntax_uid,
-        ),
+        DicomValue::Primitive(PrimitiveValue::U16(words)) => {
+            if object.element(tags::EXTENDED_OFFSET_TABLE).is_ok()
+                || object.element(tags::EXTENDED_OFFSET_TABLE_LENGTHS).is_ok()
+            {
+                return Err(
+                    "uncompressed native MR image cannot contain ExtendedOffsetTable or ExtendedOffsetTableLengths"
+                        .to_string(),
+                );
+            }
+            validate_native_pixel_bytes(
+                (words.len() as u64).saturating_mul(2),
+                elem.vr(),
+                layout,
+                transfer_syntax_uid,
+            )
+        }
         DicomValue::PixelSequence(seq) => {
             if let Some(ts) = transfer_syntax_uid {
                 if is_uncompressed_transfer_syntax(ts) {
@@ -1462,6 +1480,7 @@ mod tests {
             put_u16(&mut obj, tags::BITS_ALLOCATED, 16);
             put_u16(&mut obj, tags::SMALLEST_IMAGE_PIXEL_VALUE, 10);
             put_u16(&mut obj, tags::LARGEST_IMAGE_PIXEL_VALUE, 999);
+            use dicom::core::value::PixelFragmentSequence;
             obj.put_element(DataElement::new(
                 tags::EXTENDED_OFFSET_TABLE,
                 VR::OV,
@@ -1470,7 +1489,7 @@ mod tests {
             obj.put_element(DataElement::new(
                 tags::EXTENDED_OFFSET_TABLE_LENGTHS,
                 VR::OV,
-                PrimitiveValue::U64(vec![8_u64].into()),
+                PrimitiveValue::U64(vec![64_u64].into()),
             ));
             obj.put_element(DataElement::new(
                 tags::ENCAPSULATED_PIXEL_DATA_VALUE_TOTAL_LENGTH,
@@ -1502,13 +1521,13 @@ mod tests {
             );
             obj.put_element(DataElement::new(
                 tags::PIXEL_DATA,
-                VR::OW,
-                PrimitiveValue::U16(vec![100_u16; 4].into()),
+                VR::OB,
+                PixelFragmentSequence::new(Vec::<u32>::new(), vec![vec![0_u8; 64]]),
             ));
             let path = temp.path().join(format!("src_{i}.dcm"));
             obj.with_meta(
                 FileMetaTableBuilder::new()
-                    .transfer_syntax(uids::EXPLICIT_VR_LITTLE_ENDIAN)
+                    .transfer_syntax(uids::RLE_LOSSLESS)
                     .media_storage_sop_class_uid(CLASSIC_MR_IMAGE_STORAGE)
                     .media_storage_sop_instance_uid(&sop),
             )

@@ -9,7 +9,9 @@ use dicom::dictionary_std::tags;
 use dicom::object::{DefaultDicomObject, FileMetaTable, InMemDicomObject};
 use serde::Serialize;
 
-use crate::philips::{decode_private_f64, open_dicom_file, PhilipsIntensityScaling};
+use crate::philips::{
+    decode_private_f64, open_dicom_file, validate_part10_mr_wire, PhilipsIntensityScaling,
+};
 use crate::writer::{read_raw_part10_meta, validate_mr_pixel_data};
 use crate::{DicomError, Result, CLASSIC_MR_IMAGE_STORAGE, ENHANCED_MR_IMAGE_STORAGE};
 
@@ -204,6 +206,19 @@ impl DicomCatalog {
                             }
                         }
                         Err(_) => {
+                            let meta_is_mr = raw_meta.as_ref().is_some_and(|meta| {
+                                let sop_class = meta
+                                    .media_storage_sop_class_uid()
+                                    .trim_end_matches(['\0', ' ']);
+                                sop_class == CLASSIC_MR_IMAGE_STORAGE
+                                    || sop_class == ENHANCED_MR_IMAGE_STORAGE
+                            });
+                            if meta_is_mr {
+                                if let Err(reason) = validate_part10_mr_wire(&path) {
+                                    malformed_mr_files.push((path, reason));
+                                    continue;
+                                }
+                            }
                             unreadable_files.push(path);
                         }
                     }
