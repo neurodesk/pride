@@ -1,0 +1,26 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/pride-core",
+    "crates/pride-dicom",
+    "crates/pride-runner",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0"
+repository = "https://github.com/neurodesk/neurodesk-pride"
+
+[workspace.dependencies]
+anyhow = "1"
+clap = { version = "4", features = ["derive"] }
+dicom = "0.9"
+ndarray = "0.16"
+nifti = { version = "0.17", features = ["nalgebra_affine"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tempfile = "3"
+thiserror = "2"
+toml = "0.8"
+uuid = { version = "1", features = ["v4"] }

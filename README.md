@@ -1,0 +1,60 @@
+# neurodesk-pride
+
+Generalized Philips PRIDE framework and offline Windows deployment bundles for [Neurodesk](https://www.neurodesk.org/) applications.
+
+This repository unifies the patterns proven in `jakobmeineke/qsmxtpride` and `stebo85/pride_synthseg` into one shared Rust workspace (`pride-core`, `pride-dicom`, `pride-runner`), one universal ~25-line Perl trampoline (`perl/pride-launch.pl`), declarative per-app manifests (`apps/<app>/app.toml`), and reproducible offline Windows bundles.
+
+## Why one shared framework?
+
+Philips PRIDE runs on restricted, offline Windows scanner hosts with older Visual C++ runtimes (e.g., VS 2019 / 14.29), no Docker/WSL/Python preinstalled, and tight memory budgets. Rather than copying ~170 lines of Perl and diverging DICOM converters into a new repository per app, `neurodesk-pride` centralizes:
+
+- **PRIDE handoff & isolation (`crates/pride-core`)**: strict `<job-guid> <comma-separated-SeriesInstanceUIDs> [key=value ...]` parsing, `app.toml` manifest schema, PRIDE XML generation + drift checks, preflight `self-check` before DICOM export, list-form `PrideImportExport_win_cs.exe` invocation, GUID work isolation, and atomic multi-series `S01_IM_0001.dcm` publication.
+- **Unified DICOM engine (`crates/pride-dicom`)**: recursive Classic & Enhanced MR frame catalog, non-image filtering, Philips floating-point signal decoding (`FP = (SV * RS + RI) / (RS * SS)`), per-slice source cloning with `LPS -> RAS` sampling (nearest-neighbor for label maps, validity-aware trilinear for quantitative maps), RWVM + UCUM (`10*-6`, `ms`) + Philips private scaling/window normalization, and a Phase 0 scanner tag `probe`.
+- **Single CLI (`crates/pride-runner`)**: `run`, `self-check`, `probe`, `validate-manifest`, `gen-xml`, and `check-xml`.
+- **Universal trampoline (`perl/pride-launch.pl`)**: identical ~25-line Perl shim stamped into every offline bundle so PRIDE's `<CommandLine>` contract and early DLL-load diagnostics remain intact without duplicating orchestration code.
+
+## Applications & Rollout Status
+
+| App | Runtime Tier | Status | Notes |
+| :--- | :--- | :--- | :--- |
+| `apps/probe` | Tier 1 (Native Rust) | **Ready for Phase 0** | Exports selected series via PRIDE and writes a de-identified `dicom-probe.json` (Classic vs Enhanced MR, EchoTime/TriggerTime/InversionTime, Philips `2005,100E` scaling per frame, `FrameOfReferenceUID`). |
+| `apps/synthseg` | Tier 2 (Portable ONNX) | Manifest + XML scaffolded | Migrates `stebo85/pride_synthseg` onto shared runner and `pride-dicom`. |
+| `apps/qsmxt` | Tier 1 (Native CLI) | Manifest + XML scaffolded | Migrates `jakobmeineke/qsmxtpride` onto shared per-slice `pride-dicom`. |
+| `apps/qiba-msk` | Tier 2 (Portable ONNX) + Tier 1 Rust fit | Manifest + XML scaffolded | QIBA MSK workflow: DOSMA `goyal_sagittal` ONNX on DESS + native Rust MAPSS T1rho/T2 fitting and compartment QC report. |
+
+## Build and Test
+
+```bash
+cargo fmt --all --check
+cargo clippy --workspace --all-targets --all-features -- -D warnings
+cargo test --workspace --all-features
+perl -c perl/pride-launch.pl
+prove tests/perl_trampoline.t
+```
+
+Check all app manifests and PRIDE XML synchronization:
+
+```bash
+for dir in apps/*; do
+  manifest="$dir/app.toml"
+  xml="$(find "$dir" -maxdepth 1 -name '*.xml' | head -n 1)"
+  cargo run -p pride-runner -- validate-manifest --manifest "$manifest"
+  cargo run -p pride-runner -- check-xml --manifest "$manifest" --xml "$xml"
+done
+```
+
+Run the Phase 0 DICOM probe offline against any exported Philips `DICOM_<id>` directory:
+
+```bash
+cargo run -p pride-runner -- probe /path/to/DICOM_1234 --output dicom-probe.json
+```
+
+Build and verify an offline Windows bundle (Windows / PowerShell):
+
+```powershell
+cargo build --release --locked
+./scripts/build-bundle.ps1 -App probe -OutDir dist\probe -Zip dist\neurodesk-pride-probe-windows-x64.zip
+./scripts/verify-bundle.ps1 -Bundle dist\probe
+```
+
+See [docs/architecture.md](docs/architecture.md) for the four-tier Neurodesk runtime strategy, QIBA MSK (DESS + MAPSS) design, and Phase 0 scanner verification checklist.

@@ -1,0 +1,359 @@
+//! Classic and Enhanced MR DICOM catalog, non-image filtering, and series grouping.
+
+use std::collections::BTreeMap;
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use dicom::core::Tag;
+use dicom::dictionary_std::tags;
+use dicom::object::{open_file, DefaultDicomObject, InMemDicomObject};
+use serde::Serialize;
+
+use crate::philips::PhilipsIntensityScaling;
+use crate::{DicomError, Result, CLASSIC_MR_IMAGE_STORAGE, ENHANCED_MR_IMAGE_STORAGE};
+
+/// Storage representation of an ingested MR frame.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum MrStorageKind {
+    /// Classic single-frame MR Image Storage (`1.2.840.10008.5.1.4.1.1.4`).
+    ClassicMr,
+    /// Enhanced multi-frame MR Image Storage (`1.2.840.10008.5.1.4.1.1.4.1`).
+    EnhancedMr,
+}
+
+/// Normalized metadata for one 2D MR image frame (either one Classic file or one Enhanced frame).
+#[derive(Debug, Clone, Serialize)]
+pub struct FrameRecord {
+    /// Source DICOM file path on disk.
+    pub path: PathBuf,
+    /// 0-based frame index (`0` for Classic MR, `0..NumberOfFrames` for Enhanced MR).
+    pub frame_index: usize,
+    /// Classic vs Enhanced storage class.
+    pub storage_kind: MrStorageKind,
+    /// `SOPClassUID`.
+    pub sop_class_uid: String,
+    /// `SOPInstanceUID`.
+    pub sop_instance_uid: String,
+    /// `StudyInstanceUID`.
+    pub study_instance_uid: String,
+    /// `SeriesInstanceUID`.
+    pub series_instance_uid: String,
+    /// `FrameOfReferenceUID` when present.
+    pub frame_of_reference_uid: Option<String>,
+    /// `SeriesNumber` when present.
+    pub series_number: Option<i64>,
+    /// `SeriesDescription` when present.
+    pub series_description: Option<String>,
+    /// `ProtocolName` when present.
+    pub protocol_name: Option<String>,
+    /// `ImageType` string.
+    pub image_type: Option<String>,
+    /// Rows and columns of the frame.
+    pub rows: Option<usize>,
+    pub columns: Option<usize>,
+    /// Physical LPS position (`ImagePositionPatient`).
+    pub position_lps: Option<[f64; 3]>,
+    /// Direction cosines (`ImageOrientationPatient`).
+    pub orientation_lps: Option<[f64; 6]>,
+    /// `[row_spacing_mm, col_spacing_mm]`.
+    pub pixel_spacing_mm: Option<[f64; 2]>,
+    /// `SliceThickness` (mm).
+    pub slice_thickness_mm: Option<f64>,
+    /// Effective or classic `EchoTime` (ms).
+    pub echo_time_ms: Option<f64>,
+    /// `RepetitionTime` (ms).
+    pub repetition_time_ms: Option<f64>,
+    /// `FlipAngle` (degrees).
+    pub flip_angle_deg: Option<f64>,
+    /// `TriggerTime` (ms) — candidate carrier for spin-lock / preparation timing on some patches.
+    pub trigger_time_ms: Option<f64>,
+    /// `InversionTime` (ms) — candidate carrier for preparation timing on some patches.
+    pub inversion_time_ms: Option<f64>,
+    /// `TemporalPositionIdentifier` or `InStackPositionNumber`.
+    pub temporal_position: Option<i64>,
+    /// Per-frame public and Philips private intensity scaling.
+    pub intensity_scaling: PhilipsIntensityScaling,
+}
+
+/// All MR frames discovered under an exported `DICOM_<id>` directory, grouped by `SeriesInstanceUID`.
+#[derive(Debug, Clone, Serialize)]
+pub struct DicomCatalog {
+    /// Root directory that was scanned.
+    pub root: PathBuf,
+    /// Count of non-MR or non-DICOM files skipped (e.g., `DICOMDIR`, spectroscopy, presentation states).
+    pub skipped_non_mr_files: usize,
+    /// MR frames grouped by `SeriesInstanceUID`.
+    pub series: BTreeMap<String, Vec<FrameRecord>>,
+}
+
+impl DicomCatalog {
+    /// Recursively scan `root` (refusing symlinks), filter non-MR objects, and normalize both
+    /// Classic and Enhanced MR instances into [`FrameRecord`] entries.
+    ///
+    /// # Errors
+    /// Returns [`DicomError::SymlinkRefused`] or [`DicomError::Io`].
+    pub fn scan(root: &Path) -> Result<Self> {
+        let mut skipped_non_mr_files = 0usize;
+        let mut series: BTreeMap<String, Vec<FrameRecord>> = BTreeMap::new();
+        let mut pending = vec![root.to_path_buf()];
+
+        while let Some(dir) = pending.pop() {
+            let mut entries = fs::read_dir(&dir)
+                .map_err(|source| DicomError::Io {
+                    action: "reading DICOM directory",
+                    path: dir.clone(),
+                    source,
+                })?
+                .collect::<std::io::Result<Vec<_>>>()
+                .map_err(|source| DicomError::Io {
+                    action: "listing DICOM directory",
+                    path: dir.clone(),
+                    source,
+                })?;
+            entries.sort_by_key(|entry| entry.path());
+
+            for entry in entries {
+                let path = entry.path();
+                let file_type = entry.file_type().map_err(|source| DicomError::Io {
+                    action: "inspecting DICOM entry",
+                    path: path.clone(),
+                    source,
+                })?;
+                if file_type.is_symlink() {
+                    return Err(DicomError::SymlinkRefused { path });
+                }
+                if file_type.is_dir() {
+                    pending.push(path);
+                } else if file_type.is_file() {
+                    match open_file(&path) {
+                        Ok(object) => {
+                            let frames = extract_mr_frames(&path, &object);
+                            if frames.is_empty() {
+                                skipped_non_mr_files += 1;
+                            } else {
+                                for frame in frames {
+                                    series
+                                        .entry(frame.series_instance_uid.clone())
+                                        .or_default()
+                                        .push(frame);
+                                }
+                            }
+                        }
+                        Err(_) => {
+                            skipped_non_mr_files += 1;
+                        }
+                    }
+                }
+            }
+        }
+
+        Ok(Self {
+            root: root.to_path_buf(),
+            skipped_non_mr_files,
+            series,
+        })
+    }
+}
+
+fn extract_mr_frames(path: &Path, object: &DefaultDicomObject) -> Vec<FrameRecord> {
+    let inner: &InMemDicomObject = object;
+    let Some(sop_class_uid) = read_trimmed_str(inner, tags::SOP_CLASS_UID) else {
+        return Vec::new();
+    };
+    let storage_kind = if sop_class_uid == CLASSIC_MR_IMAGE_STORAGE {
+        MrStorageKind::ClassicMr
+    } else if sop_class_uid == ENHANCED_MR_IMAGE_STORAGE {
+        MrStorageKind::EnhancedMr
+    } else {
+        return Vec::new();
+    };
+
+    if inner.element(tags::PIXEL_DATA).is_err() {
+        return Vec::new();
+    }
+
+    let sop_instance_uid = read_trimmed_str(inner, tags::SOP_INSTANCE_UID).unwrap_or_default();
+    let study_instance_uid = read_trimmed_str(inner, tags::STUDY_INSTANCE_UID).unwrap_or_default();
+    let series_instance_uid =
+        read_trimmed_str(inner, tags::SERIES_INSTANCE_UID).unwrap_or_default();
+    let frame_of_reference_uid = read_trimmed_str(inner, tags::FRAME_OF_REFERENCE_UID);
+    let series_number = read_i64(inner, tags::SERIES_NUMBER);
+    let series_description = read_trimmed_str(inner, tags::SERIES_DESCRIPTION);
+    let protocol_name = read_trimmed_str(inner, tags::PROTOCOL_NAME);
+    let image_type = read_trimmed_str(inner, tags::IMAGE_TYPE);
+    let rows = read_usize(inner, tags::ROWS);
+    let columns = read_usize(inner, tags::COLUMNS);
+
+    match storage_kind {
+        MrStorageKind::ClassicMr => vec![FrameRecord {
+            path: path.to_path_buf(),
+            frame_index: 0,
+            storage_kind,
+            sop_class_uid,
+            sop_instance_uid,
+            study_instance_uid,
+            series_instance_uid,
+            frame_of_reference_uid,
+            series_number,
+            series_description,
+            protocol_name,
+            image_type,
+            rows,
+            columns,
+            position_lps: read_fixed_floats::<3>(inner, tags::IMAGE_POSITION_PATIENT),
+            orientation_lps: read_fixed_floats::<6>(inner, tags::IMAGE_ORIENTATION_PATIENT),
+            pixel_spacing_mm: read_fixed_floats::<2>(inner, tags::PIXEL_SPACING),
+            slice_thickness_mm: read_f64(inner, tags::SLICE_THICKNESS),
+            echo_time_ms: read_f64(inner, tags::ECHO_TIME),
+            repetition_time_ms: read_f64(inner, tags::REPETITION_TIME),
+            flip_angle_deg: read_f64(inner, tags::FLIP_ANGLE),
+            trigger_time_ms: read_f64(inner, tags::TRIGGER_TIME),
+            inversion_time_ms: read_f64(inner, tags::INVERSION_TIME),
+            temporal_position: read_i64(inner, tags::TEMPORAL_POSITION_IDENTIFIER),
+            intensity_scaling: PhilipsIntensityScaling::from_object(inner),
+        }],
+        MrStorageKind::EnhancedMr => {
+            let num_frames = read_usize(inner, tags::NUMBER_OF_FRAMES).unwrap_or(1);
+            let shared_fg = first_sequence_item(inner, tags::SHARED_FUNCTIONAL_GROUPS_SEQUENCE);
+            let per_frame_fgs = inner
+                .element(tags::PER_FRAME_FUNCTIONAL_GROUPS_SEQUENCE)
+                .ok()
+                .and_then(|el| el.items());
+
+            (0..num_frames)
+                .map(|frame_idx| {
+                    let per_frame = per_frame_fgs.and_then(|items| items.get(frame_idx));
+                    let fg = |seq_tag: Tag| {
+                        per_frame
+                            .and_then(|item| first_sequence_item(item, seq_tag))
+                            .or_else(|| {
+                                shared_fg.and_then(|item| first_sequence_item(item, seq_tag))
+                            })
+                    };
+
+                    let plane_pos = fg(tags::PLANE_POSITION_SEQUENCE);
+                    let plane_ori = fg(tags::PLANE_ORIENTATION_SEQUENCE);
+                    let pixel_measures = fg(tags::PIXEL_MEASURES_SEQUENCE);
+                    let mr_echo = fg(tags::MR_ECHO_SEQUENCE);
+                    let mr_timing = fg(tags::MR_TIMING_AND_RELATED_PARAMETERS_SEQUENCE);
+                    let pixel_xform = fg(tags::PIXEL_VALUE_TRANSFORMATION_SEQUENCE);
+                    let frame_content = fg(tags::FRAME_CONTENT_SEQUENCE);
+
+                    let mut scaling = pixel_xform
+                        .map(PhilipsIntensityScaling::from_object)
+                        .unwrap_or_else(|| PhilipsIntensityScaling::from_object(inner));
+                    // Philips Enhanced MR may store ScaleSlope inside top-level or private frame FG.
+                    if scaling.scale_slope.is_none() {
+                        let top = PhilipsIntensityScaling::from_object(inner);
+                        scaling.scale_slope = top.scale_slope;
+                        scaling.scale_intercept = top.scale_intercept;
+                    }
+
+                    FrameRecord {
+                        path: path.to_path_buf(),
+                        frame_index: frame_idx,
+                        storage_kind,
+                        sop_class_uid: sop_class_uid.clone(),
+                        sop_instance_uid: sop_instance_uid.clone(),
+                        study_instance_uid: study_instance_uid.clone(),
+                        series_instance_uid: series_instance_uid.clone(),
+                        frame_of_reference_uid: frame_of_reference_uid.clone(),
+                        series_number,
+                        series_description: series_description.clone(),
+                        protocol_name: protocol_name.clone(),
+                        image_type: image_type.clone(),
+                        rows,
+                        columns,
+                        position_lps: plane_pos.and_then(|item| {
+                            read_fixed_floats::<3>(item, tags::IMAGE_POSITION_PATIENT)
+                        }),
+                        orientation_lps: plane_ori.and_then(|item| {
+                            read_fixed_floats::<6>(item, tags::IMAGE_ORIENTATION_PATIENT)
+                        }),
+                        pixel_spacing_mm: pixel_measures
+                            .and_then(|item| read_fixed_floats::<2>(item, tags::PIXEL_SPACING)),
+                        slice_thickness_mm: pixel_measures
+                            .and_then(|item| read_f64(item, tags::SLICE_THICKNESS)),
+                        echo_time_ms: mr_echo
+                            .and_then(|item| read_f64(item, tags::EFFECTIVE_ECHO_TIME))
+                            .or_else(|| read_f64(inner, tags::ECHO_TIME)),
+                        repetition_time_ms: mr_timing
+                            .and_then(|item| read_f64(item, tags::REPETITION_TIME)),
+                        flip_angle_deg: mr_timing.and_then(|item| read_f64(item, tags::FLIP_ANGLE)),
+                        trigger_time_ms: read_f64(inner, tags::TRIGGER_TIME),
+                        inversion_time_ms: read_f64(inner, tags::INVERSION_TIME),
+                        temporal_position: frame_content
+                            .and_then(|item| read_i64(item, tags::TEMPORAL_POSITION_INDEX))
+                            .or_else(|| {
+                                frame_content
+                                    .and_then(|item| read_i64(item, tags::IN_STACK_POSITION_NUMBER))
+                            }),
+                        intensity_scaling: scaling,
+                    }
+                })
+                .collect()
+        }
+    }
+}
+
+fn first_sequence_item(object: &InMemDicomObject, tag: Tag) -> Option<&InMemDicomObject> {
+    object.element(tag).ok()?.items()?.first()
+}
+
+pub(crate) fn read_trimmed_str(object: &InMemDicomObject, tag: Tag) -> Option<String> {
+    let raw = object.element(tag).ok()?.to_str().ok()?;
+    let trimmed = raw.trim_end_matches(['\0', ' ']);
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(trimmed.to_string())
+    }
+}
+
+fn read_usize(object: &InMemDicomObject, tag: Tag) -> Option<usize> {
+    let element = object.element(tag).ok()?;
+    if let Ok(v) = element.to_int::<u16>() {
+        return Some(usize::from(v));
+    }
+    element
+        .to_str()
+        .ok()
+        .and_then(|s| s.trim().parse::<usize>().ok())
+}
+
+fn read_i64(object: &InMemDicomObject, tag: Tag) -> Option<i64> {
+    let element = object.element(tag).ok()?;
+    if let Ok(v) = element.to_int::<i64>() {
+        return Some(v);
+    }
+    element
+        .to_str()
+        .ok()
+        .and_then(|s| s.trim().parse::<i64>().ok())
+}
+
+fn read_f64(object: &InMemDicomObject, tag: Tag) -> Option<f64> {
+    let element = object.element(tag).ok()?;
+    if let Ok(v) = element.to_float64() {
+        return v.is_finite().then_some(v);
+    }
+    element
+        .to_str()
+        .ok()
+        .and_then(|s| s.trim().parse::<f64>().ok())
+        .filter(|v| v.is_finite())
+}
+
+pub(crate) fn read_fixed_floats<const N: usize>(
+    object: &InMemDicomObject,
+    tag: Tag,
+) -> Option<[f64; N]> {
+    let values = object.element(tag).ok()?.to_multi_float64().ok()?;
+    if values.len() != N || values.iter().any(|v| !v.is_finite()) {
+        return None;
+    }
+    let mut out = [0.0; N];
+    out.copy_from_slice(&values);
+    Some(out)
+}

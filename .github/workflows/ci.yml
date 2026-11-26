@@ -1,0 +1,47 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  rust-and-perl:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - run: cargo fmt --all --check
+      - run: cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
+      - run: cargo test --workspace --all-features --locked
+      - name: Verify app manifests and PRIDE XML sync
+        run: |
+          for dir in apps/*; do
+            manifest="$dir/app.toml"
+            xml="$(find "$dir" -maxdepth 1 -name '*.xml' | head -n 1)"
+            cargo run --locked -p pride-runner -- validate-manifest --manifest "$manifest"
+            cargo run --locked -p pride-runner -- check-xml --manifest "$manifest" --xml "$xml"
+          done
+      - name: Check Perl trampoline syntax and tests
+        run: |
+          perl -c perl/pride-launch.pl
+          prove tests/perl_trampoline.t
+
+  windows-probe-bundle:
+    runs-on: windows-2022
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - run: cargo build --release --locked
+      - run: cargo test --workspace --all-features --locked
+      - name: Assemble and verify Phase 0 scanner probe bundle
+        shell: pwsh
+        run: |
+          ./scripts/build-bundle.ps1 -App probe -OutDir dist\probe -Zip dist\neurodesk-pride-probe-windows-x64.zip
+          ./scripts/verify-bundle.ps1 -Bundle dist\probe
+      - uses: actions/upload-artifact@v4
+        with:
+          name: neurodesk-pride-probe-windows-x64
+          path: dist/probe

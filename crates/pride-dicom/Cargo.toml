@@ -1,0 +1,19 @@
+[package]
+name = "pride-dicom"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Unified Philips PRIDE DICOM catalog, Enhanced/Classic reader, Philips FP scaling, LPS resampler, and derived series writer"
+
+[dependencies]
+dicom = { workspace = true }
+ndarray = { workspace = true }
+nifti = { workspace = true }
+pride-core = { path = "../pride-core" }
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+uuid = { workspace = true }
+
+[dev-dependencies]
+tempfile = { workspace = true }

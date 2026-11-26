@@ -1,0 +1,17 @@
+id = "probe"
+version = "0.1.0"
+runtime_tier = "native-cli"
+
+[pride]
+package_name = "Neurodesk PRIDE Scanner Probe"
+install_dir = "inlineNeurodeskProbe"
+entrypoint = "pride-launch.pl"
+work_dir_name = "probe-work"
+
+[inputs]
+min_series = 1
+max_series = 16
+allow_enhanced_mr = true
+
+[self_check]
+min_free_ram_mib = 512

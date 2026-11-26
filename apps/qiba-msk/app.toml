@@ -1,0 +1,79 @@
+id = "qiba-msk"
+version = "0.1.0"
+runtime_tier = "portable-onnx"
+
+[pride]
+package_name = "Inline QIBA MSK Pride"
+install_dir = "inlineQibaMskPride"
+entrypoint = "pride-launch.pl"
+work_dir_name = "qiba-msk-work"
+
+[inputs]
+min_series = 2
+max_series = 4
+allow_enhanced_mr = true
+
+[[inputs.roles]]
+id = "dess"
+required = true
+description_hints = ["dess", "qdess"]
+min_contrasts = 1
+
+[[inputs.roles]]
+id = "mapss_t1rho"
+required = true
+description_hints = ["t1rho", "t1_rho", "mapss"]
+min_contrasts = 3
+
+[[inputs.roles]]
+id = "mapss_t2"
+required = false
+description_hints = ["t2", "mapss"]
+min_contrasts = 3
+
+[self_check]
+min_free_ram_mib = 4096
+
+[[options]]
+name = "seg_model"
+default = "goyal_sagittal"
+allowed_values = ["goyal_sagittal"]
+expose_in_xml = true
+description = "DOSMA 2D U-Net segmentation checkpoint (ONNX CPU)"
+
+[[options]]
+name = "registration"
+default = "for-identity"
+allowed_values = ["for-identity", "rigid"]
+expose_in_xml = true
+description = "DESS-to-MAPSS alignment mode (QIBA MSK §3.7 aligns to first T1rho volume)"
+
+[[outputs]]
+id = "cartilage_labels"
+series_description = "QIBA MSK Cartilage Labels"
+encoding = "label-map"
+
+[[outputs]]
+id = "t1rho_map"
+series_description = "MAPSS T1rho (ms)"
+encoding = "quantitative-map"
+ucum_unit = "ms"
+fixed_slope = "0.01"
+
+[[outputs]]
+id = "t2_map"
+series_description = "MAPSS T2 (ms)"
+encoding = "quantitative-map"
+ucum_unit = "ms"
+fixed_slope = "0.01"
+
+[[outputs]]
+id = "qc_report"
+series_description = "QIBA MSK QC Report"
+encoding = "burned-in-report"
+
+[[assets]]
+id = "dosma-goyal-sagittal-onnx"
+relative_path = "models/goyal_sagittal.onnx"
+sha256 = "TBD_PIN_AFTER_ONNX_EXPORT_AND_PARITY_VERIFICATION"
+license = "See docs/architecture.md and upstream DOSMA / OpenMSK provenance"

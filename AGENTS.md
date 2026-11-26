@@ -1,0 +1,27 @@
+# Repository Guidance (`neurodesk-pride`)
+
+## Integration Contract
+
+- Philips PRIDE invokes each package's entry point with `<job-guid> <comma-separated-SeriesInstanceUIDs> [name=value ...]`. The GUID identifies the job workspace and is never passed to the exporter as a series identifier.
+- Export source DICOM with `C:\Program Files (x86)\PMS\Mipnet91x64\PrideImportExport_win_cs.exe -p <export-directory> -t DICOM <SeriesInstanceUIDs>` using argument vectors (never shell interpolation). Pass the SeriesInstanceUID list unchanged as a single comma-separated argument with no spaces.
+- Keep all intermediates, logs, and a retained copy of derived DICOM under `<PrideInternalInputseries>\<guid>\<app>-work`. Copy **only** completed, validated derived DICOM files into `<PrideInternalOutputseries>\<guid>`. Refuse pre-existing work directories and non-empty output directories.
+- `perl/pride-launch.pl` is the universal thin PRIDE trampoline stamped into every package bundle. Keep all non-trivial job orchestration, validation, DICOM conversion, and publishing inside the Rust crates (`pride-core`, `pride-dicom`, `pride-runner`).
+- Every app under `apps/<name>/` defines a declarative `app.toml` manifest. Generate and CI-check `apps/<name>/<App>.xml` from `app.toml` so PRIDE XML command arguments, accepted options, and defaults cannot drift.
+- Run `pride-runner self-check --manifest app.toml` **before** invoking the PRIDE exporter so missing DLLs, broken runtimes, or corrupted model hashes fail fast.
+- For scanner-aligned Classic MR outputs, clone the matching source slice (preserving patient/study/Frame of Reference context), sample derived NIfTI volumes in physical LPS coordinates (`LPS -> RAS`), assign fresh `2.25.<uuid>` Series/SOP UIDs, and keep Philips private scaling (`(2005,xx0D/xx0E)`, `(2005,xx09/xx0A)`) and private windows (`(2005,xx0F/xx10)`) consistent with the encoded values.
+- For quantitative Philips MR reads (e.g., MAPSS T1rho/T2, DESS RSS), decode per-frame Philips floating-point signal values `FP = (SV * RS + RI) / (RS * SS)` whenever Philips private Scale Slope `(2005,xx0E)` is present. Never silently substitute defaults for missing acquisition timing metadata (such as spin-lock times `TSL`).
+- Offline Windows bundles must pin all upstream binaries and model weights by SHA-256 (never unpinned moving branches), emit `BUNDLE-MANIFEST.txt`, include all third-party license/notice files, and pass Windows Server Core Docker e2e checks (`none`, `vc2019`, and a negative control stripping app-local VC++ DLLs).
+
+## Rust Implementation Practices
+
+- Library crates (`pride-core`, `pride-dicom`) use typed errors (`thiserror`); binary crate (`pride-runner`) uses `anyhow` with context.
+- Never introduce `panic!`, `unwrap`, or `expect` in non-test code.
+- Extract DICOM UIDs, Philips private creators/offsets, and PRIDE paths into named constants.
+- Keep import groups ordered: `std/core/alloc`, external crates, workspace crates, `super::`, `crate::`.
+- Document all public items with `///`.
+- Minimum quality gates before commit or merge:
+  - `cargo fmt --all --check`
+  - `cargo clippy --workspace --all-targets --all-features -- -D warnings`
+  - `cargo test --workspace --all-features`
+  - `perl -c perl/pride-launch.pl`
+  - `prove tests/perl_trampoline.t`

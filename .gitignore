@@ -1,0 +1,8 @@
+# Target directory and build artifacts
+/target
+dist/
+data/
+*.zip
+*.log
+.DS_Store
+Thumbs.db

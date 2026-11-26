@@ -1,0 +1,13 @@
+[package]
+name = "pride-runner"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Unified Philips PRIDE job runner, preflight checker, DICOM probe, and XML generator for Neurodesk apps"
+
+[dependencies]
+anyhow = { workspace = true }
+clap = { workspace = true }
+pride-core = { path = "../pride-core" }
+pride-dicom = { path = "../pride-dicom" }
+serde_json = { workspace = true }

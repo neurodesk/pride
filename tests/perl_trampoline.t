@@ -1,0 +1,54 @@
+use strict;
+use warnings;
+use File::Spec;
+use File::Temp qw(tempdir);
+use FindBin qw($Bin);
+use Test::More;
+
+my $script = File::Spec->catfile($Bin, '..', 'perl', 'pride-launch.pl');
+require $script;
+
+# 1. Rejects missing positional arguments.
+eval { run_trampoline(tempdir(CLEANUP => 1), 'only-guid'); };
+like($@, qr/Usage:/, 'rejects invocation with fewer than 2 arguments');
+
+# 2. Rejects missing runner/manifest files cleanly.
+my $empty_dir = tempdir(CLEANUP => 1);
+eval { run_trampoline($empty_dir, 'job_1', '1.2.3'); };
+like($@, qr/Required runner not found/, 'fails fast when pride-runner is absent');
+
+# 3. Forwards exact argument vector (including comma-separated UIDs and key=value options).
+my $bundle_dir = tempdir(CLEANUP => 1);
+my $manifest = File::Spec->catfile($bundle_dir, 'app.toml');
+open my $mf, '>', $manifest or die "Cannot write $manifest: $!";
+print {$mf} "id = \"probe\"\n";
+close $mf;
+
+my $runner_name = $^O eq 'MSWin32' ? 'pride-runner.exe' : 'pride-runner';
+my $runner_path = File::Spec->catfile($bundle_dir, $runner_name);
+my $capture_path = File::Spec->catfile($bundle_dir, 'captured_args.txt');
+
+SKIP: {
+    skip 'Unix executable stub test skipped on MSWin32', 2 if $^O eq 'MSWin32';
+    open my $rf, '>', $runner_path or die "Cannot write $runner_path: $!";
+    print {$rf} "#!$^X\n";
+    print {$rf} "open my \$out, '>', '$capture_path' or die \$!;\n";
+    print {$rf} "print {\$out} join(\"\\n\", \@ARGV), \"\\n\";\n";
+    print {$rf} "close \$out;\n";
+    close $rf;
+    chmod 0755, $runner_path or die "chmod failed: $!";
+
+    my $rc = run_trampoline($bundle_dir, 'guid-42', '1.2.3,1.2.4', 'mode=fast');
+    is($rc, 0, 'trampoline returns 0 when runner exits 0');
+
+    open my $cf, '<', $capture_path or die "Cannot read $capture_path: $!";
+    my @received = map { chomp; $_ } <$cf>;
+    close $cf;
+    is_deeply(
+        \@received,
+        ['run', '--manifest', $manifest, 'guid-42', '1.2.3,1.2.4', 'mode=fast'],
+        'trampoline forwards manifest, GUID, UID list, and options verbatim'
+    );
+}
+
+done_testing();

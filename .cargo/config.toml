@@ -1,0 +1,4 @@
+# Statically link the MSVC C runtime into our own Rust executables so they start
+# on offline Windows scanner hosts with older Visual C++ redistributables.
+[target.x86_64-pc-windows-msvc]
+rustflags = ["-C", "target-feature=+crt-static"]
