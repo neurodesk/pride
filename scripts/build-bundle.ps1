@@ -58,7 +58,12 @@ function Move-PathNoReplace([string]$Source, [string]$Destination) {
 }
 
 function Resolve-PSProviderPath([string]$RawPath) {
-    return $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($RawPath)
+    $Resolved = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($RawPath)
+    $Root = [IO.Path]::GetPathRoot($Resolved)
+    if (-not [string]::IsNullOrEmpty($Root) -and $Resolved.Length -gt $Root.Length) {
+        return $Resolved.TrimEnd('\', '/')
+    }
+    return $Resolved
 }
 
 function Assert-NoReparsePointInPath([string]$FullPath, [string]$Label) {
@@ -113,6 +118,12 @@ if (-not (Test-Path -LiteralPath $NoticesFull -PathType Leaf)) {
 }
 if ($ZipFull) {
     Assert-NoReparsePointInPath $ZipFull 'zip archive'
+    $PathCmp = if ($RunningOnLinux) { [StringComparison]::Ordinal } else { [StringComparison]::OrdinalIgnoreCase }
+    $OutDirWithSep = $OutDirFull.TrimEnd('\', '/') + [IO.Path]::DirectorySeparatorChar
+    if ([String]::Equals($ZipFull, $OutDirFull, $PathCmp) `
+        -or $ZipFull.StartsWith($OutDirWithSep, $PathCmp)) {
+        throw "-Zip path '$Zip' must not be inside -OutDir '$OutDir' (placing an archive inside the bundle directory would invalidate BUNDLE-MANIFEST.txt verification)"
+    }
 }
 
 if ((Test-Path -LiteralPath $OutDirFull) -and -not $Force) {
@@ -343,15 +354,9 @@ if ($ZipFull) {
     $ZipParent = Split-Path -Parent $ZipFull
     if ([string]::IsNullOrEmpty($ZipParent)) { $ZipParent = Resolve-PSProviderPath '.' }
     Assert-NoReparsePointInPath $ZipParent 'zip parent directory'
-    # Keep the temporary ZIP staging file outside $OutDirFull so ZipFile::CreateFromDirectory
-    # never tries to archive its own open staging file when -Zip targets inside -OutDir.
-    $OutDirWithSep = $OutDirFull.TrimEnd('\', '/') + [IO.Path]::DirectorySeparatorChar
-    $ZipInsideOut = [String]::Equals($ZipParent, $OutDirFull, [StringComparison]::OrdinalIgnoreCase) `
-        -or $ZipParent.StartsWith($OutDirWithSep, [StringComparison]::OrdinalIgnoreCase)
-    $ZipStageDir = if ($ZipInsideOut) { $OutParent } else { $ZipParent }
-    [void][IO.Directory]::CreateDirectory($ZipStageDir)
-    $ZipStage = Join-Path $ZipStageDir ('.zip-stage-' + [Guid]::NewGuid().ToString('N') + '.zip')
-    $ZipBackup = Join-Path $ZipStageDir ('.zip-backup-' + [Guid]::NewGuid().ToString('N') + '.zip')
+    [void][IO.Directory]::CreateDirectory($ZipParent)
+    $ZipStage = Join-Path $ZipParent ('.zip-stage-' + [Guid]::NewGuid().ToString('N') + '.zip')
+    $ZipBackup = Join-Path $ZipParent ('.zip-backup-' + [Guid]::NewGuid().ToString('N') + '.zip')
 
     try {
         # Use ZipFile::CreateFromDirectory directly on literal paths (never Compress-Archive, which
@@ -362,8 +367,6 @@ if ($ZipFull) {
             [System.IO.Compression.CompressionLevel]::Optimal,
             $false
         )
-        Assert-NoReparsePointInPath $ZipParent 'zip parent directory'
-        [void][IO.Directory]::CreateDirectory($ZipParent)
         Assert-NoReparsePointInPath $ZipFull 'zip archive'
         $ZipBackedUp = $false
         if ($Force -and (Test-Path -LiteralPath $ZipFull)) {
