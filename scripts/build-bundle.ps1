@@ -116,10 +116,7 @@ if ($ZipFull) {
 }
 
 if ((Test-Path -LiteralPath $OutDirFull) -and -not $Force) {
-    $Existing = @(Get-ChildItem -LiteralPath $OutDirFull -Force)
-    if ($Existing.Count -gt 0) {
-        throw "Output directory '$OutDir' is not empty; pass -Force to replace it"
-    }
+    throw "Output directory '$OutDir' already exists; pass -Force to replace it"
 }
 if ($ZipFull -and (Test-Path -LiteralPath $ZipFull) -and -not $Force) {
     throw "Zip archive '$Zip' already exists; pass -Force to overwrite it"
@@ -306,23 +303,9 @@ try {
     # silently replaced or nested, and any failed rollback still reports the preserved backup path.
     Assert-NoReparsePointInPath $OutDirFull 'output directory'
     $BackedUp = $false
-    if (Test-Path -LiteralPath $OutDirFull) {
-        if (-not $Force) {
-            if (-not (Test-Path -LiteralPath $OutDirFull -PathType Container)) {
-                throw "Output path '$OutDir' already exists; pass -Force to replace it"
-            }
-            # Non-recursive delete fails atomically in the OS if any concurrent file exists.
-            try {
-                [IO.Directory]::Delete($OutDirFull, $false)
-            }
-            catch {
-                throw "Output directory '$OutDir' is not empty; pass -Force to replace it"
-            }
-        }
-        else {
-            Move-PathNoReplace $OutDirFull $BackupDir
-            $BackedUp = $true
-        }
+    if ($Force -and (Test-Path -LiteralPath $OutDirFull)) {
+        Move-PathNoReplace $OutDirFull $BackupDir
+        $BackedUp = $true
     }
 
     try {
@@ -360,8 +343,16 @@ if ($ZipFull) {
     $ZipParent = Split-Path -Parent $ZipFull
     if ([string]::IsNullOrEmpty($ZipParent)) { $ZipParent = Resolve-PSProviderPath '.' }
     Assert-NoReparsePointInPath $ZipParent 'zip parent directory'
-    [void][IO.Directory]::CreateDirectory($ZipParent)
-    $ZipStage = Join-Path $ZipParent ('.zip-stage-' + [Guid]::NewGuid().ToString('N') + '.zip')
+    # Keep the temporary ZIP staging file outside $OutDirFull so ZipFile::CreateFromDirectory
+    # never tries to archive its own open staging file when -Zip targets inside -OutDir.
+    $OutDirWithSep = $OutDirFull.TrimEnd('\', '/') + [IO.Path]::DirectorySeparatorChar
+    $ZipInsideOut = [String]::Equals($ZipParent, $OutDirFull, [StringComparison]::OrdinalIgnoreCase) `
+        -or $ZipParent.StartsWith($OutDirWithSep, [StringComparison]::OrdinalIgnoreCase)
+    $ZipStageDir = if ($ZipInsideOut) { $OutParent } else { $ZipParent }
+    [void][IO.Directory]::CreateDirectory($ZipStageDir)
+    $ZipStage = Join-Path $ZipStageDir ('.zip-stage-' + [Guid]::NewGuid().ToString('N') + '.zip')
+    $ZipBackup = Join-Path $ZipStageDir ('.zip-backup-' + [Guid]::NewGuid().ToString('N') + '.zip')
+
     try {
         # Use ZipFile::CreateFromDirectory directly on literal paths (never Compress-Archive, which
         # expands wildcards in -DestinationPath).
@@ -371,17 +362,39 @@ if ($ZipFull) {
             [System.IO.Compression.CompressionLevel]::Optimal,
             $false
         )
+        Assert-NoReparsePointInPath $ZipParent 'zip parent directory'
+        [void][IO.Directory]::CreateDirectory($ZipParent)
         Assert-NoReparsePointInPath $ZipFull 'zip archive'
-        if (Test-Path -LiteralPath $ZipFull) {
+        $ZipBackedUp = $false
+        if ($Force -and (Test-Path -LiteralPath $ZipFull)) {
             if (Test-Path -LiteralPath $ZipFull -PathType Container) {
                 throw "Zip archive destination '$Zip' is an existing directory"
             }
-            if (-not $Force) {
-                throw "Zip archive '$Zip' already exists; pass -Force to overwrite it"
-            }
-            Remove-Item -LiteralPath $ZipFull -Force
+            Move-PathNoReplace $ZipFull $ZipBackup
+            $ZipBackedUp = $true
         }
-        Move-PathNoReplace $ZipStage $ZipFull
+        try {
+            Move-PathNoReplace $ZipStage $ZipFull
+        }
+        catch {
+            $ZipPublishError = $_
+            if ($ZipBackedUp -and (Test-Path -LiteralPath $ZipBackup)) {
+                if (-not (Test-Path -LiteralPath $ZipFull)) {
+                    try {
+                        Move-PathNoReplace $ZipBackup $ZipFull
+                    }
+                    catch {
+                        throw "Failed to publish ZIP archive to '$ZipFull' ($($ZipPublishError.Exception.Message)) and failed to restore previous archive ($($_.Exception.Message)); previous archive preserved at '$ZipBackup'"
+                    }
+                    throw $ZipPublishError
+                }
+                throw "Failed to publish ZIP archive to '$ZipFull' due to a destination conflict; previous archive preserved at '$ZipBackup': $($ZipPublishError.Exception.Message)"
+            }
+            throw $ZipPublishError
+        }
+        if ($ZipBackedUp -and (Test-Path -LiteralPath $ZipBackup)) {
+            Remove-Item -LiteralPath $ZipBackup -Force
+        }
     }
     finally {
         if (Test-Path -LiteralPath $ZipStage) {

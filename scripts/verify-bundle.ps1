@@ -123,6 +123,15 @@ if ($RunnerFiles.Count -ne 1) {
 }
 $PackageDir = $RunnerFiles[0].DirectoryName
 
+$BundledDllFiles = @($ActualFiles | Where-Object {
+    $_.Name.EndsWith('.dll', [StringComparison]::OrdinalIgnoreCase)
+})
+foreach ($DllFile in $BundledDllFiles) {
+    if (-not $VcDllSet.Contains($DllFile.Name)) {
+        throw "Unexpected or unrecognized DLL in bundle: $($DllFile.Name)"
+    }
+}
+
 $BundledVcFiles = @($ActualFiles | Where-Object {
     $VcDllSet.Contains($_.Name) -or [String]::Equals($_.Name, 'VC_REDIST_NOTICE.txt', [StringComparison]::OrdinalIgnoreCase)
 })
