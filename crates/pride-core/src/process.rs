@@ -11,8 +11,9 @@ use crate::{PrideError, Result};
 /// redirecting both stdout and stderr into `log_path`.
 ///
 /// # Errors
-/// Returns [`PrideError::Io`] if the log file cannot be created, or
-/// [`PrideError::ProcessFailed`] if spawning fails or the child exits non-zero.
+/// Returns [`PrideError::Io`] if the log file cannot be created,
+/// [`PrideError::ProcessStart`] if spawning fails, or
+/// [`PrideError::ProcessFailed`] if the child exits non-zero.
 pub fn run_captured<P, I, S>(program: P, args: I, log_path: &Path) -> Result<()>
 where
     P: AsRef<OsStr>,

@@ -67,6 +67,12 @@ const PHILIPS_MR_STALE_DD005_OFFSETS: &[u8] = &[0x0f, 0x3c];
 
 const MAX_DICOM_NESTING_DEPTH: usize = 64;
 
+enum NormalizeOutcome {
+    Unchanged,
+    Normalized(Vec<u8>),
+    Failed(String),
+}
+
 /// Open a DICOM file from disk, normalizing Explicit VR Little Endian Part 10 files that contain
 /// DICOM PS3.5 §6.2.2 undefined-length `VR::UN` sequences BEFORE handing them to `dicom-rs`
 /// (preventing `dicom-rs` 0.9 from either aborting or silently misparsing their Implicit-VR items
@@ -80,47 +86,58 @@ pub fn open_dicom_file(path: &Path) -> Result<DefaultDicomObject> {
         path: path.to_path_buf(),
         source,
     })?;
-    if let Some(normalized) = normalize_part10_undef_un(&raw) {
-        return from_reader(Cursor::new(normalized)).map_err(|err| DicomError::DicomRead {
+    match normalize_part10_undef_un(&raw) {
+        NormalizeOutcome::Normalized(normalized) => {
+            from_reader(Cursor::new(normalized)).map_err(|err| DicomError::DicomRead {
+                path: path.to_path_buf(),
+                detail: err.to_string(),
+            })
+        }
+        NormalizeOutcome::Unchanged => {
+            from_reader(Cursor::new(raw)).map_err(|err| DicomError::DicomRead {
+                path: path.to_path_buf(),
+                detail: err.to_string(),
+            })
+        }
+        NormalizeOutcome::Failed(detail) => Err(DicomError::DicomRead {
             path: path.to_path_buf(),
-            detail: err.to_string(),
-        });
+            detail,
+        }),
     }
-    from_reader(Cursor::new(raw)).map_err(|err| DicomError::DicomRead {
-        path: path.to_path_buf(),
-        detail: err.to_string(),
-    })
 }
 
-fn normalize_part10_undef_un(raw: &[u8]) -> Option<Vec<u8>> {
+fn normalize_part10_undef_un(raw: &[u8]) -> NormalizeOutcome {
     // Fast-path byte scan: if the file does not contain the 8-byte Explicit-VR undefined-length UN
     // signature (`"UN" 0x00 0x00 0xFF 0xFF 0xFF 0xFF`), skip structural rewriting completely.
     const UNDEF_UN_MARKER: [u8; 8] = [b'U', b'N', 0x00, 0x00, 0xFF, 0xFF, 0xFF, 0xFF];
     if !raw.windows(8).any(|w| w == UNDEF_UN_MARKER) {
-        return None;
+        return NormalizeOutcome::Unchanged;
     }
     let meta_start = if raw.len() >= 132 && &raw[128..132] == b"DICM" {
         128
     } else if raw.len() >= 4 && &raw[0..4] == b"DICM" {
         0
     } else {
-        return None;
+        return NormalizeOutcome::Unchanged;
     };
     let mut cursor = Cursor::new(&raw[meta_start..]);
-    let meta = FileMetaTable::from_reader(&mut cursor).ok()?;
+    let Ok(meta) = FileMetaTable::from_reader(&mut cursor) else {
+        return NormalizeOutcome::Unchanged;
+    };
     if meta.transfer_syntax().trim_end_matches(['\0', ' ']) != uids::EXPLICIT_VR_LITTLE_ENDIAN {
-        return None;
+        return NormalizeOutcome::Unchanged;
     }
-    let dataset_start = meta_start + usize::try_from(cursor.position()).ok()?;
-    let (normalized_ds, _, changed) =
-        normalize_explicit_vr_le_elements(&raw[dataset_start..], false, 0)?;
-    if !changed {
-        return None;
-    }
-    let mut out = Vec::with_capacity(dataset_start + normalized_ds.len());
+    let Ok(meta_len) = usize::try_from(cursor.position()) else {
+        return NormalizeOutcome::Failed("Part 10 file meta offset overflow".to_string());
+    };
+    let dataset_start = meta_start + meta_len;
+    let mut out = Vec::with_capacity(raw.len());
     out.extend_from_slice(&raw[..dataset_start]);
-    out.extend_from_slice(&normalized_ds);
-    Some(out)
+    match normalize_explicit_vr_le_elements(&raw[dataset_start..], false, 0, &mut out) {
+        Ok((_, true)) => NormalizeOutcome::Normalized(out),
+        Ok((_, false)) => NormalizeOutcome::Unchanged,
+        Err(reason) => NormalizeOutcome::Failed(reason),
+    }
 }
 
 fn is_long_explicit_vr(vr: [u8; 2]) -> bool {
@@ -152,43 +169,62 @@ fn read_u32_le(data: &[u8], pos: usize) -> Option<u32> {
     Some(u32::from_le_bytes([slice[0], slice[1], slice[2], slice[3]]))
 }
 
-/// Single-pass Explicit VR Little Endian element normalizer returning `(output_bytes, consumed_input_len, changed)`.
+/// Single-pass Explicit VR Little Endian normalizer appending directly into shared `out` with
+/// in-place length backpatching (zero per-level allocations or child buffer copies).
+/// Returns `Ok((consumed_input_len, changed))` or `Err(reason)` if depth/structure fails.
 fn normalize_explicit_vr_le_elements(
     data: &[u8],
     stop_at_item_delim: bool,
     depth: usize,
-) -> Option<(Vec<u8>, usize, bool)> {
+    out: &mut Vec<u8>,
+) -> std::result::Result<(usize, bool), String> {
     if depth > MAX_DICOM_NESTING_DEPTH {
-        return None;
+        return Err(format!(
+            "DICOM sequence nesting exceeded maximum supported depth ({MAX_DICOM_NESTING_DEPTH}) \
+             while normalizing undefined-length UN sequences"
+        ));
     }
     const UNDEF_LEN: u32 = 0xFFFF_FFFF;
     let mut pos = 0usize;
-    let mut out = Vec::with_capacity(data.len());
     let mut changed = false;
 
     while pos < data.len() {
-        let group = read_u16_le(data, pos)?;
-        let elem = read_u16_le(data, pos + 2)?;
+        let group =
+            read_u16_le(data, pos).ok_or_else(|| "truncated DICOM tag group".to_string())?;
+        let elem =
+            read_u16_le(data, pos + 2).ok_or_else(|| "truncated DICOM tag element".to_string())?;
         if group == 0xFFFE && elem == 0xE00D {
-            let len = read_u32_le(data, pos + 4)?;
+            let len = read_u32_le(data, pos + 4)
+                .ok_or_else(|| "truncated item delimitation length".to_string())?;
             if len != 0 || !stop_at_item_delim {
-                return None;
+                return Err("unexpected item delimitation tag in Explicit VR dataset".to_string());
             }
             out.extend_from_slice(&data[pos..pos + 8]);
-            return Some((out, pos + 8, changed));
+            return Ok((pos + 8, changed));
         }
         if group == 0xFFFE {
-            return None;
+            return Err(format!(
+                "unexpected delimiter tag (FFFE,{elem:04X}) in Explicit VR dataset"
+            ));
         }
-        let vr = [*data.get(pos + 4)?, *data.get(pos + 5)?];
+        let vr = [
+            *data
+                .get(pos + 4)
+                .ok_or_else(|| "truncated Explicit VR".to_string())?,
+            *data
+                .get(pos + 5)
+                .ok_or_else(|| "truncated Explicit VR".to_string())?,
+        ];
         if is_long_explicit_vr(vr) {
-            let len = read_u32_le(data, pos + 8)?;
+            let len = read_u32_le(data, pos + 8)
+                .ok_or_else(|| "truncated long Explicit VR length".to_string())?;
             let val_start = pos + 12;
             if &vr == b"UN" && len == UNDEF_LEN {
                 let (body_end, after_delim) =
                     scan_implicit_vr_sequence_body(data, val_start, depth + 1)?;
                 let body = &data[val_start..body_end];
-                let defined_len = u32::try_from(body.len()).ok()?;
+                let defined_len = u32::try_from(body.len())
+                    .map_err(|_| "normalized UN sequence exceeds 4 GiB".to_string())?;
                 out.extend_from_slice(&data[pos..pos + 8]);
                 out.extend_from_slice(&defined_len.to_le_bytes());
                 out.extend_from_slice(body);
@@ -196,22 +232,34 @@ fn normalize_explicit_vr_le_elements(
                 changed = true;
             } else if &vr == b"SQ" {
                 if len == UNDEF_LEN {
-                    let (seq_out, consumed_seq, sub_changed) =
-                        normalize_explicit_vr_le_sequence(&data[val_start..], true, depth + 1)?;
                     out.extend_from_slice(&data[pos..pos + 12]);
-                    out.extend_from_slice(&seq_out);
+                    let (consumed_seq, sub_changed) = normalize_explicit_vr_le_sequence(
+                        &data[val_start..],
+                        true,
+                        depth + 1,
+                        out,
+                    )?;
                     pos = val_start + consumed_seq;
                     changed |= sub_changed;
                 } else {
                     let end = val_start
                         .checked_add(len as usize)
-                        .filter(|&e| e <= data.len())?;
-                    let (seq_out, _, sub_changed) =
-                        normalize_explicit_vr_le_sequence(&data[val_start..end], false, depth + 1)?;
-                    let new_len = u32::try_from(seq_out.len()).ok()?;
+                        .filter(|&e| e <= data.len())
+                        .ok_or_else(|| "defined-length SQ exceeds input buffer".to_string())?;
                     out.extend_from_slice(&data[pos..pos + 8]);
-                    out.extend_from_slice(&new_len.to_le_bytes());
-                    out.extend_from_slice(&seq_out);
+                    let len_patch_offset = out.len();
+                    out.extend_from_slice(&[0, 0, 0, 0]);
+                    let body_start = out.len();
+                    let (_, sub_changed) = normalize_explicit_vr_le_sequence(
+                        &data[val_start..end],
+                        false,
+                        depth + 1,
+                        out,
+                    )?;
+                    let new_len = u32::try_from(out.len() - body_start)
+                        .map_err(|_| "normalized SQ length exceeds 4 GiB".to_string())?;
+                    out[len_patch_offset..len_patch_offset + 4]
+                        .copy_from_slice(&new_len.to_le_bytes());
                     pos = end;
                     changed |= sub_changed;
                 }
@@ -223,132 +271,180 @@ fn normalize_explicit_vr_le_elements(
             } else {
                 let end = val_start
                     .checked_add(len as usize)
-                    .filter(|&e| e <= data.len())?;
+                    .filter(|&e| e <= data.len())
+                    .ok_or_else(|| "long Explicit VR value exceeds input buffer".to_string())?;
                 out.extend_from_slice(&data[pos..end]);
                 pos = end;
             }
         } else {
-            let len = usize::from(read_u16_le(data, pos + 6)?);
-            let end = (pos + 8).checked_add(len).filter(|&e| e <= data.len())?;
+            let len = usize::from(
+                read_u16_le(data, pos + 6)
+                    .ok_or_else(|| "truncated short Explicit VR length".to_string())?,
+            );
+            let end = (pos + 8)
+                .checked_add(len)
+                .filter(|&e| e <= data.len())
+                .ok_or_else(|| "short Explicit VR value exceeds input buffer".to_string())?;
             out.extend_from_slice(&data[pos..end]);
             pos = end;
         }
     }
 
     if stop_at_item_delim {
-        return None;
+        return Err("unterminated undefined-length Explicit VR sequence item".to_string());
     }
-    Some((out, pos, changed))
+    Ok((pos, changed))
 }
 
 fn normalize_explicit_vr_le_sequence(
     data: &[u8],
     undef_seq: bool,
     depth: usize,
-) -> Option<(Vec<u8>, usize, bool)> {
+    out: &mut Vec<u8>,
+) -> std::result::Result<(usize, bool), String> {
     if depth > MAX_DICOM_NESTING_DEPTH {
-        return None;
+        return Err(format!(
+            "DICOM sequence nesting exceeded maximum supported depth ({MAX_DICOM_NESTING_DEPTH}) \
+             while normalizing undefined-length UN sequences"
+        ));
     }
     const UNDEF_LEN: u32 = 0xFFFF_FFFF;
     let mut pos = 0usize;
-    let mut out = Vec::with_capacity(data.len());
     let mut changed = false;
 
     while pos < data.len() {
-        let group = read_u16_le(data, pos)?;
-        let elem = read_u16_le(data, pos + 2)?;
-        let len = read_u32_le(data, pos + 4)?;
+        let group =
+            read_u16_le(data, pos).ok_or_else(|| "truncated sequence item group".to_string())?;
+        let elem = read_u16_le(data, pos + 2)
+            .ok_or_else(|| "truncated sequence item element".to_string())?;
+        let len = read_u32_le(data, pos + 4)
+            .ok_or_else(|| "truncated sequence item length".to_string())?;
         if group == 0xFFFE && elem == 0xE0DD {
             if len != 0 || !undef_seq {
-                return None;
+                return Err("unexpected sequence delimitation tag".to_string());
             }
             out.extend_from_slice(&data[pos..pos + 8]);
-            return Some((out, pos + 8, changed));
+            return Ok((pos + 8, changed));
         }
         if group != 0xFFFE || elem != 0xE000 {
-            return None;
+            return Err(format!(
+                "expected DICOM Item tag inside sequence, found ({group:04X},{elem:04X})"
+            ));
         }
         let item_start = pos + 8;
         if len == UNDEF_LEN {
-            let (item_out, consumed_item, sub_changed) =
-                normalize_explicit_vr_le_elements(&data[item_start..], true, depth + 1)?;
             out.extend_from_slice(&data[pos..pos + 8]);
-            out.extend_from_slice(&item_out);
+            let (consumed_item, sub_changed) =
+                normalize_explicit_vr_le_elements(&data[item_start..], true, depth, out)?;
             pos = item_start + consumed_item;
             changed |= sub_changed;
         } else {
             let end = item_start
                 .checked_add(len as usize)
-                .filter(|&e| e <= data.len())?;
-            let (item_out, _, sub_changed) =
-                normalize_explicit_vr_le_elements(&data[item_start..end], false, depth + 1)?;
-            let new_len = u32::try_from(item_out.len()).ok()?;
+                .filter(|&e| e <= data.len())
+                .ok_or_else(|| "defined-length sequence item exceeds input buffer".to_string())?;
             out.extend_from_slice(&data[pos..pos + 4]);
-            out.extend_from_slice(&new_len.to_le_bytes());
-            out.extend_from_slice(&item_out);
+            let len_patch_offset = out.len();
+            out.extend_from_slice(&[0, 0, 0, 0]);
+            let body_start = out.len();
+            let (_, sub_changed) =
+                normalize_explicit_vr_le_elements(&data[item_start..end], false, depth, out)?;
+            let new_len = u32::try_from(out.len() - body_start)
+                .map_err(|_| "normalized sequence item exceeds 4 GiB".to_string())?;
+            out[len_patch_offset..len_patch_offset + 4].copy_from_slice(&new_len.to_le_bytes());
             pos = end;
             changed |= sub_changed;
         }
     }
 
     if undef_seq {
-        return None;
+        return Err("unterminated undefined-length Explicit VR sequence".to_string());
     }
-    Some((out, pos, changed))
+    Ok((pos, changed))
 }
 
 fn scan_implicit_vr_sequence_body(
     data: &[u8],
     start: usize,
     depth: usize,
-) -> Option<(usize, usize)> {
+) -> std::result::Result<(usize, usize), String> {
     if depth > MAX_DICOM_NESTING_DEPTH {
-        return None;
+        return Err(format!(
+            "Implicit VR UN sequence nesting exceeded maximum depth ({MAX_DICOM_NESTING_DEPTH})"
+        ));
     }
     const UNDEF_LEN: u32 = 0xFFFF_FFFF;
     let mut pos = start;
     while pos < data.len() {
-        let group = read_u16_le(data, pos)?;
-        let elem = read_u16_le(data, pos + 2)?;
-        let len = read_u32_le(data, pos + 4)?;
+        let group = read_u16_le(data, pos)
+            .ok_or_else(|| "truncated Implicit VR sequence tag".to_string())?;
+        let elem = read_u16_le(data, pos + 2)
+            .ok_or_else(|| "truncated Implicit VR sequence element".to_string())?;
+        let len = read_u32_le(data, pos + 4)
+            .ok_or_else(|| "truncated Implicit VR sequence length".to_string())?;
         if group == 0xFFFE && elem == 0xE0DD {
-            return (len == 0).then_some((pos, pos + 8));
+            return if len == 0 {
+                Ok((pos, pos + 8))
+            } else {
+                Err("non-zero Implicit VR sequence delimitation length".to_string())
+            };
         }
         if group != 0xFFFE || elem != 0xE000 {
-            return None;
+            return Err(format!(
+                "unexpected tag ({group:04X},{elem:04X}) inside Implicit VR UN sequence"
+            ));
         }
         pos += 8;
         if len == UNDEF_LEN {
-            pos = scan_implicit_vr_undefined_item(data, pos, depth + 1)?;
+            pos = scan_implicit_vr_undefined_item(data, pos, depth)?;
         } else {
-            pos = pos.checked_add(len as usize).filter(|&e| e <= data.len())?;
+            pos = pos
+                .checked_add(len as usize)
+                .filter(|&e| e <= data.len())
+                .ok_or_else(|| "defined Implicit VR item exceeds input buffer".to_string())?;
         }
     }
-    None
+    Err("unterminated Implicit VR UN sequence".to_string())
 }
 
-fn scan_implicit_vr_undefined_item(data: &[u8], start: usize, depth: usize) -> Option<usize> {
+fn scan_implicit_vr_undefined_item(
+    data: &[u8],
+    start: usize,
+    depth: usize,
+) -> std::result::Result<usize, String> {
     if depth > MAX_DICOM_NESTING_DEPTH {
-        return None;
+        return Err(format!(
+            "Implicit VR UN item nesting exceeded maximum depth ({MAX_DICOM_NESTING_DEPTH})"
+        ));
     }
     const UNDEF_LEN: u32 = 0xFFFF_FFFF;
     let mut pos = start;
     while pos < data.len() {
-        let group = read_u16_le(data, pos)?;
-        let elem = read_u16_le(data, pos + 2)?;
-        let len = read_u32_le(data, pos + 4)?;
+        let group =
+            read_u16_le(data, pos).ok_or_else(|| "truncated Implicit VR item tag".to_string())?;
+        let elem = read_u16_le(data, pos + 2)
+            .ok_or_else(|| "truncated Implicit VR item element".to_string())?;
+        let len = read_u32_le(data, pos + 4)
+            .ok_or_else(|| "truncated Implicit VR item length".to_string())?;
         if group == 0xFFFE && elem == 0xE00D {
-            return (len == 0).then_some(pos + 8);
+            return if len == 0 {
+                Ok(pos + 8)
+            } else {
+                Err("non-zero Implicit VR item delimitation length".to_string())
+            };
         }
         pos += 8;
         if len == UNDEF_LEN {
             let (_, after_seq) = scan_implicit_vr_sequence_body(data, pos, depth + 1)?;
             pos = after_seq;
         } else {
-            pos = pos.checked_add(len as usize).filter(|&e| e <= data.len())?;
+            pos = pos
+                .checked_add(len as usize)
+                .filter(|&e| e <= data.len())
+                .ok_or_else(|| "Implicit VR element length exceeds input buffer".to_string())?;
         }
     }
-    None
+    Err("unterminated Implicit VR undefined-length item".to_string())
 }
 
 /// Construct a private DICOM tag from its odd group, creator block (`0x10..=0xFF`), and offset.
@@ -1065,5 +1161,105 @@ mod tests {
             PrimitiveValue::Empty,
         ));
         assert!(PhilipsIntensityScaling::from_object(&empty_ss).is_err());
+    }
+
+    #[test]
+    fn deep_nesting_with_undefined_length_un_errors_instead_of_silently_dropping_scale_slope() {
+        let build_part10_with_nesting = |levels: usize| -> Vec<u8> {
+            // Build a Part 10 Explicit VR LE file containing `levels` nested defined-length SQs
+            // followed by an undefined-length VR::UN private sequence (2005,140F) with an
+            // Implicit VR item containing InStackPositionNumber + Philips ScaleSlope = 0.25.
+            let mut inner = InMemDicomObject::new_empty();
+            inner.put_element(DataElement::new(
+                tags::IN_STACK_POSITION_NUMBER,
+                VR::UL,
+                PrimitiveValue::from(1_u32),
+            ));
+            inner.put_element(DataElement::new(
+                Tag(PHILIPS_MR_GROUP, 0x0010),
+                VR::LO,
+                PHILIPS_MR_IMAGING_DD_001,
+            ));
+            inner.put_element(DataElement::new(
+                private_tag(PHILIPS_MR_GROUP, 0x10, PHILIPS_MR_SCALE_SLOPE),
+                VR::FL,
+                PrimitiveValue::from(0.25_f32),
+            ));
+            let mut item_payload = Vec::new();
+            inner
+                .write_dataset_with_ts(&mut item_payload, &IMPLICIT_VR_LITTLE_ENDIAN.erased())
+                .unwrap();
+
+            let mut dataset = Vec::new();
+            // Build `levels` nested (0008,1115) defined-length SQs from inside out.
+            let mut nested_sq = Vec::new();
+            for _ in 0..levels {
+                let mut wrapped = Vec::new();
+                wrapped.extend_from_slice(&[0x08, 0x00, 0x15, 0x11, b'S', b'Q', 0, 0]);
+                let item_total = (8 + nested_sq.len()) as u32;
+                wrapped.extend_from_slice(&item_total.to_le_bytes());
+                wrapped.extend_from_slice(&[0xFE, 0xFF, 0x00, 0xE0]);
+                wrapped.extend_from_slice(&(nested_sq.len() as u32).to_le_bytes());
+                wrapped.extend_from_slice(&nested_sq);
+                nested_sq = wrapped;
+            }
+            dataset.extend_from_slice(&nested_sq);
+
+            // Private creator (2005,0014) LO "Philips MR Imaging DD 005 "
+            let creator = b"Philips MR Imaging DD 005 ";
+            dataset.extend_from_slice(&[0x05, 0x20, 0x14, 0x00, b'L', b'O']);
+            dataset.extend_from_slice(&(creator.len() as u16).to_le_bytes());
+            dataset.extend_from_slice(creator);
+
+            // Private sequence (2005,140F) UN undefined length containing Implicit VR item
+            dataset.extend_from_slice(&[
+                0x05, 0x20, 0x0F, 0x14, b'U', b'N', 0, 0, 0xFF, 0xFF, 0xFF, 0xFF,
+            ]);
+            dataset.extend_from_slice(&[0xFE, 0xFF, 0x00, 0xE0]);
+            dataset.extend_from_slice(&(item_payload.len() as u32).to_le_bytes());
+            dataset.extend_from_slice(&item_payload);
+            dataset.extend_from_slice(&[0xFE, 0xFF, 0xDD, 0xE0, 0, 0, 0, 0]);
+
+            // Wrap with valid Part 10 file meta header (Explicit VR LE).
+            let mut stub = InMemDicomObject::new_empty();
+            stub.put_element(DataElement::new(
+                tags::SOP_CLASS_UID,
+                VR::UI,
+                uids::ENHANCED_MR_IMAGE_STORAGE,
+            ));
+            let mut part10 = Vec::new();
+            stub.with_meta(
+                FileMetaTableBuilder::new()
+                    .media_storage_sop_class_uid(uids::ENHANCED_MR_IMAGE_STORAGE)
+                    .media_storage_sop_instance_uid("1.2.3.4.5.6.7.8.9")
+                    .transfer_syntax(uids::EXPLICIT_VR_LITTLE_ENDIAN),
+            )
+            .unwrap()
+            .write_all(&mut part10)
+            .unwrap();
+            let mut cursor = Cursor::new(&part10[128..]);
+            let _ = FileMetaTable::from_reader(&mut cursor).unwrap();
+            let header_end = 128 + cursor.position() as usize;
+            part10.truncate(header_end);
+            part10.extend_from_slice(&dataset);
+            part10
+        };
+
+        let temp = tempfile::tempdir().unwrap();
+        // 33 levels (within MAX_DICOM_NESTING_DEPTH = 64) succeeds and preserves ScaleSlope = 0.25.
+        let ok_path = temp.path().join("depth33.dcm");
+        fs::write(&ok_path, build_part10_with_nesting(33)).unwrap();
+        let ok_obj = open_dicom_file(&ok_path).unwrap();
+        let ok_scaling = PhilipsIntensityScaling::from_object(&ok_obj).unwrap();
+        assert_eq!(ok_scaling.scale_slope, Some(0.25));
+
+        // Beyond MAX_DICOM_NESTING_DEPTH must return Err instead of silently losing ScaleSlope.
+        let deep_path = temp.path().join("depth65.dcm");
+        fs::write(
+            &deep_path,
+            build_part10_with_nesting(MAX_DICOM_NESTING_DEPTH + 1),
+        )
+        .unwrap();
+        assert!(open_dicom_file(&deep_path).is_err());
     }
 }

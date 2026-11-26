@@ -106,16 +106,19 @@ impl QuantitativeRescale {
         let max_stored = f64::from(u16::MAX);
         let min_phys = min_stored * self.slope + self.intercept;
         let max_phys = max_stored * self.slope + self.intercept;
-        let min_phys_f32 = min_phys as f32;
-        let max_phys_f32 = max_phys as f32;
-        let raw = (f64::from(v) - self.intercept) / self.slope;
-        if !raw.is_finite()
-            || !min_phys_f32.is_finite()
-            || !max_phys_f32.is_finite()
-            || v < min_phys_f32
-            || v > max_phys_f32
-            || raw < min_stored - 0.5
-            || raw > max_stored + 0.5
+        let v_f64 = f64::from(v);
+        let in_f64_range = v_f64 >= min_phys && v_f64 <= max_phys;
+        let raw = (v_f64 - self.intercept) / self.slope;
+        let rounds_into_stored_range =
+            raw.is_finite() && raw >= min_stored - 0.5 && raw <= max_stored + 0.5;
+        let matches_nonzero_endpoint_f32 = |endpoint: f64| -> bool {
+            let rounded = endpoint as f32;
+            rounded.is_finite() && rounded != 0.0 && v == rounded
+        };
+        if !rounds_into_stored_range
+            || !(in_f64_range
+                || matches_nonzero_endpoint_f32(min_phys)
+                || matches_nonzero_endpoint_f32(max_phys))
         {
             return Err(DicomError::Scaling {
                 reason: format!(
@@ -292,9 +295,25 @@ mod tests {
         assert_eq!(zero_inclusive.encode(Some(655.34)).unwrap(), u16::MAX);
         assert!(zero_inclusive.encode(Some(655.35)).is_err());
 
-        // Underflowed positive f32 range (both endpoints rounding to 0.0_f32) must still reject 0.0.
-        let subnormal_scale = QuantitativeRescale::fixed(1e-50, 0.0).unwrap();
-        assert!(subnormal_scale.encode(Some(0.0)).is_err());
+        // Underflowed positive f32 ranges (both endpoints rounding to 0.0_f32) must still reject 0.0.
+        assert!(QuantitativeRescale::fixed(1e-50, 0.0)
+            .unwrap()
+            .encode(Some(0.0))
+            .is_err());
+        assert!(QuantitativeRescale::fixed(1e-50, -7.5e-51)
+            .unwrap()
+            .encode(Some(0.0))
+            .is_err());
+
+        // Large scale whose upper endpoint exceeds f32::MAX must still accept valid in-range f32 values.
+        let large_scale = QuantitativeRescale::fixed(1e34, 0.0).unwrap();
+        assert_eq!(large_scale.encode(Some(1e34_f32)).unwrap(), 1);
+        assert_eq!(large_scale.encode(Some(2e34_f32)).unwrap(), 2);
+        assert!(large_scale.encode(Some(0.5e34_f32)).is_err());
+
+        // Endpoint f32 rounding must not accept values whose raw stored index is outside [0.5, 65535.5].
+        let narrow_offset = QuantitativeRescale::fixed(1e-6, 100.0).unwrap();
+        assert!(narrow_offset.encode(Some(100.0_f32)).is_err());
     }
 
     #[test]

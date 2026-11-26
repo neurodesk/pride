@@ -387,8 +387,7 @@ fn run_self_check(
 
         #[cfg(unix)]
         {
-            use std::io::{Cursor, Read, Write};
-            use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+            use std::io::{Cursor, Read};
 
             let mut verified_bytes = Vec::new();
             cmd_file
@@ -403,107 +402,31 @@ fn run_self_check(
                     actual_cmd_sha
                 );
             }
-            // Stage the verified bytes into an explicit owner-only (0700) directory with mode 0500
-            // (read+exec only) so neither concurrent bundle writers nor group members can swap the
-            // entry. Try std::env::temp_dir() first; if that mount is `noexec` (PermissionDenied on
-            // spawn), fall back to an owner-only staging directory beside the bundle or log dir.
             let exec_name = cmd_path
                 .file_name()
                 .unwrap_or_else(|| std::ffi::OsStr::new("self-check-cmd"));
-            let stage_and_run =
-                |parent_opt: Option<&Path>| -> std::result::Result<(), pride_core::PrideError> {
-                    let mut builder = tempfile::Builder::new();
-                    builder
-                        .prefix(".pride-selfcheck-")
-                        .permissions(fs::Permissions::from_mode(0o700));
-                    let exec_dir = match parent_opt {
-                        Some(parent) => builder.tempdir_in(parent),
-                        None => builder.tempdir(),
-                    }
-                    .map_err(|source| pride_core::PrideError::Io {
-                        action: "creating private 0700 self-check directory",
-                        path: parent_opt
-                            .map(Path::to_path_buf)
-                            .unwrap_or_else(std::env::temp_dir),
-                        source,
-                    })?;
-                    // Explicitly apply 0700 post-create as well so restrictive/permissive umask never
-                    // leaves group/other bits set.
-                    fs::set_permissions(exec_dir.path(), fs::Permissions::from_mode(0o700))
-                        .map_err(|source| pride_core::PrideError::Io {
-                            action: "enforcing 0700 permissions on self-check directory",
-                            path: exec_dir.path().to_path_buf(),
-                            source,
-                        })?;
-                    let immutable_copy = exec_dir.path().join(exec_name);
-                    {
-                        let mut out = fs::OpenOptions::new()
-                            .write(true)
-                            .create_new(true)
-                            .mode(0o500)
-                            .open(&immutable_copy)
-                            .map_err(|source| pride_core::PrideError::Io {
-                                action: "staging immutable self-check binary",
-                                path: immutable_copy.clone(),
-                                source,
-                            })?;
-                        out.write_all(&verified_bytes).map_err(|source| {
-                            pride_core::PrideError::Io {
-                                action: "writing immutable self-check binary",
-                                path: immutable_copy.clone(),
-                                source,
-                            }
-                        })?;
-                        out.sync_all()
-                            .map_err(|source| pride_core::PrideError::Io {
-                                action: "flushing immutable self-check binary",
-                                path: immutable_copy.clone(),
-                                source,
-                            })?;
-                    }
-                    run_captured(&immutable_copy, &manifest.self_check.args, target_log)
-                };
-
-            match stage_and_run(None) {
-                Ok(()) => {}
-                Err(pride_core::PrideError::ProcessStart { source, .. })
-                    if source.kind() == std::io::ErrorKind::PermissionDenied =>
-                {
-                    // Temporary mount may be `noexec`; retry in writable log parent or bundle dir.
-                    let mut fallback_err = None;
-                    let mut succeeded = false;
-                    for alt in [
-                        log_path.and_then(|p| p.parent()),
-                        Some(canon_bundle_dir.as_path()),
-                    ]
-                    .into_iter()
-                    .flatten()
-                    {
-                        match stage_and_run(Some(alt)) {
-                            Ok(()) => {
-                                succeeded = true;
-                                break;
-                            }
-                            Err(err) => fallback_err = Some(err),
-                        }
-                    }
-                    if !succeeded {
-                        if let Some(err) = fallback_err {
-                            return Err(err).with_context(|| {
-                                format!(
-                                    "running preflight self-check {} after noexec fallback",
-                                    cmd_path.display()
-                                )
-                            });
-                        }
-                    }
-                }
-                Err(err) => {
-                    return Err(err).with_context(|| {
-                        format!("running preflight self-check {}", cmd_path.display())
-                    });
+            let mut candidate_parents: Vec<PathBuf> = vec![std::env::temp_dir()];
+            if let Some(runtime_dir) = std::env::var_os("XDG_RUNTIME_DIR") {
+                if !runtime_dir.is_empty() {
+                    candidate_parents.push(PathBuf::from(runtime_dir));
                 }
             }
+            if let Some(log_parent) = log_path.and_then(|p| p.parent()) {
+                if !log_parent.as_os_str().is_empty() {
+                    candidate_parents.push(log_parent.to_path_buf());
+                }
+            }
+            candidate_parents.push(canon_bundle_dir.clone());
+
+            stage_and_run_unix_candidates(
+                &verified_bytes,
+                exec_name,
+                &manifest.self_check.args,
+                target_log,
+                &candidate_parents,
+                |exec_path, args, log_file| run_captured(exec_path, args, log_file),
+            )
+            .with_context(|| format!("running preflight self-check {}", cmd_path.display()))?;
         }
         #[cfg(not(unix))]
         {
@@ -524,6 +447,175 @@ fn run_self_check(
         }
     }
     Ok(())
+}
+
+#[cfg(unix)]
+fn current_unix_uid() -> std::io::Result<u32> {
+    use std::os::unix::fs::MetadataExt;
+
+    if let Ok(meta) = fs::metadata("/proc/self") {
+        return Ok(meta.uid());
+    }
+    let probe = tempfile::NamedTempFile::new()?;
+    Ok(probe.as_file().metadata()?.uid())
+}
+
+/// Return `Some(canonical_parent)` if `parent` and every ancestor directory up to `/` are owned
+/// by root (`uid == 0`) or `owner_uid` and protect their directory entries against untrusted
+/// `rename(2)` / `unlink(2)` (either not group/world-writable `(mode & 0o022) == 0`, or sticky
+/// `(mode & 0o1000) != 0`).
+#[cfg(unix)]
+fn trusted_unix_staging_parent(parent: &Path, owner_uid: u32) -> Option<PathBuf> {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
+    let cleaned: PathBuf = parent.components().collect();
+    let raw_meta = fs::symlink_metadata(&cleaned).ok()?;
+    if raw_meta.file_type().is_symlink() && raw_meta.uid() != 0 {
+        return None;
+    }
+    let canon = fs::canonicalize(&cleaned).ok()?;
+    for ancestor in canon.ancestors() {
+        let meta = fs::symlink_metadata(ancestor).ok()?;
+        if !meta.is_dir() || meta.file_type().is_symlink() {
+            return None;
+        }
+        let uid = meta.uid();
+        let mode = meta.permissions().mode();
+        let owner_ok = uid == 0 || uid == owner_uid;
+        let entries_protected = (mode & 0o022) == 0 || (mode & 0o1000) != 0;
+        if !owner_ok || !entries_protected {
+            return None;
+        }
+    }
+    Some(canon)
+}
+
+#[cfg(unix)]
+fn stage_and_run_unix_candidates<F>(
+    verified_bytes: &[u8],
+    exec_name: &std::ffi::OsStr,
+    args: &[String],
+    target_log: &Path,
+    candidate_parents: &[PathBuf],
+    mut runner: F,
+) -> std::result::Result<(), pride_core::PrideError>
+where
+    F: FnMut(&Path, &[String], &Path) -> std::result::Result<(), pride_core::PrideError>,
+{
+    use std::collections::HashSet;
+    use std::io::Write;
+    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+
+    let owner_uid = current_unix_uid().map_err(|source| pride_core::PrideError::Io {
+        action: "determining effective Unix UID for staging validation",
+        path: PathBuf::from("/proc/self"),
+        source,
+    })?;
+
+    let mut seen_parents = HashSet::new();
+    let mut last_pre_exec_err: Option<pride_core::PrideError> = None;
+
+    for candidate in candidate_parents {
+        let Some(trusted_parent) = trusted_unix_staging_parent(candidate, owner_uid) else {
+            last_pre_exec_err = Some(pride_core::PrideError::Io {
+                action: "rejecting untrusted self-check staging parent (directory entries not protected from untrusted writers)",
+                path: candidate.clone(),
+                source: std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    "staging parent or ancestor is writable by untrusted users without sticky bit",
+                ),
+            });
+            continue;
+        };
+        if !seen_parents.insert(trusted_parent.clone()) {
+            continue;
+        }
+
+        let mut builder = tempfile::Builder::new();
+        builder
+            .prefix(".pride-selfcheck-")
+            .permissions(fs::Permissions::from_mode(0o700));
+        let exec_dir = match builder.tempdir_in(&trusted_parent) {
+            Ok(dir) => dir,
+            Err(source)
+                if matches!(
+                    source.kind(),
+                    std::io::ErrorKind::PermissionDenied | std::io::ErrorKind::ReadOnlyFilesystem
+                ) =>
+            {
+                last_pre_exec_err = Some(pride_core::PrideError::Io {
+                    action: "creating private 0700 self-check directory",
+                    path: trusted_parent,
+                    source,
+                });
+                continue;
+            }
+            Err(source) => {
+                return Err(pride_core::PrideError::Io {
+                    action: "creating private 0700 self-check directory",
+                    path: trusted_parent,
+                    source,
+                });
+            }
+        };
+        // Explicitly apply 0700 post-create as well so permissive umask never leaves group/other bits.
+        fs::set_permissions(exec_dir.path(), fs::Permissions::from_mode(0o700)).map_err(
+            |source| pride_core::PrideError::Io {
+                action: "enforcing 0700 permissions on self-check directory",
+                path: exec_dir.path().to_path_buf(),
+                source,
+            },
+        )?;
+        let immutable_copy = exec_dir.path().join(exec_name);
+        {
+            let mut out = fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o500)
+                .open(&immutable_copy)
+                .map_err(|source| pride_core::PrideError::Io {
+                    action: "staging immutable self-check binary",
+                    path: immutable_copy.clone(),
+                    source,
+                })?;
+            out.write_all(verified_bytes)
+                .map_err(|source| pride_core::PrideError::Io {
+                    action: "writing immutable self-check binary",
+                    path: immutable_copy.clone(),
+                    source,
+                })?;
+            out.sync_all()
+                .map_err(|source| pride_core::PrideError::Io {
+                    action: "flushing immutable self-check binary",
+                    path: immutable_copy.clone(),
+                    source,
+                })?;
+        }
+
+        match runner(&immutable_copy, args, target_log) {
+            Ok(()) => return Ok(()),
+            // Only retry another trusted staging parent when exec itself was rejected with EACCES
+            // (e.g. a `noexec` temporary mount). Once a child starts (ProcessFailed) or any other
+            // error occurs, preserve its exit status and log immediately.
+            Err(pride_core::PrideError::ProcessStart { program, source })
+                if source.kind() == std::io::ErrorKind::PermissionDenied =>
+            {
+                last_pre_exec_err = Some(pride_core::PrideError::ProcessStart { program, source });
+            }
+            Err(err) => return Err(err),
+        }
+    }
+
+    Err(
+        last_pre_exec_err.unwrap_or_else(|| pride_core::PrideError::Io {
+            action: "selecting trusted self-check staging parent",
+            path: std::env::temp_dir(),
+            source: std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "no trusted executable staging directory available for self-check",
+            ),
+        }),
+    )
 }
 
 fn check_available_memory(min_free_ram_mib: u64) -> Result<()> {
@@ -637,5 +729,100 @@ mod tests {
         let log_body = fs::read_to_string(&script_log).unwrap();
         assert!(log_body.contains("ok"));
         assert!(log_body.contains("700"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unix_staging_rejects_non_sticky_group_or_world_writable_parents_and_symlinks() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let temp = tempfile::tempdir().unwrap();
+        let owner_uid = current_unix_uid().unwrap();
+
+        let private_dir = temp.path().join("private");
+        fs::create_dir(&private_dir).unwrap();
+        fs::set_permissions(&private_dir, fs::Permissions::from_mode(0o700)).unwrap();
+        assert!(trusted_unix_staging_parent(&private_dir, owner_uid).is_some());
+
+        let group_writable = temp.path().join("group_writable");
+        fs::create_dir(&group_writable).unwrap();
+        fs::set_permissions(&group_writable, fs::Permissions::from_mode(0o775)).unwrap();
+        assert!(trusted_unix_staging_parent(&group_writable, owner_uid).is_none());
+
+        let world_writable = temp.path().join("world_writable");
+        fs::create_dir(&world_writable).unwrap();
+        fs::set_permissions(&world_writable, fs::Permissions::from_mode(0o777)).unwrap();
+        assert!(trusted_unix_staging_parent(&world_writable, owner_uid).is_none());
+
+        // Child under an untrusted non-sticky parent must also be rejected even if child is 0700.
+        let nested_private = world_writable.join("nested");
+        fs::create_dir(&nested_private).unwrap();
+        fs::set_permissions(&nested_private, fs::Permissions::from_mode(0o700)).unwrap();
+        assert!(trusted_unix_staging_parent(&nested_private, owner_uid).is_none());
+
+        // Sticky world-writable directory (like /tmp) is protected by S_ISVTX.
+        let sticky_dir = temp.path().join("sticky");
+        fs::create_dir(&sticky_dir).unwrap();
+        fs::set_permissions(&sticky_dir, fs::Permissions::from_mode(0o1777)).unwrap();
+        assert!(trusted_unix_staging_parent(&sticky_dir, owner_uid).is_some());
+
+        // Non-root symlink must be rejected.
+        let link_dir = temp.path().join("link_private");
+        std::os::unix::fs::symlink(&private_dir, &link_dir).unwrap();
+        assert!(trusted_unix_staging_parent(&link_dir, owner_uid).is_none());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unix_staging_fallback_preserves_child_exit_failure_and_log_without_retrying() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let temp = tempfile::tempdir().unwrap();
+        let noexec_sim = temp.path().join("noexec_sim");
+        let fallback_fail = temp.path().join("fallback_fail");
+        let fallback_never = temp.path().join("fallback_never");
+        for dir in [&noexec_sim, &fallback_fail, &fallback_never] {
+            fs::create_dir(dir).unwrap();
+            fs::set_permissions(dir, fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        let log_path = temp.path().join("self-check.log");
+        let mut attempts = 0usize;
+
+        let err = stage_and_run_unix_candidates(
+            b"#!/bin/sh\nexit 17\n",
+            std::ffi::OsStr::new("check.sh"),
+            &[],
+            &log_path,
+            &[noexec_sim, fallback_fail, fallback_never],
+            |exec_path, _args, log_file| {
+                attempts += 1;
+                if attempts == 1 {
+                    return Err(pride_core::PrideError::ProcessStart {
+                        program: exec_path.display().to_string(),
+                        source: std::io::Error::new(
+                            std::io::ErrorKind::PermissionDenied,
+                            "simulated noexec mount",
+                        ),
+                    });
+                }
+                if attempts == 2 {
+                    fs::write(log_file, "first child failed with code 17\n").unwrap();
+                    return Err(pride_core::PrideError::ProcessFailed {
+                        program: exec_path.display().to_string(),
+                        detail: "exited with exit status: 17".to_string(),
+                    });
+                }
+                fs::write(log_file, "should never overwrite\n").unwrap();
+                Ok(())
+            },
+        )
+        .unwrap_err();
+
+        assert_eq!(attempts, 2);
+        assert!(matches!(err, pride_core::PrideError::ProcessFailed { .. }));
+        assert_eq!(
+            fs::read_to_string(&log_path).unwrap(),
+            "first child failed with code 17\n"
+        );
     }
 }
