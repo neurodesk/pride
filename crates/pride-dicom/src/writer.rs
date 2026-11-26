@@ -74,6 +74,7 @@ const STALE_STANDARD_TAGS: &[Tag] = &[
     tags::WINDOW_CENTER_WIDTH_EXPLANATION,
     tags::VOILUT_SEQUENCE,
     tags::MODALITY_LUT_SEQUENCE,
+    tags::PRESENTATION_LUT_SHAPE,
     tags::REAL_WORLD_VALUE_MAPPING_SEQUENCE,
     tags::SMALLEST_IMAGE_PIXEL_VALUE,
     tags::LARGEST_IMAGE_PIXEL_VALUE,
@@ -87,6 +88,7 @@ const STALE_STANDARD_TAGS: &[Tag] = &[
     tags::ENCAPSULATED_PIXEL_DATA_VALUE_TOTAL_LENGTH,
     tags::FLOAT_PIXEL_DATA,
     tags::DOUBLE_FLOAT_PIXEL_DATA,
+    tags::PIXEL_DATA_PROVIDER_URL,
 ];
 
 /// Write a 3D NIfTI volume as a derived Classic MR series by cloning every validated slice in
@@ -219,6 +221,13 @@ pub fn write_derived_classic_series(
         for (idx, (slice, pixels)) in slices.into_iter().zip(pixel_slices).enumerate() {
             let mut object = slice.object;
             for &tag in STALE_STANDARD_TAGS {
+                object.remove_element(tag);
+            }
+            let overlay_tags: Vec<Tag> = object
+                .tags()
+                .filter(|tag| (0x6000..=0x601E).contains(&tag.0) && tag.0 % 2 == 0)
+                .collect();
+            for tag in overlay_tags {
                 object.remove_element(tag);
             }
 
@@ -1029,6 +1038,31 @@ fn read_single_positive_u64(
             }
             parsed as u64
         }
+        VR::UV => match elem.value() {
+            DicomValue::Primitive(PrimitiveValue::U64(values)) => match values.as_slice() {
+                [only] => *only,
+                _ => {
+                    return Err(format!(
+                        "MR image {name} must be single-valued (got {} values)",
+                        values.len()
+                    ));
+                }
+            },
+            DicomValue::Primitive(PrimitiveValue::U8(bytes)) => match bytes.as_slice() {
+                [b0, b1, b2, b3, b4, b5, b6, b7] => {
+                    u64::from_le_bytes([*b0, *b1, *b2, *b3, *b4, *b5, *b6, *b7])
+                }
+                _ => {
+                    return Err(format!(
+                        "MR image {name} must be a single 8-byte UV value (got {} bytes)",
+                        bytes.len()
+                    ));
+                }
+            },
+            _ => {
+                return Err(format!("MR image {name} has unsupported value encoding"));
+            }
+        },
         _ => {
             return Err(format!("MR image {name} has unsupported value encoding"));
         }
@@ -1057,6 +1091,12 @@ pub(crate) fn validate_mr_pixel_data(
     {
         return Err(
             "MR image cannot contain both PixelData and FloatPixelData/DoubleFloatPixelData (DICOM PS3.5 §8.2)"
+                .to_string(),
+        );
+    }
+    if object.element(tags::PIXEL_DATA_PROVIDER_URL).is_ok() {
+        return Err(
+            "MR image cannot contain both PixelData and PixelDataProviderURL (DICOM PS3.5 §8.2)"
                 .to_string(),
         );
     }
@@ -1126,6 +1166,15 @@ pub(crate) fn validate_mr_pixel_data(
                         .to_string(),
                 );
             }
+            if object
+                .element(tags::ENCAPSULATED_PIXEL_DATA_VALUE_TOTAL_LENGTH)
+                .is_ok()
+            {
+                return Err(
+                    "uncompressed native MR image cannot contain EncapsulatedPixelDataValueTotalLength"
+                        .to_string(),
+                );
+            }
             validate_native_pixel_bytes(bytes.len() as u64, elem.vr(), layout, transfer_syntax_uid)
         }
         DicomValue::Primitive(PrimitiveValue::U16(words)) => {
@@ -1134,6 +1183,15 @@ pub(crate) fn validate_mr_pixel_data(
             {
                 return Err(
                     "uncompressed native MR image cannot contain ExtendedOffsetTable or ExtendedOffsetTableLengths"
+                        .to_string(),
+                );
+            }
+            if object
+                .element(tags::ENCAPSULATED_PIXEL_DATA_VALUE_TOTAL_LENGTH)
+                .is_ok()
+            {
+                return Err(
+                    "uncompressed native MR image cannot contain EncapsulatedPixelDataValueTotalLength"
                         .to_string(),
                 );
             }
@@ -1243,6 +1301,40 @@ pub(crate) fn validate_mr_pixel_data(
                 }
             } else {
                 validate_extended_offset_table(object, fragments, &fragment_starts, frames)?;
+            }
+            if object
+                .element(tags::ENCAPSULATED_PIXEL_DATA_VALUE_TOTAL_LENGTH)
+                .is_ok()
+            {
+                let total_len = read_single_positive_u64(
+                    object,
+                    tags::ENCAPSULATED_PIXEL_DATA_VALUE_TOTAL_LENGTH,
+                    "EncapsulatedPixelDataValueTotalLength",
+                    VR::UV,
+                )?;
+                let frag_sum: u64 = fragments
+                    .iter()
+                    .try_fold(0_u64, |acc, frag| acc.checked_add(frag.len() as u64))
+                    .ok_or_else(|| {
+                        "encapsulated MR image PixelData total fragment length overflows"
+                            .to_string()
+                    })?;
+                let eot_lengths_sum: Option<u64> = object
+                    .element(tags::EXTENDED_OFFSET_TABLE_LENGTHS)
+                    .ok()
+                    .and_then(|el| read_ov_u64_values(el, "ExtendedOffsetTableLengths").ok())
+                    .and_then(|vals| {
+                        vals.into_iter()
+                            .try_fold(0_u64, |acc, v| acc.checked_add(v))
+                    });
+                let matches_total = total_len == frag_sum
+                    || total_len.saturating_add(1) == frag_sum
+                    || eot_lengths_sum.is_some_and(|sum| total_len == sum);
+                if !matches_total {
+                    return Err(format!(
+                        "encapsulated MR image EncapsulatedPixelDataValueTotalLength ({total_len}) does not match encapsulated fragment byte length ({frag_sum})"
+                    ));
+                }
             }
             Ok(())
         }
@@ -1514,20 +1606,32 @@ mod tests {
             put_str(&mut obj, tags::STUDY_INSTANCE_UID, VR::UI, &study_uid);
             put_str(&mut obj, tags::FRAME_OF_REFERENCE_UID, VR::UI, &for_uid);
             put_u16(&mut obj, tags::SAMPLES_PER_PIXEL, 1);
+            put_str(
+                &mut obj,
+                tags::PHOTOMETRIC_INTERPRETATION,
+                VR::CS,
+                "MONOCHROME2",
+            );
             put_u16(&mut obj, tags::ROWS, 2);
             put_u16(&mut obj, tags::COLUMNS, 2);
             put_u16(&mut obj, tags::BITS_ALLOCATED, 16);
+            put_u16(&mut obj, tags::BITS_STORED, 16);
+            put_u16(&mut obj, tags::HIGH_BIT, 15);
+            put_u16(&mut obj, tags::PIXEL_REPRESENTATION, 0);
             put_u16(&mut obj, tags::SMALLEST_IMAGE_PIXEL_VALUE, 10);
             put_u16(&mut obj, tags::LARGEST_IMAGE_PIXEL_VALUE, 999);
             use dicom::core::value::PixelFragmentSequence;
-            // Valid DICOM PS3.5 Annex G RLE Lossless 2x2 16-bit frame (4 pixels = 100 = 0x0064):
-            // 64-byte header (2 segments at offsets 64 and 66) + [0xFD, 0x00] + [0xFD, 0x64] = 68 bytes.
-            let mut rle_frame = vec![0_u8; 68];
+            // Valid DICOM PS3.5 Annex G (§G.3.1) RLE Lossless 2x2 16-bit frame (all 4 pixels =
+            // 100 = 0x0064) with separate per-row runs (never crossing row boundaries):
+            // 64-byte header (2 segments at offsets 64 and 68)
+            // + Segment 1 (high bytes): row 0 [0xFF, 0x00] + row 1 [0xFF, 0x00]
+            // + Segment 2 (low bytes):  row 0 [0xFF, 0x64] + row 1 [0xFF, 0x64] = 72 bytes.
+            let mut rle_frame = vec![0_u8; 72];
             rle_frame[0..4].copy_from_slice(&2_u32.to_le_bytes());
             rle_frame[4..8].copy_from_slice(&64_u32.to_le_bytes());
-            rle_frame[8..12].copy_from_slice(&66_u32.to_le_bytes());
-            rle_frame[64..66].copy_from_slice(&[0xFD, 0x00]);
-            rle_frame[66..68].copy_from_slice(&[0xFD, 0x64]);
+            rle_frame[8..12].copy_from_slice(&68_u32.to_le_bytes());
+            rle_frame[64..68].copy_from_slice(&[0xFF, 0x00, 0xFF, 0x00]);
+            rle_frame[68..72].copy_from_slice(&[0xFF, 0x64, 0xFF, 0x64]);
             obj.put_element(DataElement::new(
                 tags::EXTENDED_OFFSET_TABLE,
                 VR::OV,
@@ -1536,12 +1640,12 @@ mod tests {
             obj.put_element(DataElement::new(
                 tags::EXTENDED_OFFSET_TABLE_LENGTHS,
                 VR::OV,
-                PrimitiveValue::U64(vec![68_u64].into()),
+                PrimitiveValue::U64(vec![72_u64].into()),
             ));
             obj.put_element(DataElement::new(
                 tags::ENCAPSULATED_PIXEL_DATA_VALUE_TOTAL_LENGTH,
                 VR::UV,
-                PrimitiveValue::from(68_u64),
+                PrimitiveValue::from(72_u64),
             ));
             put_str(&mut obj, tags::PIXEL_SPACING, VR::DS, "1\\1");
             put_str(

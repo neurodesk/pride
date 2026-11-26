@@ -129,16 +129,20 @@ fn normalize_part10_undef_un(raw: &[u8]) -> NormalizeOutcome {
         return NormalizeOutcome::Unchanged;
     };
     let ts_uid = meta.transfer_syntax().trim_end_matches(['\0', ' ']);
-    if !is_uncompressed_explicit_vr_le_dataset_ts(ts_uid) {
+    let big_endian = if is_uncompressed_explicit_vr_le_dataset_ts(ts_uid) {
+        false
+    } else if ts_uid == EXPLICIT_VR_BIG_ENDIAN_RETIRED {
+        true
+    } else {
         return NormalizeOutcome::Unchanged;
-    }
+    };
     let Ok(meta_len) = usize::try_from(cursor.position()) else {
         return NormalizeOutcome::Failed("Part 10 file meta offset overflow".to_string());
     };
     let dataset_start = meta_start + meta_len;
     let mut out = Vec::with_capacity(raw.len());
     out.extend_from_slice(&raw[..dataset_start]);
-    match normalize_explicit_vr_le_elements(&raw[dataset_start..], false, 0, &mut out) {
+    match normalize_explicit_vr_elements(&raw[dataset_start..], false, 0, big_endian, &mut out) {
         Ok((_, true)) => NormalizeOutcome::Normalized(out),
         Ok((_, false)) => NormalizeOutcome::Unchanged,
         Err(reason) => NormalizeOutcome::Failed(reason),
@@ -217,13 +221,24 @@ fn is_standard_sq_tag(group: u16, elem: u16) -> bool {
         .is_some_and(|entry| entry.vr() == VirtualVr::Exact(VR::SQ))
 }
 
-/// Single-pass Explicit VR Little Endian normalizer appending directly into shared `out` with
-/// in-place length backpatching (zero per-level allocations or child buffer copies).
+fn write_u32_endian(val: u32, big_endian: bool) -> [u8; 4] {
+    if big_endian {
+        val.to_be_bytes()
+    } else {
+        val.to_le_bytes()
+    }
+}
+
+/// Single-pass Explicit VR (Little or Big Endian) normalizer appending directly into shared `out`
+/// with in-place length backpatching (zero per-level allocations or child buffer copies).
+/// Per DICOM PS3.5 §6.2.2, undefined-length `UN` sequence bodies are always Implicit VR Little
+/// Endian even inside Explicit VR Big Endian datasets.
 /// Returns `Ok((consumed_input_len, changed))` or `Err(reason)` if depth/structure fails.
-fn normalize_explicit_vr_le_elements(
+fn normalize_explicit_vr_elements(
     data: &[u8],
     stop_at_item_delim: bool,
     depth: usize,
+    big_endian: bool,
     out: &mut Vec<u8>,
 ) -> std::result::Result<(usize, bool), String> {
     if depth > MAX_DICOM_NESTING_DEPTH {
@@ -237,12 +252,12 @@ fn normalize_explicit_vr_le_elements(
     let mut changed = false;
 
     while pos < data.len() {
-        let group =
-            read_u16_le(data, pos).ok_or_else(|| "truncated DICOM tag group".to_string())?;
-        let elem =
-            read_u16_le(data, pos + 2).ok_or_else(|| "truncated DICOM tag element".to_string())?;
+        let group = read_u16_endian(data, pos, big_endian)
+            .ok_or_else(|| "truncated DICOM tag group".to_string())?;
+        let elem = read_u16_endian(data, pos + 2, big_endian)
+            .ok_or_else(|| "truncated DICOM tag element".to_string())?;
         if group == 0xFFFE && elem == 0xE00D {
-            let len = read_u32_le(data, pos + 4)
+            let len = read_u32_endian(data, pos + 4, big_endian)
                 .ok_or_else(|| "truncated item delimitation length".to_string())?;
             if len != 0 || !stop_at_item_delim {
                 return Err("unexpected item delimitation tag in Explicit VR dataset".to_string());
@@ -264,7 +279,7 @@ fn normalize_explicit_vr_le_elements(
                 .ok_or_else(|| "truncated Explicit VR".to_string())?,
         ];
         if is_long_explicit_vr(vr) {
-            let len = read_u32_le(data, pos + 8)
+            let len = read_u32_endian(data, pos + 8, big_endian)
                 .ok_or_else(|| "truncated long Explicit VR length".to_string())?;
             let val_start = pos + 12;
             if &vr == b"UN" && len == UNDEF_LEN {
@@ -274,17 +289,18 @@ fn normalize_explicit_vr_le_elements(
                 let defined_len = u32::try_from(body.len())
                     .map_err(|_| "normalized UN sequence exceeds 4 GiB".to_string())?;
                 out.extend_from_slice(&data[pos..pos + 8]);
-                out.extend_from_slice(&defined_len.to_le_bytes());
+                out.extend_from_slice(&write_u32_endian(defined_len, big_endian));
                 out.extend_from_slice(body);
                 pos = after_delim;
                 changed = true;
             } else if &vr == b"SQ" {
                 if len == UNDEF_LEN {
                     out.extend_from_slice(&data[pos..pos + 12]);
-                    let (consumed_seq, sub_changed) = normalize_explicit_vr_le_sequence(
+                    let (consumed_seq, sub_changed) = normalize_explicit_vr_sequence(
                         &data[val_start..],
                         true,
                         depth + 1,
+                        big_endian,
                         out,
                     )?;
                     pos = val_start + consumed_seq;
@@ -298,16 +314,17 @@ fn normalize_explicit_vr_le_elements(
                     let len_patch_offset = out.len();
                     out.extend_from_slice(&[0, 0, 0, 0]);
                     let body_start = out.len();
-                    let (_, sub_changed) = normalize_explicit_vr_le_sequence(
+                    let (_, sub_changed) = normalize_explicit_vr_sequence(
                         &data[val_start..end],
                         false,
                         depth + 1,
+                        big_endian,
                         out,
                     )?;
                     let new_len = u32::try_from(out.len() - body_start)
                         .map_err(|_| "normalized SQ length exceeds 4 GiB".to_string())?;
                     out[len_patch_offset..len_patch_offset + 4]
-                        .copy_from_slice(&new_len.to_le_bytes());
+                        .copy_from_slice(&write_u32_endian(new_len, big_endian));
                     pos = end;
                     changed |= sub_changed;
                 }
@@ -327,7 +344,7 @@ fn normalize_explicit_vr_le_elements(
             }
         } else {
             let len = usize::from(
-                read_u16_le(data, pos + 6)
+                read_u16_endian(data, pos + 6, big_endian)
                     .ok_or_else(|| "truncated short Explicit VR length".to_string())?,
             );
             let end = (pos + 8)
@@ -345,10 +362,11 @@ fn normalize_explicit_vr_le_elements(
     Ok((pos, changed))
 }
 
-fn normalize_explicit_vr_le_sequence(
+fn normalize_explicit_vr_sequence(
     data: &[u8],
     undef_seq: bool,
     depth: usize,
+    big_endian: bool,
     out: &mut Vec<u8>,
 ) -> std::result::Result<(usize, bool), String> {
     if depth > MAX_DICOM_NESTING_DEPTH {
@@ -362,11 +380,11 @@ fn normalize_explicit_vr_le_sequence(
     let mut changed = false;
 
     while pos < data.len() {
-        let group =
-            read_u16_le(data, pos).ok_or_else(|| "truncated sequence item group".to_string())?;
-        let elem = read_u16_le(data, pos + 2)
+        let group = read_u16_endian(data, pos, big_endian)
+            .ok_or_else(|| "truncated sequence item group".to_string())?;
+        let elem = read_u16_endian(data, pos + 2, big_endian)
             .ok_or_else(|| "truncated sequence item element".to_string())?;
-        let len = read_u32_le(data, pos + 4)
+        let len = read_u32_endian(data, pos + 4, big_endian)
             .ok_or_else(|| "truncated sequence item length".to_string())?;
         if group == 0xFFFE && elem == 0xE0DD {
             if len != 0 || !undef_seq {
@@ -384,7 +402,7 @@ fn normalize_explicit_vr_le_sequence(
         if len == UNDEF_LEN {
             out.extend_from_slice(&data[pos..pos + 8]);
             let (consumed_item, sub_changed) =
-                normalize_explicit_vr_le_elements(&data[item_start..], true, depth, out)?;
+                normalize_explicit_vr_elements(&data[item_start..], true, depth, big_endian, out)?;
             pos = item_start + consumed_item;
             changed |= sub_changed;
         } else {
@@ -396,11 +414,17 @@ fn normalize_explicit_vr_le_sequence(
             let len_patch_offset = out.len();
             out.extend_from_slice(&[0, 0, 0, 0]);
             let body_start = out.len();
-            let (_, sub_changed) =
-                normalize_explicit_vr_le_elements(&data[item_start..end], false, depth, out)?;
+            let (_, sub_changed) = normalize_explicit_vr_elements(
+                &data[item_start..end],
+                false,
+                depth,
+                big_endian,
+                out,
+            )?;
             let new_len = u32::try_from(out.len() - body_start)
                 .map_err(|_| "normalized sequence item exceeds 4 GiB".to_string())?;
-            out[len_patch_offset..len_patch_offset + 4].copy_from_slice(&new_len.to_le_bytes());
+            out[len_patch_offset..len_patch_offset + 4]
+                .copy_from_slice(&write_u32_endian(new_len, big_endian));
             pos = end;
             changed |= sub_changed;
         }
