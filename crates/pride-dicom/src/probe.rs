@@ -1457,11 +1457,276 @@ mod tests {
             .write_to_file(bad_meta_dir.path().join("rows_lo_vr.dcm"))
             .unwrap();
         }
+        // Helper for raw encapsulated RLE Enhanced MR files with custom PixelData wire bytes.
+        let write_raw_rle_emr = |filename: &str, sop: &str, pixel_tail: &[u8]| {
+            let mut obj = InMemDicomObject::new_empty();
+            obj.put_element(DataElement::new(
+                tags::SOP_CLASS_UID,
+                VR::UI,
+                ENHANCED_MR_IMAGE_STORAGE,
+            ));
+            obj.put_element(DataElement::new(tags::SOP_INSTANCE_UID, VR::UI, sop));
+            obj.put_element(DataElement::new(
+                tags::SERIES_INSTANCE_UID,
+                VR::UI,
+                "1.2.840.10008.88.10",
+            ));
+            obj.put_element(DataElement::new(
+                tags::SAMPLES_PER_PIXEL,
+                VR::US,
+                PrimitiveValue::from(1_u16),
+            ));
+            obj.put_element(DataElement::new(
+                tags::ROWS,
+                VR::US,
+                PrimitiveValue::from(2_u16),
+            ));
+            obj.put_element(DataElement::new(
+                tags::COLUMNS,
+                VR::US,
+                PrimitiveValue::from(2_u16),
+            ));
+            obj.put_element(DataElement::new(
+                tags::BITS_ALLOCATED,
+                VR::US,
+                PrimitiveValue::from(16_u16),
+            ));
+            obj.put_element(DataElement::new(tags::NUMBER_OF_FRAMES, VR::IS, "2"));
+            obj.put_element(DataElement::new(
+                tags::SHARED_FUNCTIONAL_GROUPS_SEQUENCE,
+                VR::SQ,
+                DataSetSequence::from(vec![InMemDicomObject::new_empty()]),
+            ));
+            obj.put_element(DataElement::new(
+                tags::PER_FRAME_FUNCTIONAL_GROUPS_SEQUENCE,
+                VR::SQ,
+                DataSetSequence::from(vec![
+                    InMemDicomObject::new_empty(),
+                    InMemDicomObject::new_empty(),
+                ]),
+            ));
+            let mut raw = Vec::new();
+            obj.with_meta(
+                FileMetaTableBuilder::new()
+                    .transfer_syntax(uids::RLE_LOSSLESS)
+                    .media_storage_sop_class_uid(ENHANCED_MR_IMAGE_STORAGE)
+                    .media_storage_sop_instance_uid(sop),
+            )
+            .unwrap()
+            .write_all(&mut raw)
+            .unwrap();
+            // PixelData (7FE0,0010) OB undefined length
+            raw.extend_from_slice(&[0xE0, 0x7F, 0x10, 0x00, b'O', b'B', 0, 0]);
+            raw.extend_from_slice(&0xFFFF_FFFF_u32.to_le_bytes());
+            raw.extend_from_slice(pixel_tail);
+            fs::write(bad_meta_dir.path().join(filename), &raw).unwrap();
+        };
+        // Two-frame RLE with odd-length (69 bytes) first fragment and empty BOT.
+        {
+            let mut tail = Vec::new();
+            // Empty BOT (FFFE,E000) len 0
+            tail.extend_from_slice(&[0xFE, 0xFF, 0x00, 0xE0, 0, 0, 0, 0]);
+            // Fragment 0: odd length 69
+            tail.extend_from_slice(&[0xFE, 0xFF, 0x00, 0xE0]);
+            tail.extend_from_slice(&69_u32.to_le_bytes());
+            tail.extend_from_slice(&[0_u8; 69]);
+            // Fragment 1: length 64
+            tail.extend_from_slice(&[0xFE, 0xFF, 0x00, 0xE0]);
+            tail.extend_from_slice(&64_u32.to_le_bytes());
+            tail.extend_from_slice(&[0_u8; 64]);
+            // Sequence Delimitation Item
+            tail.extend_from_slice(&[0xFE, 0xFF, 0xDD, 0xE0, 0, 0, 0, 0]);
+            write_raw_rle_emr("rle_odd_fragment.dcm", "1.2.840.10008.88.10.16", &tail);
+        }
+        // Two-frame RLE with final fragment declaring 68 bytes but only 4 bytes available on disk.
+        {
+            let mut tail = Vec::new();
+            tail.extend_from_slice(&[0xFE, 0xFF, 0x00, 0xE0, 0, 0, 0, 0]);
+            tail.extend_from_slice(&[0xFE, 0xFF, 0x00, 0xE0]);
+            tail.extend_from_slice(&64_u32.to_le_bytes());
+            tail.extend_from_slice(&[0_u8; 64]);
+            tail.extend_from_slice(&[0xFE, 0xFF, 0x00, 0xE0]);
+            tail.extend_from_slice(&68_u32.to_le_bytes());
+            tail.extend_from_slice(&[0_u8; 4]);
+            write_raw_rle_emr(
+                "rle_truncated_fragment.dcm",
+                "1.2.840.10008.88.10.17",
+                &tail,
+            );
+        }
+        // Two-frame RLE with complete fragments but missing Sequence Delimitation Item (FFFE,E0DD).
+        {
+            let mut tail = Vec::new();
+            tail.extend_from_slice(&[0xFE, 0xFF, 0x00, 0xE0, 0, 0, 0, 0]);
+            tail.extend_from_slice(&[0xFE, 0xFF, 0x00, 0xE0]);
+            tail.extend_from_slice(&64_u32.to_le_bytes());
+            tail.extend_from_slice(&[0_u8; 64]);
+            tail.extend_from_slice(&[0xFE, 0xFF, 0x00, 0xE0]);
+            tail.extend_from_slice(&64_u32.to_le_bytes());
+            tail.extend_from_slice(&[0_u8; 64]);
+            write_raw_rle_emr("rle_missing_delim.dcm", "1.2.840.10008.88.10.18", &tail);
+        }
+        // Two-frame RLE with BOTH populated Basic Offset Table and Extended Offset Table.
+        {
+            use dicom::core::value::PixelFragmentSequence;
+            let mut obj = InMemDicomObject::new_empty();
+            obj.put_element(DataElement::new(
+                tags::SOP_CLASS_UID,
+                VR::UI,
+                ENHANCED_MR_IMAGE_STORAGE,
+            ));
+            obj.put_element(DataElement::new(
+                tags::SOP_INSTANCE_UID,
+                VR::UI,
+                "1.2.840.10008.88.10.19",
+            ));
+            obj.put_element(DataElement::new(
+                tags::SERIES_INSTANCE_UID,
+                VR::UI,
+                "1.2.840.10008.88.10",
+            ));
+            obj.put_element(DataElement::new(
+                tags::SAMPLES_PER_PIXEL,
+                VR::US,
+                PrimitiveValue::from(1_u16),
+            ));
+            obj.put_element(DataElement::new(
+                tags::ROWS,
+                VR::US,
+                PrimitiveValue::from(2_u16),
+            ));
+            obj.put_element(DataElement::new(
+                tags::COLUMNS,
+                VR::US,
+                PrimitiveValue::from(2_u16),
+            ));
+            obj.put_element(DataElement::new(
+                tags::BITS_ALLOCATED,
+                VR::US,
+                PrimitiveValue::from(16_u16),
+            ));
+            obj.put_element(DataElement::new(tags::NUMBER_OF_FRAMES, VR::IS, "2"));
+            obj.put_element(DataElement::new(
+                tags::SHARED_FUNCTIONAL_GROUPS_SEQUENCE,
+                VR::SQ,
+                DataSetSequence::from(vec![InMemDicomObject::new_empty()]),
+            ));
+            obj.put_element(DataElement::new(
+                tags::PER_FRAME_FUNCTIONAL_GROUPS_SEQUENCE,
+                VR::SQ,
+                DataSetSequence::from(vec![
+                    InMemDicomObject::new_empty(),
+                    InMemDicomObject::new_empty(),
+                ]),
+            ));
+            obj.put_element(DataElement::new(
+                tags::EXTENDED_OFFSET_TABLE,
+                VR::OV,
+                PrimitiveValue::U64(vec![0_u64, 99_u64].into()),
+            ));
+            obj.put_element(DataElement::new(
+                tags::PIXEL_DATA,
+                VR::OB,
+                PixelFragmentSequence::new(
+                    vec![0_u32, 72_u32],
+                    vec![vec![0_u8; 64], vec![0_u8; 64]],
+                ),
+            ));
+            obj.with_meta(
+                FileMetaTableBuilder::new()
+                    .transfer_syntax(uids::RLE_LOSSLESS)
+                    .media_storage_sop_class_uid(ENHANCED_MR_IMAGE_STORAGE)
+                    .media_storage_sop_instance_uid("1.2.840.10008.88.10.19"),
+            )
+            .unwrap()
+            .write_to_file(bad_meta_dir.path().join("rle_conflicting_eot.dcm"))
+            .unwrap();
+        }
+        // Classic MR with unpadded odd 1-byte NumberOfFrames ("1") on disk (violates PS3.5 §7.1.1).
+        {
+            let mut obj = InMemDicomObject::new_empty();
+            obj.put_element(DataElement::new(
+                tags::SOP_CLASS_UID,
+                VR::UI,
+                CLASSIC_MR_IMAGE_STORAGE,
+            ));
+            obj.put_element(DataElement::new(
+                tags::SOP_INSTANCE_UID,
+                VR::UI,
+                "1.2.840.10008.88.10.20",
+            ));
+            obj.put_element(DataElement::new(
+                tags::SERIES_INSTANCE_UID,
+                VR::UI,
+                "1.2.840.10008.88.10",
+            ));
+            obj.put_element(DataElement::new(
+                tags::SAMPLES_PER_PIXEL,
+                VR::US,
+                PrimitiveValue::from(1_u16),
+            ));
+            obj.put_element(DataElement::new(
+                tags::ROWS,
+                VR::US,
+                PrimitiveValue::from(2_u16),
+            ));
+            obj.put_element(DataElement::new(
+                tags::COLUMNS,
+                VR::US,
+                PrimitiveValue::from(2_u16),
+            ));
+            obj.put_element(DataElement::new(
+                tags::BITS_ALLOCATED,
+                VR::US,
+                PrimitiveValue::from(16_u16),
+            ));
+            obj.put_element(DataElement::new(tags::NUMBER_OF_FRAMES, VR::IS, "1"));
+            obj.put_element(DataElement::new(
+                tags::PIXEL_DATA,
+                VR::OW,
+                PrimitiveValue::U16(vec![1_u16; 4].into()),
+            ));
+            let mut raw = Vec::new();
+            obj.with_meta(
+                FileMetaTableBuilder::new()
+                    .transfer_syntax(uids::EXPLICIT_VR_LITTLE_ENDIAN)
+                    .media_storage_sop_class_uid(CLASSIC_MR_IMAGE_STORAGE)
+                    .media_storage_sop_instance_uid("1.2.840.10008.88.10.20"),
+            )
+            .unwrap()
+            .write_all(&mut raw)
+            .unwrap();
+            // Patch (0028,0008) IS len=2 "1 " -> len=1 "1" on disk.
+            let needle = [0x28, 0x00, 0x08, 0x00, b'I', b'S', 2, 0, b'1', b' '];
+            let pos = raw
+                .windows(needle.len())
+                .position(|w| w == needle)
+                .expect("NumberOfFrames element must be present");
+            raw.splice(
+                pos..pos + needle.len(),
+                [0x28, 0x00, 0x08, 0x00, b'I', b'S', 1, 0, b'1'],
+            );
+            fs::write(bad_meta_dir.path().join("unpadded_num_frames.dcm"), &raw).unwrap();
+        }
+        // Explicit VR 16-bit native Classic MR PixelData encoded as VR::OB instead of VR::OW.
+        write_part10(
+            "explicit_16bit_ob_pixels.dcm",
+            CLASSIC_MR_IMAGE_STORAGE,
+            CLASSIC_MR_IMAGE_STORAGE,
+            Some("1.2.840.10008.88.10.21"),
+            "1.2.840.10008.88.10.21",
+            Some((2, 2, 16)),
+            DataElement::new(
+                tags::PIXEL_DATA,
+                VR::OB,
+                PrimitiveValue::U8(vec![1_u8; 8].into()),
+            ),
+        );
 
         let (bad_meta_cat, bad_meta_report) = probe_directory(bad_meta_dir.path(), false).unwrap();
         assert!(bad_meta_cat.unreadable_files.is_empty());
-        assert_eq!(bad_meta_cat.malformed_mr_files.len(), 15);
-        assert_eq!(bad_meta_report.malformed_mr_file_count, 15);
+        assert_eq!(bad_meta_cat.malformed_mr_files.len(), 21);
+        assert_eq!(bad_meta_report.malformed_mr_file_count, 21);
         assert!(bad_meta_report.series.is_empty());
         let reasons: std::collections::BTreeMap<String, String> = bad_meta_cat
             .malformed_mr_files
@@ -1536,6 +1801,30 @@ mod tests {
         assert_eq!(
             reasons["rows_lo_vr.dcm"],
             "MR image Rows has invalid VR LO (expected US)"
+        );
+        assert_eq!(
+            reasons["rle_odd_fragment.dcm"],
+            "encapsulated MR image PixelData fragment 0 has odd length 69 (DICOM requires even item lengths)"
+        );
+        assert_eq!(
+            reasons["rle_truncated_fragment.dcm"],
+            "encapsulated MR image PixelData fragment 1 is truncated (declared 68 bytes, only 4 bytes available)"
+        );
+        assert_eq!(
+            reasons["rle_missing_delim.dcm"],
+            "encapsulated MR image PixelData is missing Sequence Delimitation Item (FFFE,E0DD)"
+        );
+        assert_eq!(
+            reasons["rle_conflicting_eot.dcm"],
+            "encapsulated MR image must have an empty Basic Offset Table when Extended Offset Table is present"
+        );
+        assert_eq!(
+            reasons["unpadded_num_frames.dcm"],
+            "MR image NumberOfFrames has odd on-disk value length 1 (DICOM PS3.5 requires even value lengths)"
+        );
+        assert_eq!(
+            reasons["explicit_16bit_ob_pixels.dcm"],
+            "Explicit VR 16-bit native PixelData must use VR OW (got OB)"
         );
 
         // 5. Symlinked root directory must be refused by DicomCatalog::scan (with or without

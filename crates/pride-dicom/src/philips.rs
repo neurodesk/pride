@@ -467,6 +467,301 @@ fn scan_implicit_vr_undefined_item(
     Err("unterminated Implicit VR undefined-length item".to_string())
 }
 
+/// Inspect raw on-disk Part 10 dataset wire framing for MR files to catch issues that `dicom-rs`
+/// silently tolerates during parsing: odd on-disk value length on `NumberOfFrames` `(0028,0008)`
+/// (PS3.5 §7.1.1), odd-length or truncated encapsulated `PixelData` fragments, and missing
+/// Sequence Delimitation Items `(FFFE,E0DD)` (PS3.5 §A.4).
+pub(crate) fn validate_part10_mr_wire(path: &Path) -> std::result::Result<(), String> {
+    let raw = fs::read(path).map_err(|err| format!("reading DICOM bytes: {err}"))?;
+    let meta_start = if raw.len() >= 132 && &raw[128..132] == b"DICM" {
+        128
+    } else if raw.len() >= 4 && &raw[0..4] == b"DICM" {
+        0
+    } else {
+        return Ok(());
+    };
+    let mut cursor = Cursor::new(&raw[meta_start..]);
+    let Ok(meta) = FileMetaTable::from_reader(&mut cursor) else {
+        return Ok(());
+    };
+    let ts_uid = meta.transfer_syntax().trim_end_matches(['\0', ' ']);
+    let meta_len = usize::try_from(cursor.position())
+        .map_err(|_| "Part 10 file meta offset overflow".to_string())?;
+    let dataset = &raw[meta_start + meta_len..];
+    if is_uncompressed_explicit_vr_le_dataset_ts(ts_uid) {
+        validate_explicit_vr_le_wire(dataset, false, 0).map(|_| ())
+    } else if ts_uid == uids::IMPLICIT_VR_LITTLE_ENDIAN {
+        validate_implicit_vr_le_wire(dataset)
+    } else {
+        Ok(())
+    }
+}
+
+fn validate_implicit_vr_le_wire(data: &[u8]) -> std::result::Result<(), String> {
+    const UNDEF_LEN: u32 = 0xFFFF_FFFF;
+    let mut pos = 0usize;
+    while pos < data.len() {
+        let group =
+            read_u16_le(data, pos).ok_or_else(|| "truncated Implicit VR tag group".to_string())?;
+        let elem = read_u16_le(data, pos + 2)
+            .ok_or_else(|| "truncated Implicit VR tag element".to_string())?;
+        let len = read_u32_le(data, pos + 4)
+            .ok_or_else(|| "truncated Implicit VR value length".to_string())?;
+        let val_start = pos + 8;
+        if group == 0x0028 && elem == 0x0008 && len != UNDEF_LEN && len % 2 != 0 {
+            return Err(format!(
+                "MR image NumberOfFrames has odd on-disk value length {len} (DICOM PS3.5 requires even value lengths)"
+            ));
+        }
+        if len == UNDEF_LEN {
+            let (_, after_seq) = scan_implicit_vr_sequence_body(data, val_start, 0)?;
+            pos = after_seq;
+        } else {
+            pos = val_start
+                .checked_add(len as usize)
+                .filter(|&e| e <= data.len())
+                .ok_or_else(|| {
+                    format!("Implicit VR element ({group:04X},{elem:04X}) exceeds input buffer")
+                })?;
+        }
+    }
+    Ok(())
+}
+
+fn validate_explicit_vr_le_wire(
+    data: &[u8],
+    stop_at_item_delim: bool,
+    depth: usize,
+) -> std::result::Result<usize, String> {
+    if depth > MAX_DICOM_NESTING_DEPTH {
+        return Err(format!(
+            "DICOM sequence nesting exceeded maximum supported depth ({MAX_DICOM_NESTING_DEPTH})"
+        ));
+    }
+    const UNDEF_LEN: u32 = 0xFFFF_FFFF;
+    let mut pos = 0usize;
+    while pos < data.len() {
+        let group =
+            read_u16_le(data, pos).ok_or_else(|| "truncated Explicit VR tag group".to_string())?;
+        let elem = read_u16_le(data, pos + 2)
+            .ok_or_else(|| "truncated Explicit VR tag element".to_string())?;
+        if group == 0xFFFE && elem == 0xE00D {
+            let len = read_u32_le(data, pos + 4)
+                .ok_or_else(|| "truncated item delimitation length".to_string())?;
+            if len != 0 || !stop_at_item_delim {
+                return Err("unexpected item delimitation tag in Explicit VR dataset".to_string());
+            }
+            return Ok(pos + 8);
+        }
+        if group == 0xFFFE {
+            return Err(format!(
+                "unexpected delimiter tag (FFFE,{elem:04X}) in Explicit VR dataset"
+            ));
+        }
+        let vr = [
+            *data
+                .get(pos + 4)
+                .ok_or_else(|| "truncated Explicit VR".to_string())?,
+            *data
+                .get(pos + 5)
+                .ok_or_else(|| "truncated Explicit VR".to_string())?,
+        ];
+        if is_long_explicit_vr(vr) {
+            let len = read_u32_le(data, pos + 8)
+                .ok_or_else(|| "truncated long Explicit VR length".to_string())?;
+            let val_start = pos + 12;
+            if depth == 0 && group == 0x7FE0 && elem == 0x0010 && len == UNDEF_LEN {
+                pos = validate_encapsulated_pixel_data_wire(data, val_start)?;
+            } else if &vr == b"SQ" {
+                if len == UNDEF_LEN {
+                    let consumed =
+                        skip_explicit_vr_le_sequence(&data[val_start..], true, depth + 1)?;
+                    pos = val_start + consumed;
+                } else {
+                    let end = val_start
+                        .checked_add(len as usize)
+                        .filter(|&e| e <= data.len())
+                        .ok_or_else(|| "defined-length SQ exceeds input buffer".to_string())?;
+                    skip_explicit_vr_le_sequence(&data[val_start..end], false, depth + 1)?;
+                    pos = end;
+                }
+            } else if &vr == b"UN" && len == UNDEF_LEN {
+                let (_, after_delim) = scan_implicit_vr_sequence_body(data, val_start, depth + 1)?;
+                pos = after_delim;
+            } else if len == UNDEF_LEN {
+                return Err(format!(
+                    "unexpected undefined-length element ({group:04X},{elem:04X})"
+                ));
+            } else {
+                pos = val_start
+                    .checked_add(len as usize)
+                    .filter(|&e| e <= data.len())
+                    .ok_or_else(|| {
+                        format!("Explicit VR element ({group:04X},{elem:04X}) exceeds input buffer")
+                    })?;
+            }
+        } else {
+            let len = usize::from(
+                read_u16_le(data, pos + 6)
+                    .ok_or_else(|| "truncated short Explicit VR length".to_string())?,
+            );
+            let val_start = pos + 8;
+            if depth == 0 && group == 0x0028 && elem == 0x0008 && len % 2 != 0 {
+                return Err(format!(
+                    "MR image NumberOfFrames has odd on-disk value length {len} (DICOM PS3.5 requires even value lengths)"
+                ));
+            }
+            pos = val_start
+                .checked_add(len)
+                .filter(|&e| e <= data.len())
+                .ok_or_else(|| {
+                    format!("Explicit VR element ({group:04X},{elem:04X}) exceeds input buffer")
+                })?;
+        }
+    }
+    if stop_at_item_delim {
+        return Err("unterminated undefined-length Explicit VR sequence item".to_string());
+    }
+    Ok(pos)
+}
+
+fn skip_explicit_vr_le_sequence(
+    data: &[u8],
+    undef_seq: bool,
+    depth: usize,
+) -> std::result::Result<usize, String> {
+    if depth > MAX_DICOM_NESTING_DEPTH {
+        return Err(format!(
+            "DICOM sequence nesting exceeded maximum supported depth ({MAX_DICOM_NESTING_DEPTH})"
+        ));
+    }
+    const UNDEF_LEN: u32 = 0xFFFF_FFFF;
+    let mut pos = 0usize;
+    while pos < data.len() {
+        let group =
+            read_u16_le(data, pos).ok_or_else(|| "truncated sequence item group".to_string())?;
+        let elem = read_u16_le(data, pos + 2)
+            .ok_or_else(|| "truncated sequence item element".to_string())?;
+        let len = read_u32_le(data, pos + 4)
+            .ok_or_else(|| "truncated sequence item length".to_string())?;
+        if group == 0xFFFE && elem == 0xE0DD {
+            if len != 0 || !undef_seq {
+                return Err("unexpected sequence delimitation tag".to_string());
+            }
+            return Ok(pos + 8);
+        }
+        if group != 0xFFFE || elem != 0xE000 {
+            return Err(format!(
+                "unexpected tag ({group:04X},{elem:04X}) inside sequence"
+            ));
+        }
+        let body_start = pos + 8;
+        if len == UNDEF_LEN {
+            let consumed = validate_explicit_vr_le_wire(&data[body_start..], true, depth + 1)?;
+            pos = body_start + consumed;
+        } else {
+            let end = body_start
+                .checked_add(len as usize)
+                .filter(|&e| e <= data.len())
+                .ok_or_else(|| "defined-length sequence item exceeds input buffer".to_string())?;
+            validate_explicit_vr_le_wire(&data[body_start..end], false, depth + 1)?;
+            pos = end;
+        }
+    }
+    if undef_seq {
+        return Err("unterminated undefined-length Explicit VR sequence".to_string());
+    }
+    Ok(pos)
+}
+
+fn validate_encapsulated_pixel_data_wire(
+    data: &[u8],
+    start: usize,
+) -> std::result::Result<usize, String> {
+    const UNDEF_LEN: u32 = 0xFFFF_FFFF;
+    let mut pos = start;
+    // Basic Offset Table Item (FFFE,E000) is mandatory as the first item of encapsulated PixelData.
+    if pos + 8 > data.len() {
+        return Err(
+            "encapsulated MR image PixelData is missing Basic Offset Table item".to_string(),
+        );
+    }
+    let bot_group = read_u16_le(data, pos).ok_or_else(|| "truncated BOT group".to_string())?;
+    let bot_elem = read_u16_le(data, pos + 2).ok_or_else(|| "truncated BOT element".to_string())?;
+    let bot_len = read_u32_le(data, pos + 4).ok_or_else(|| "truncated BOT length".to_string())?;
+    if bot_group != 0xFFFE || bot_elem != 0xE000 || bot_len == UNDEF_LEN {
+        return Err(
+            "encapsulated MR image PixelData Basic Offset Table must be a defined-length item"
+                .to_string(),
+        );
+    }
+    if bot_len % 4 != 0 {
+        return Err(format!(
+            "encapsulated MR image Basic Offset Table length {bot_len} is not a multiple of 4"
+        ));
+    }
+    let bot_val_start = pos + 8;
+    let bot_end = bot_val_start
+        .checked_add(bot_len as usize)
+        .filter(|&e| e <= data.len())
+        .ok_or_else(|| "encapsulated MR image Basic Offset Table is truncated".to_string())?;
+    pos = bot_end;
+
+    let mut frag_idx = 0usize;
+    while pos < data.len() {
+        if pos + 8 > data.len() {
+            return Err(
+                "encapsulated MR image PixelData is truncated inside fragment item header"
+                    .to_string(),
+            );
+        }
+        let group = read_u16_le(data, pos).ok_or_else(|| "truncated fragment group".to_string())?;
+        let elem =
+            read_u16_le(data, pos + 2).ok_or_else(|| "truncated fragment element".to_string())?;
+        let len =
+            read_u32_le(data, pos + 4).ok_or_else(|| "truncated fragment length".to_string())?;
+        if group == 0xFFFE && elem == 0xE0DD {
+            return if len == 0 {
+                Ok(pos + 8)
+            } else {
+                Err(
+                    "encapsulated MR image PixelData Sequence Delimitation Item must have zero length"
+                        .to_string(),
+                )
+            };
+        }
+        if group != 0xFFFE || elem != 0xE000 {
+            return Err(format!(
+                "unexpected tag ({group:04X},{elem:04X}) inside encapsulated PixelData"
+            ));
+        }
+        if len == UNDEF_LEN {
+            return Err(format!(
+                "encapsulated MR image PixelData fragment {frag_idx} must have defined length"
+            ));
+        }
+        if len % 2 != 0 {
+            return Err(format!(
+                "encapsulated MR image PixelData fragment {frag_idx} has odd length {len} (DICOM requires even item lengths)"
+            ));
+        }
+        let val_start = pos + 8;
+        let available = data.len() - val_start;
+        if (len as usize) > available {
+            return Err(format!(
+                "encapsulated MR image PixelData fragment {frag_idx} is truncated (declared {len} bytes, only {available} bytes available)"
+            ));
+        }
+        pos = val_start + (len as usize);
+        frag_idx += 1;
+    }
+
+    Err(
+        "encapsulated MR image PixelData is missing Sequence Delimitation Item (FFFE,E0DD)"
+            .to_string(),
+    )
+}
+
 /// Construct a private DICOM tag from its odd group, creator block (`0x10..=0xFF`), and offset.
 pub const fn private_tag(group: u16, block: u8, offset: u8) -> Tag {
     Tag(group, ((block as u16) << 8) | (offset as u16))

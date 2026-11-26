@@ -17,8 +17,8 @@ use crate::catalog::{read_fixed_floats, read_trimmed_str};
 use crate::encode::{format_ds, label_window, QuantitativeRescale};
 use crate::grid::{cross, dot, norm, NiftiVolume, PlaneGeometry};
 use crate::philips::{
-    find_private_creator_block, update_philips_derived_metadata, PHILIPS_MR_GROUP,
-    PHILIPS_MR_IMAGING_DD_001,
+    find_private_creator_block, update_philips_derived_metadata, validate_part10_mr_wire,
+    PHILIPS_MR_GROUP, PHILIPS_MR_IMAGING_DD_001,
 };
 use crate::{
     DicomError, Result, CLASSIC_MR_IMAGE_STORAGE, DICOM_UID_ROOT, ENHANCED_MR_IMAGE_STORAGE,
@@ -433,7 +433,7 @@ fn load_and_validate_stack(paths: &[PathBuf]) -> Result<Vec<ValidatedSourceSlice
             });
         }
         let meta_ts = raw_meta.transfer_syntax().trim_end_matches(['\0', ' ']);
-        if let Err(detail) = validate_mr_pixel_data(inner, &sop_class, Some(meta_ts)) {
+        if let Err(detail) = validate_mr_pixel_data(path, inner, &sop_class, Some(meta_ts)) {
             return Err(DicomError::InvalidAttribute {
                 path: path.clone(),
                 attribute: "PixelData",
@@ -1039,10 +1039,12 @@ fn read_single_positive_u64(
     Ok(val)
 }
 
-/// Validate `PixelData` `(7FE0,0010)` and required MR pixel layout attributes per DICOM PS3.3
-/// §C.8.3.1 (Classic MR), §C.8.13.1 (Enhanced MR), and PS3.5 §A.4 / §A.4.2 (encapsulated/RLE
-/// frames). Returns a specific diagnostic message on failure.
+/// Validate `PixelData` `(7FE0,0010)`, raw on-disk Part 10 wire framing, and required MR pixel
+/// layout attributes per DICOM PS3.3 §C.8.3.1 (Classic MR), §C.8.13.1 (Enhanced MR), §C.7.6.3
+/// (Extended Offset Table), and PS3.5 §7.1.1 / §A.2 / §A.4 / §A.4.2. Returns a specific
+/// diagnostic message on failure.
 pub(crate) fn validate_mr_pixel_data(
+    path: &Path,
     object: &InMemDicomObject,
     sop_class_uid: &str,
     transfer_syntax_uid: Option<&str>,
@@ -1091,23 +1093,24 @@ pub(crate) fn validate_mr_pixel_data(
         ));
     }
 
+    validate_part10_mr_wire(path)?;
+
+    let layout = NativePixelLayout {
+        rows,
+        cols,
+        samples,
+        frames,
+        bits_allocated,
+    };
+
     match elem.value() {
-        DicomValue::Primitive(PrimitiveValue::U8(bytes)) => validate_native_pixel_bytes(
-            bytes.len() as u64,
-            rows,
-            cols,
-            samples,
-            frames,
-            bits_allocated,
-            transfer_syntax_uid,
-        ),
+        DicomValue::Primitive(PrimitiveValue::U8(bytes)) => {
+            validate_native_pixel_bytes(bytes.len() as u64, elem.vr(), layout, transfer_syntax_uid)
+        }
         DicomValue::Primitive(PrimitiveValue::U16(words)) => validate_native_pixel_bytes(
             (words.len() as u64).saturating_mul(2),
-            rows,
-            cols,
-            samples,
-            frames,
-            bits_allocated,
+            elem.vr(),
+            layout,
             transfer_syntax_uid,
         ),
         DicomValue::PixelSequence(seq) => {
@@ -1118,12 +1121,26 @@ pub(crate) fn validate_mr_pixel_data(
                     ));
                 }
             }
+            if elem.vr() != VR::OB {
+                return Err(format!(
+                    "encapsulated MR image PixelData must use VR OB (got {})",
+                    elem.vr()
+                ));
+            }
             let fragments = seq.fragments();
             if fragments.is_empty() {
                 return Err("MR image has empty encapsulated PixelData".to_string());
             }
-            if fragments.iter().any(|f| f.is_empty()) {
-                return Err("MR image has empty encapsulated PixelData fragment".to_string());
+            for (idx, frag) in fragments.iter().enumerate() {
+                if frag.is_empty() {
+                    return Err("MR image has empty encapsulated PixelData fragment".to_string());
+                }
+                if frag.len() % 2 != 0 {
+                    return Err(format!(
+                        "encapsulated MR image PixelData fragment {idx} has odd length {} (DICOM requires even item lengths)",
+                        frag.len()
+                    ));
+                }
             }
             if transfer_syntax_uid == Some(uids::RLE_LOSSLESS) {
                 if fragments.len() as u64 != frames {
@@ -1140,6 +1157,14 @@ pub(crate) fn validate_mr_pixel_data(
             }
             let offset_table = seq.offset_table();
             if !offset_table.is_empty() {
+                if object.element(tags::EXTENDED_OFFSET_TABLE).is_ok()
+                    || object.element(tags::EXTENDED_OFFSET_TABLE_LENGTHS).is_ok()
+                {
+                    return Err(
+                        "encapsulated MR image must have an empty Basic Offset Table when Extended Offset Table is present"
+                            .to_string(),
+                    );
+                }
                 if offset_table.len() as u64 != frames {
                     return Err(format!(
                         "encapsulated MR image Basic Offset Table has {} entries for {frames} declared frames",
@@ -1150,11 +1175,9 @@ pub(crate) fn validate_mr_pixel_data(
                 let mut cursor: u64 = 0;
                 for frag in fragments {
                     fragment_starts.push(cursor);
-                    let frag_len = frag.len() as u64;
-                    let padded_len = frag_len + (frag_len & 1);
                     cursor = cursor
                         .checked_add(8)
-                        .and_then(|v| v.checked_add(padded_len))
+                        .and_then(|v| v.checked_add(frag.len() as u64))
                         .ok_or_else(|| {
                             "encapsulated MR image PixelData fragment offsets overflow".to_string()
                         })?;
@@ -1199,13 +1222,19 @@ pub(crate) fn validate_mr_pixel_data(
     }
 }
 
-fn validate_native_pixel_bytes(
-    actual_bytes: u64,
+#[derive(Debug, Clone, Copy)]
+struct NativePixelLayout {
     rows: u64,
     cols: u64,
     samples: u64,
     frames: u64,
     bits_allocated: u64,
+}
+
+fn validate_native_pixel_bytes(
+    actual_bytes: u64,
+    vr: VR,
+    layout: NativePixelLayout,
     transfer_syntax_uid: Option<&str>,
 ) -> std::result::Result<(), String> {
     if let Some(ts) = transfer_syntax_uid {
@@ -1214,20 +1243,28 @@ fn validate_native_pixel_bytes(
                 "encapsulated transfer syntax '{ts}' requires encapsulated PixelData"
             ));
         }
+        if ts != uids::IMPLICIT_VR_LITTLE_ENDIAN && layout.bits_allocated > 8 && vr != VR::OW {
+            return Err(format!(
+                "Explicit VR {}-bit native PixelData must use VR OW (got {vr})",
+                layout.bits_allocated
+            ));
+        }
     }
     if actual_bytes == 0 {
         return Err("MR image has empty PixelData".to_string());
     }
-    let expected_bits = rows
-        .checked_mul(cols)
-        .and_then(|v| v.checked_mul(samples))
-        .and_then(|v| v.checked_mul(frames))
-        .and_then(|v| v.checked_mul(bits_allocated))
+    let expected_bits = layout
+        .rows
+        .checked_mul(layout.cols)
+        .and_then(|v| v.checked_mul(layout.samples))
+        .and_then(|v| v.checked_mul(layout.frames))
+        .and_then(|v| v.checked_mul(layout.bits_allocated))
         .ok_or_else(|| "MR image pixel dimensions overflow expected byte count".to_string())?;
     let expected_bytes = expected_bits.div_ceil(8);
     if actual_bytes < expected_bytes {
         return Err(format!(
-            "MR image has truncated native PixelData ({actual_bytes} bytes < {expected_bytes} bytes expected for {rows}x{cols}x{frames} @ {bits_allocated}-bit)"
+            "MR image has truncated native PixelData ({actual_bytes} bytes < {expected_bytes} bytes expected for {}x{}x{} @ {}-bit)",
+            layout.rows, layout.cols, layout.frames, layout.bits_allocated
         ));
     }
     Ok(())

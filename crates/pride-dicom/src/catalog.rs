@@ -325,7 +325,7 @@ fn extract_mr_frames(
         .transfer_syntax()
         .trim_end_matches(['\0', ' ']);
     let transfer_syntax_opt = (!transfer_syntax.is_empty()).then_some(transfer_syntax);
-    if let Err(reason) = validate_mr_pixel_data(inner, &sop_class_uid, transfer_syntax_opt) {
+    if let Err(reason) = validate_mr_pixel_data(path, inner, &sop_class_uid, transfer_syntax_opt) {
         return ExtractedFile::Malformed(reason);
     }
     let Some(sop_instance_uid) = dataset_sop else {
