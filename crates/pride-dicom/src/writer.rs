@@ -13,12 +13,17 @@ use pride_core::publish::derived_filename;
 use crate::catalog::{read_fixed_floats, read_trimmed_str};
 use crate::encode::{format_ds, label_window, QuantitativeRescale};
 use crate::grid::{dot, norm, NiftiVolume, PlaneGeometry};
-use crate::philips::update_philips_derived_metadata;
+use crate::philips::{
+    find_private_creator_block, update_philips_derived_metadata, PHILIPS_MR_GROUP,
+    PHILIPS_MR_IMAGING_DD_001,
+};
 use crate::{DicomError, Result, CLASSIC_MR_IMAGE_STORAGE, DICOM_UID_ROOT};
 
 const ORIENTATION_TOLERANCE: f64 = 1e-4;
 const PIXEL_SPACING_TOLERANCE_MM: f64 = 1e-3;
 const SLICE_SPACING_TOLERANCE_MM: f64 = 0.02;
+/// Retired DICOM `OtherPatientIDs` (`0010,1000`), still carried by legacy scanner exports.
+const OTHER_PATIENT_IDS_TAG: Tag = Tag(0x0010, 0x1000);
 
 /// Metadata describing one derived output series to write onto a reference Classic MR stack.
 #[derive(Debug, Clone)]
@@ -173,6 +178,22 @@ pub fn write_derived_classic_series(
             )
         }
     };
+
+    // Validate Philips private f32 scaling representability before creating output_dir or writing
+    // any files so extreme dynamic ranges like [-f32::MAX, f32::MAX] never emit infinite FL tags.
+    if slices.iter().any(|s| {
+        find_private_creator_block(&s.object, PHILIPS_MR_GROUP, PHILIPS_MR_IMAGING_DD_001).is_some()
+    }) {
+        let philips_scale = (1.0 / slope) as f32;
+        let philips_intercept = intercept as f32;
+        if !philips_scale.is_finite() || philips_scale <= 0.0 || !philips_intercept.is_finite() {
+            return Err(DicomError::Scaling {
+                reason: format!(
+                    "rescale (slope={slope}, intercept={intercept}) cannot be represented as finite f32 Philips private scaling"
+                ),
+            });
+        }
+    }
 
     fs::create_dir_all(output_dir).map_err(|source| DicomError::Io {
         action: "creating derived DICOM directory",
@@ -631,7 +652,7 @@ fn load_and_validate_stack(
     Ok((plane, loaded))
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 struct CodeItemIdentity {
     code_value: Option<String>,
     coding_scheme_designator: Option<String>,
@@ -640,14 +661,14 @@ struct CodeItemIdentity {
     urn_code_value: Option<String>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 struct HierarchicDesignatorIdentity {
     local_namespace_entity_id: Option<String>,
     universal_entity_id: Option<String>,
     universal_entity_id_type: Option<String>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 struct IssuerQualifiersIdentity {
     local_namespace_entity_id: Option<String>,
     universal_entity_id: Option<String>,
@@ -658,11 +679,22 @@ struct IssuerQualifiersIdentity {
     assigning_agency_or_department: Option<CodeItemIdentity>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+struct OtherPatientIdItem {
+    patient_id: Option<String>,
+    issuer_of_patient_id: Option<String>,
+    issuer_qualifiers: Option<IssuerQualifiersIdentity>,
+    type_of_patient_id: Option<String>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct PatientIdentity {
     patient_id: Option<String>,
     issuer_of_patient_id: Option<String>,
     issuer_qualifiers: Option<IssuerQualifiersIdentity>,
+    other_patient_ids: Vec<String>,
+    other_patient_ids_seq: Vec<OtherPatientIdItem>,
+    other_patient_names: Vec<String>,
     patient_name: Option<String>,
     patient_birth_date: Option<String>,
     patient_sex: Option<String>,
@@ -765,11 +797,71 @@ fn extract_issuer_qualifiers(object: &InMemDicomObject) -> Option<IssuerQualifie
     }
 }
 
+fn extract_other_patient_ids_seq(object: &InMemDicomObject) -> Vec<OtherPatientIdItem> {
+    let Ok(element) = object.element(tags::OTHER_PATIENT_I_DS_SEQUENCE) else {
+        return Vec::new();
+    };
+    let Some(items) = element.items() else {
+        return Vec::new();
+    };
+    let mut out: Vec<OtherPatientIdItem> = items
+        .iter()
+        .filter_map(|item| {
+            let entry = OtherPatientIdItem {
+                patient_id: read_trimmed_str(item, tags::PATIENT_ID),
+                issuer_of_patient_id: read_trimmed_str(item, tags::ISSUER_OF_PATIENT_ID),
+                issuer_qualifiers: extract_issuer_qualifiers(item),
+                type_of_patient_id: read_trimmed_str(item, tags::TYPE_OF_PATIENT_ID),
+            };
+            if entry.patient_id.is_none()
+                && entry.issuer_of_patient_id.is_none()
+                && entry.issuer_qualifiers.is_none()
+                && entry.type_of_patient_id.is_none()
+            {
+                None
+            } else {
+                Some(entry)
+            }
+        })
+        .collect();
+    out.sort();
+    out.dedup();
+    out
+}
+
+fn extract_multi_trimmed_str(object: &InMemDicomObject, tag: Tag) -> Vec<String> {
+    let Some(raw) = read_trimmed_str(object, tag) else {
+        return Vec::new();
+    };
+    let mut out: Vec<String> = raw
+        .split('\\')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .collect();
+    out.sort();
+    out.dedup();
+    out
+}
+
 fn extract_patient_identity(object: &InMemDicomObject) -> PatientIdentity {
+    let mut other_patient_names: Vec<String> = read_trimmed_str(object, tags::OTHER_PATIENT_NAMES)
+        .map(|raw| {
+            raw.split('\\')
+                .filter_map(normalize_person_name)
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_default();
+    other_patient_names.sort();
+    other_patient_names.dedup();
+
     PatientIdentity {
         patient_id: read_trimmed_str(object, tags::PATIENT_ID),
         issuer_of_patient_id: read_trimmed_str(object, tags::ISSUER_OF_PATIENT_ID),
         issuer_qualifiers: extract_issuer_qualifiers(object),
+        other_patient_ids: extract_multi_trimmed_str(object, OTHER_PATIENT_IDS_TAG),
+        other_patient_ids_seq: extract_other_patient_ids_seq(object),
+        other_patient_names,
         patient_name: read_trimmed_str(object, tags::PATIENT_NAME)
             .and_then(|raw| normalize_person_name(&raw)),
         patient_birth_date: read_trimmed_str(object, tags::PATIENT_BIRTH_DATE),
@@ -1171,5 +1263,78 @@ mod tests {
             write_derived_classic_series(&vol, &[s_p1, s_iss_b], &out_iss, 1, &mode).unwrap_err();
         assert!(err_iss.to_string().contains("conflicting patient identity"));
         assert!(!out_iss.exists());
+
+        // Blank primary IDs with conflicting OtherPatientIDsSequence items must also fail before writing.
+        let make_other_id_slice = |name: &str, z: f64, alt_id: &str| {
+            let p = make_patient_slice(name, z, "", "");
+            let mut obj = open_file(&p).unwrap();
+            obj.remove_element(tags::PATIENT_ID);
+            obj.remove_element(tags::ISSUER_OF_PATIENT_ID);
+            let mut item = InMemDicomObject::new_empty();
+            put_str(&mut item, tags::PATIENT_ID, VR::LO, alt_id);
+            put_str(&mut item, tags::ISSUER_OF_PATIENT_ID, VR::LO, "HOSP_A");
+            obj.put_element(DataElement::new(
+                tags::OTHER_PATIENT_I_DS_SEQUENCE,
+                VR::SQ,
+                DataSetSequence::from(vec![item]),
+            ));
+            obj.write_to_file(&p).unwrap();
+            p
+        };
+        let alt_1 = make_other_id_slice("alt1.dcm", 0.0, "ALT_1");
+        let alt_2 = make_other_id_slice("alt2.dcm", 3.0, "ALT_2");
+        let out_alt = temp.path().join("out_mixed_alt");
+        let err_alt =
+            write_derived_classic_series(&vol, &[alt_1, alt_2], &out_alt, 1, &mode).unwrap_err();
+        assert!(err_alt.to_string().contains("conflicting patient identity"));
+        assert!(!out_alt.exists());
+
+        // Quantitative range [-f32::MAX, f32::MAX] whose intercept overflows finite f32 must be
+        // rejected before writing infinite Philips private ScaleIntercept tags.
+        let philips_slice = make_patient_slice("philips_ext.dcm", 0.0, "P1", "HOSP_A");
+        {
+            let mut obj = open_file(&philips_slice).unwrap();
+            put_str(
+                &mut obj,
+                Tag(PHILIPS_MR_GROUP, 0x0010),
+                VR::LO,
+                PHILIPS_MR_IMAGING_DD_001,
+            );
+            obj.write_to_file(&philips_slice).unwrap();
+        }
+        let mut extreme_arr = Array3::from_elem((2, 2, 1), f32::MAX);
+        extreme_arr[[0, 0, 0]] = -f32::MAX;
+        let extreme_vol = NiftiVolume::from_array(
+            extreme_arr,
+            [
+                [-1.0, 0.0, 0.0, 0.0],
+                [0.0, -1.0, 0.0, 0.0],
+                [0.0, 0.0, 3.0, 0.0],
+                [0.0, 0.0, 0.0, 1.0],
+            ],
+        )
+        .unwrap();
+        let quant_mode = DerivedOutputMode::QuantitativeMap {
+            series_description: "Extreme".to_string(),
+            image_type: "DERIVED\\PRIMARY\\T2 MAP".to_string(),
+            derivation_description: "test".to_string(),
+            rescale_type: "ms".to_string(),
+            lut_label: "T2".to_string(),
+            lut_explanation: "T2".to_string(),
+            ucum_code: "ms".to_string(),
+            ucum_meaning: "millisecond".to_string(),
+            fixed_rescale: None,
+            window: None,
+        };
+        let out_extreme = temp.path().join("out_extreme_philips");
+        assert!(write_derived_classic_series(
+            &extreme_vol,
+            &[philips_slice],
+            &out_extreme,
+            1,
+            &quant_mode
+        )
+        .is_err());
+        assert!(!out_extreme.exists());
     }
 }

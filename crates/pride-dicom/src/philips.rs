@@ -905,10 +905,18 @@ pub fn update_philips_derived_metadata(
                 reason: format!("slope {slope} cannot be represented as Philips ScaleSlope"),
             });
         }
+        let philips_intercept = intercept as f32;
+        if !philips_intercept.is_finite() {
+            return Err(DicomError::Scaling {
+                reason: format!(
+                    "intercept {intercept} overflows finite IEEE f32 Philips ScaleIntercept"
+                ),
+            });
+        }
         object.put_element(DataElement::new(
             private_tag(PHILIPS_MR_GROUP, block, PHILIPS_MR_SCALE_INTERCEPT),
             VR::FL,
-            PrimitiveValue::from(intercept as f32),
+            PrimitiveValue::from(philips_intercept),
         ));
         object.put_element(DataElement::new(
             private_tag(PHILIPS_MR_GROUP, block, PHILIPS_MR_SCALE_SLOPE),

@@ -26,70 +26,113 @@ fn open_log_no_symlink(log_path: &Path) -> Result<File> {
         }
     }
 
-    let lstat = fs::symlink_metadata(&cleaned).map_err(|source| PrideError::Io {
-        action: "inspecting existing child log",
-        path: cleaned.clone(),
-        source,
-    })?;
-    if lstat.file_type().is_symlink() || !lstat.is_file() {
-        return Err(PrideError::Io {
-            action: "refusing to follow symlink or non-regular file for child log",
-            path: cleaned,
-            source: std::io::Error::new(
-                std::io::ErrorKind::PermissionDenied,
-                "child log path must be a regular file, not a symbolic link",
-            ),
-        });
-    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
 
-    // Open WITHOUT `.truncate(true)` first, verify inode/device identity against `lstat`, and only
-    // then truncate via `set_len(0)` so a racing symlink swap can never truncate a victim file.
-    let file = OpenOptions::new()
-        .write(true)
-        .open(&cleaned)
-        .map_err(|source| PrideError::Io {
-            action: "opening existing child log",
+        const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0000_0400;
+
+        // Open WITHOUT following reparse points (symlinks/junctions) and WITHOUT truncating,
+        // validate handle attributes via GetFileInformationByHandle, then truncate atomically.
+        let file = OpenOptions::new()
+            .write(true)
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+            .open(&cleaned)
+            .map_err(|source| PrideError::Io {
+                action: "opening existing child log without following reparse points",
+                path: cleaned.clone(),
+                source,
+            })?;
+        let fstat = file.metadata().map_err(|source| PrideError::Io {
+            action: "verifying opened child log attributes",
             path: cleaned.clone(),
             source,
         })?;
-    let fstat = file.metadata().map_err(|source| PrideError::Io {
-        action: "verifying opened child log identity",
-        path: cleaned.clone(),
-        source,
-    })?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt;
-        if fstat.dev() != lstat.dev() || fstat.ino() != lstat.ino() || !fstat.is_file() {
+        if (fstat.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0 || !fstat.is_file() {
             return Err(PrideError::Io {
-                action: "refusing child log whose path changed during open",
+                action: "refusing to follow symlink or reparse point for child log",
                 path: cleaned,
                 source: std::io::Error::new(
                     std::io::ErrorKind::PermissionDenied,
-                    "child log file identity changed between lstat and open",
+                    "child log path must be a regular file, not a reparse point",
                 ),
             });
         }
+        file.set_len(0).map_err(|source| PrideError::Io {
+            action: "truncating child log",
+            path: cleaned,
+            source,
+        })?;
+        Ok(file)
     }
-    #[cfg(not(unix))]
+    #[cfg(not(windows))]
     {
-        if !fstat.is_file() {
+        let lstat = fs::symlink_metadata(&cleaned).map_err(|source| PrideError::Io {
+            action: "inspecting existing child log",
+            path: cleaned.clone(),
+            source,
+        })?;
+        if lstat.file_type().is_symlink() || !lstat.is_file() {
             return Err(PrideError::Io {
-                action: "refusing non-regular child log",
+                action: "refusing to follow symlink or non-regular file for child log",
                 path: cleaned,
                 source: std::io::Error::new(
                     std::io::ErrorKind::PermissionDenied,
-                    "child log path is not a regular file",
+                    "child log path must be a regular file, not a symbolic link",
                 ),
             });
         }
+
+        // Open WITHOUT `.truncate(true)` first, verify inode/device identity against `lstat`, and
+        // only then truncate via `set_len(0)` so a racing symlink swap can never truncate a victim.
+        let file = OpenOptions::new()
+            .write(true)
+            .open(&cleaned)
+            .map_err(|source| PrideError::Io {
+                action: "opening existing child log",
+                path: cleaned.clone(),
+                source,
+            })?;
+        let fstat = file.metadata().map_err(|source| PrideError::Io {
+            action: "verifying opened child log identity",
+            path: cleaned.clone(),
+            source,
+        })?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            if fstat.dev() != lstat.dev() || fstat.ino() != lstat.ino() || !fstat.is_file() {
+                return Err(PrideError::Io {
+                    action: "refusing child log whose path changed during open",
+                    path: cleaned,
+                    source: std::io::Error::new(
+                        std::io::ErrorKind::PermissionDenied,
+                        "child log file identity changed between lstat and open",
+                    ),
+                });
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            if !fstat.is_file() {
+                return Err(PrideError::Io {
+                    action: "refusing non-regular child log",
+                    path: cleaned,
+                    source: std::io::Error::new(
+                        std::io::ErrorKind::PermissionDenied,
+                        "child log path is not a regular file",
+                    ),
+                });
+            }
+        }
+        file.set_len(0).map_err(|source| PrideError::Io {
+            action: "truncating child log",
+            path: cleaned,
+            source,
+        })?;
+        Ok(file)
     }
-    file.set_len(0).map_err(|source| PrideError::Io {
-        action: "truncating child log",
-        path: cleaned,
-        source,
-    })?;
-    Ok(file)
 }
 
 /// Execute `program` with `args` using direct argument-vector spawning (never a shell),

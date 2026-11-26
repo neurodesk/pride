@@ -451,12 +451,47 @@ fn run_self_check(
             };
             // On Windows, open_confined_file holds FILE_SHARE_READ only, preventing concurrent
             // modification, rename, or deletion while cmd_file remains open during execution.
-            run_captured(&cmd_path, &manifest.self_check.args, &resolved_log)
-                .with_context(|| format!("running preflight self-check {}", cmd_path.display()))?;
+            let run_result = run_captured(&cmd_path, &manifest.self_check.args, &resolved_log);
             drop(cmd_file);
+            match run_result {
+                Ok(()) => {}
+                Err(err) if log_path.is_none() => {
+                    return Err(enrich_private_log_error(err, &resolved_log)).with_context(|| {
+                        format!("running preflight self-check {}", cmd_path.display())
+                    });
+                }
+                Err(err) => {
+                    return Err(err).with_context(|| {
+                        format!("running preflight self-check {}", cmd_path.display())
+                    });
+                }
+            }
         }
     }
     Ok(())
+}
+
+fn enrich_private_log_error(
+    err: pride_core::PrideError,
+    private_log_path: &Path,
+) -> pride_core::PrideError {
+    match err {
+        pride_core::PrideError::ProcessFailed { program, detail } => {
+            let captured = fs::read_to_string(private_log_path).unwrap_or_default();
+            let trimmed = captured.trim();
+            let full_detail = if trimmed.is_empty() {
+                detail
+            } else {
+                let snippet: String = trimmed.chars().take(1024).collect();
+                format!("{detail}; output: {snippet}")
+            };
+            pride_core::PrideError::ProcessFailed {
+                program,
+                detail: full_detail,
+            }
+        }
+        other => other,
+    }
 }
 
 #[cfg(unix)]
@@ -470,11 +505,43 @@ fn current_unix_uid() -> std::io::Result<u32> {
     Ok(probe.as_file().metadata()?.uid())
 }
 
+/// Known immutable or sticky top-level system directories that appear under the unmapped
+/// overflow UID (`65534`) inside a rootless Linux user namespace. Any arbitrary subdirectory
+/// underneath these paths owned by an unmapped UID is NOT trusted because another host user
+/// could control that directory.
+#[cfg(unix)]
+const ROOTLESS_SYSTEM_ANCESTOR_PATHS: &[&str] = &[
+    "/",
+    "/tmp",
+    "/var",
+    "/var/tmp",
+    "/home",
+    "/run",
+    "/private",
+    "/private/tmp",
+    "/private/var",
+    "/storage",
+    "/storage/home",
+];
+
+#[cfg(unix)]
+fn is_trusted_ancestor_owner(ancestor: &Path, uid: u32, root_uid: u32, owner_uid: u32) -> bool {
+    if uid == 0 || uid == owner_uid {
+        return true;
+    }
+    // In a rootless Linux user namespace, host root and other unmapped host users share the same
+    // overflow UID (`root_uid`, typically 65534). Only accept `root_uid` on known top-level
+    // system mount prefixes, never on arbitrary user-controlled subdirectories.
+    uid == root_uid
+        && ancestor
+            .to_str()
+            .is_some_and(|s| ROOTLESS_SYSTEM_ANCESTOR_PATHS.contains(&s))
+}
+
 /// Return `Ok(canonical_parent)` if `parent` and every ancestor directory up to `/` are owned
-/// by root (`uid == 0`), the root mount's UID (supporting rootless Linux user namespaces where
-/// unmapped host root appears as `65534`), or `owner_uid`, and protect their directory entries
-/// against untrusted `rename(2)` / `unlink(2)` (either not group/world-writable
-/// `(mode & 0o022) == 0`, or sticky `(mode & 0o1000) != 0`).
+/// by a trusted owner (`uid == 0`, `owner_uid`, or in a rootless user namespace `root_uid` on
+/// known top-level system mount prefixes only) and protect their directory entries against
+/// untrusted `rename(2)` / `unlink(2)` (either `(mode & 0o022) == 0` or sticky `(mode & 0o1000) != 0`).
 #[cfg(unix)]
 fn trusted_unix_staging_parent(
     parent: &Path,
@@ -514,10 +581,9 @@ fn trusted_unix_staging_parent(
         }
         let uid = meta.uid();
         let mode = meta.permissions().mode();
-        let owner_ok = uid == 0 || uid == root_uid || uid == owner_uid;
-        if !owner_ok {
+        if !is_trusted_ancestor_owner(ancestor, uid, root_uid, owner_uid) {
             return Err(format!(
-                "ancestor {} is owned by untrusted UID {uid} (expected 0, root UID {root_uid}, or caller UID {owner_uid})",
+                "ancestor {} is owned by untrusted UID {uid} (caller UID {owner_uid})",
                 ancestor.display()
             ));
         }
@@ -609,7 +675,22 @@ where
                 source,
             },
         )?;
-        let immutable_copy = exec_dir.path().join(exec_name);
+        // Place the staged executable in its own `bin/` subdirectory so its basename can never
+        // collide with the private default `self-check.log` file.
+        let bin_dir = exec_dir.path().join("bin");
+        fs::create_dir(&bin_dir).map_err(|source| pride_core::PrideError::Io {
+            action: "creating private 0700 self-check bin directory",
+            path: bin_dir.clone(),
+            source,
+        })?;
+        fs::set_permissions(&bin_dir, fs::Permissions::from_mode(0o700)).map_err(|source| {
+            pride_core::PrideError::Io {
+                action: "enforcing 0700 permissions on self-check bin directory",
+                path: bin_dir.clone(),
+                source,
+            }
+        })?;
+        let immutable_copy = bin_dir.join(exec_name);
         {
             let mut out = fs::OpenOptions::new()
                 .write(true)
@@ -650,21 +731,8 @@ where
             {
                 last_pre_exec_err = Some(pride_core::PrideError::ProcessStart { program, source });
             }
-            Err(pride_core::PrideError::ProcessFailed { program, detail })
-                if explicit_log.is_none() =>
-            {
-                let captured = fs::read_to_string(&private_log_path).unwrap_or_default();
-                let trimmed = captured.trim();
-                let full_detail = if trimmed.is_empty() {
-                    detail
-                } else {
-                    let snippet: String = trimmed.chars().take(1024).collect();
-                    format!("{detail}; output: {snippet}")
-                };
-                return Err(pride_core::PrideError::ProcessFailed {
-                    program,
-                    detail: full_detail,
-                });
+            Err(err) if explicit_log.is_none() => {
+                return Err(enrich_private_log_error(err, &private_log_path));
             }
             Err(err) => return Err(err),
         }
@@ -929,5 +997,68 @@ mod tests {
             fs::read_to_string(&log_path).unwrap(),
             "first child failed with code 17\n"
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rootless_overflow_uid_is_trusted_only_for_system_prefixes_and_basename_never_collides() {
+        // Overflow UID 65534 is accepted on `/` and `/tmp` when `/` reports 65534,
+        // but MUST be rejected on arbitrary subdirectories like `/tmp/other_host_user`.
+        assert!(is_trusted_ancestor_owner(
+            Path::new("/"),
+            65534,
+            65534,
+            1000
+        ));
+        assert!(is_trusted_ancestor_owner(
+            Path::new("/tmp"),
+            65534,
+            65534,
+            1000
+        ));
+        assert!(!is_trusted_ancestor_owner(
+            Path::new("/tmp/other_host_user"),
+            65534,
+            65534,
+            1000
+        ));
+        assert!(is_trusted_ancestor_owner(
+            Path::new("/tmp/my_dir"),
+            1000,
+            65534,
+            1000
+        ));
+
+        // An executable named `self-check.log` must never collide with the default private log.
+        let temp = tempfile::tempdir().unwrap();
+        let bundle = temp.path().join("bundle");
+        fs::create_dir_all(bundle.join("bin")).unwrap();
+        let bin_path = bundle.join("bin/self-check.log");
+        fs::copy("/bin/true", &bin_path).unwrap();
+        let sha = pride_core::manifest::sha256_file(&bin_path).unwrap();
+        let manifest_path = bundle.join("app.toml");
+        fs::write(
+            &manifest_path,
+            format!(
+                "id = \"test\"\n\
+                 version = \"0.1.0\"\n\
+                 runtime_tier = \"native-cli\"\n\
+                 [pride]\n\
+                 package_name = \"Test\"\n\
+                 install_dir = \"inlineTest\"\n\
+                 entrypoint = \"pride-launch.pl\"\n\
+                 work_dir_name = \"test-work\"\n\
+                 [inputs]\n\
+                 min_series = 1\n\
+                 max_series = 1\n\
+                 [self_check]\n\
+                 command = \"bin/self-check.log\"\n\
+                 command_sha256 = \"{sha}\"\n\
+                 min_free_ram_mib = 1\n"
+            ),
+        )
+        .unwrap();
+        let manifest = AppManifest::load(&manifest_path).unwrap();
+        run_self_check(&manifest, &bundle, None).unwrap();
     }
 }
