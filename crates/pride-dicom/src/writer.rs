@@ -1128,6 +1128,118 @@ pub(crate) fn validate_mr_pixel_data(
             "Enhanced MR image requires BitsAllocated=8 or 16 (got {bits_allocated})"
         ));
     }
+    let bits_stored = if object.element(tags::BITS_STORED).is_ok() {
+        let bs = read_single_positive_u64(object, tags::BITS_STORED, "BitsStored", VR::US)?;
+        if bs > bits_allocated {
+            return Err(format!(
+                "MR image BitsStored ({bs}) exceeds BitsAllocated ({bits_allocated})"
+            ));
+        }
+        Some(bs)
+    } else {
+        None
+    };
+    if let Ok(high_bit_elem) = object.element(tags::HIGH_BIT) {
+        if high_bit_elem.vr() != VR::US {
+            return Err(format!(
+                "MR image HighBit has invalid VR {} (expected US)",
+                high_bit_elem.vr()
+            ));
+        }
+        let high_bit = match high_bit_elem.value() {
+            DicomValue::Primitive(PrimitiveValue::U16(values)) => match values.as_slice() {
+                [only] => u64::from(*only),
+                _ => {
+                    return Err(format!(
+                        "MR image HighBit must be single-valued (got {} values)",
+                        values.len()
+                    ));
+                }
+            },
+            _ => return Err("MR image HighBit has unsupported value encoding".to_string()),
+        };
+        if high_bit >= bits_allocated {
+            return Err(format!(
+                "MR image HighBit ({high_bit}) must be less than BitsAllocated ({bits_allocated})"
+            ));
+        }
+        if let Some(bs) = bits_stored {
+            if high_bit != bs - 1 {
+                return Err(format!(
+                    "MR image HighBit ({high_bit}) must equal BitsStored - 1 ({})",
+                    bs - 1
+                ));
+            }
+        }
+    }
+    if let Ok(pr_elem) = object.element(tags::PIXEL_REPRESENTATION) {
+        if pr_elem.vr() != VR::US {
+            return Err(format!(
+                "MR image PixelRepresentation has invalid VR {} (expected US)",
+                pr_elem.vr()
+            ));
+        }
+        let pr = match pr_elem.value() {
+            DicomValue::Primitive(PrimitiveValue::U16(values)) => match values.as_slice() {
+                [only] => *only,
+                _ => {
+                    return Err(format!(
+                        "MR image PixelRepresentation must be single-valued (got {} values)",
+                        values.len()
+                    ));
+                }
+            },
+            _ => {
+                return Err(
+                    "MR image PixelRepresentation has unsupported value encoding".to_string(),
+                );
+            }
+        };
+        if pr > 1 {
+            return Err(format!(
+                "MR image PixelRepresentation must be 0 or 1 (got {pr})"
+            ));
+        }
+    }
+    if let Ok(pi_elem) = object.element(tags::PHOTOMETRIC_INTERPRETATION) {
+        if pi_elem.vr() != VR::CS {
+            return Err(format!(
+                "MR image PhotometricInterpretation has invalid VR {} (expected CS)",
+                pi_elem.vr()
+            ));
+        }
+        let pi = match pi_elem.value() {
+            DicomValue::Primitive(PrimitiveValue::Str(s)) => s.trim_matches(['\0', ' ']),
+            DicomValue::Primitive(PrimitiveValue::Strs(values)) => match values.as_slice() {
+                [only] => only.trim_matches(['\0', ' ']),
+                _ => {
+                    return Err(format!(
+                        "MR image PhotometricInterpretation must be single-valued (got {} values)",
+                        values.len()
+                    ));
+                }
+            },
+            _ => {
+                return Err(
+                    "MR image PhotometricInterpretation has unsupported value encoding".to_string(),
+                );
+            }
+        };
+        if !matches!(pi, "MONOCHROME1" | "MONOCHROME2") {
+            return Err(format!(
+                "MR image with SamplesPerPixel=1 requires PhotometricInterpretation MONOCHROME1 or MONOCHROME2 (got '{pi}')"
+            ));
+        }
+        if let Some(lut_shape) = read_trimmed_str(object, tags::PRESENTATION_LUT_SHAPE) {
+            if (pi == "MONOCHROME2" && lut_shape == "INVERSE")
+                || (pi == "MONOCHROME1" && lut_shape == "IDENTITY")
+            {
+                return Err(format!(
+                    "MR image PresentationLUTShape '{lut_shape}' conflicts with PhotometricInterpretation '{pi}'"
+                ));
+            }
+        }
+    }
     let frames = if sop_class_uid == ENHANCED_MR_IMAGE_STORAGE
         || object.element(tags::NUMBER_OF_FRAMES).is_ok()
     {
@@ -1327,13 +1439,21 @@ pub(crate) fn validate_mr_pixel_data(
                         vals.into_iter()
                             .try_fold(0_u64, |acc, v| acc.checked_add(v))
                     });
-                let matches_total = total_len == frag_sum
-                    || total_len.saturating_add(1) == frag_sum
-                    || eot_lengths_sum.is_some_and(|sum| total_len == sum);
-                if !matches_total {
-                    return Err(format!(
-                        "encapsulated MR image EncapsulatedPixelDataValueTotalLength ({total_len}) does not match encapsulated fragment byte length ({frag_sum})"
-                    ));
+                if let Some(eot_sum) = eot_lengths_sum {
+                    if total_len != eot_sum {
+                        return Err(format!(
+                            "encapsulated MR image EncapsulatedPixelDataValueTotalLength ({total_len}) does not match ExtendedOffsetTableLengths sum ({eot_sum})"
+                        ));
+                    }
+                } else {
+                    let matches_total = total_len == frag_sum
+                        || (total_len.saturating_add(1) == frag_sum
+                            && fragments.last().and_then(|f| f.last().copied()) == Some(0));
+                    if !matches_total {
+                        return Err(format!(
+                            "encapsulated MR image EncapsulatedPixelDataValueTotalLength ({total_len}) does not match encapsulated fragment byte length ({frag_sum})"
+                        ));
+                    }
                 }
             }
             Ok(())
@@ -1647,6 +1767,28 @@ mod tests {
                 VR::UV,
                 PrimitiveValue::from(72_u64),
             ));
+            put_str(&mut obj, tags::PRESENTATION_LUT_SHAPE, VR::CS, "IDENTITY");
+            obj.put_element(DataElement::new(
+                Tag(0x6000, 0x0010),
+                VR::US,
+                PrimitiveValue::from(2_u16),
+            ));
+            obj.put_element(DataElement::new(
+                Tag(0x6000, 0x0011),
+                VR::US,
+                PrimitiveValue::from(2_u16),
+            ));
+            obj.put_element(DataElement::new(Tag(0x6000, 0x0040), VR::CS, "G"));
+            obj.put_element(DataElement::new(
+                Tag(0x6000, 0x0050),
+                VR::SS,
+                PrimitiveValue::I16(vec![1_i16, 1_i16].into()),
+            ));
+            obj.put_element(DataElement::new(
+                Tag(0x6000, 0x3000),
+                VR::OB,
+                PrimitiveValue::U8(vec![0xFF_u8, 0x00_u8].into()),
+            ));
             put_str(&mut obj, tags::PIXEL_SPACING, VR::DS, "1\\1");
             put_str(
                 &mut obj,
@@ -1738,6 +1880,11 @@ mod tests {
             .is_err());
         assert!(first.element(tags::FLOAT_PIXEL_DATA).is_err());
         assert!(first.element(tags::DOUBLE_FLOAT_PIXEL_DATA).is_err());
+        assert!(first.element(tags::PIXEL_DATA_PROVIDER_URL).is_err());
+        assert!(first.element(tags::PRESENTATION_LUT_SHAPE).is_err());
+        assert!(first.element(Tag(0x6000, 0x0010)).is_err());
+        assert!(first.element(Tag(0x6000, 0x0050)).is_err());
+        assert!(first.element(Tag(0x6000, 0x3000)).is_err());
 
         let pixels = first
             .element(tags::PIXEL_DATA)
