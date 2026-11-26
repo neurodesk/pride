@@ -72,24 +72,33 @@ impl QuantitativeRescale {
         let max_f64 = f64::from(max);
 
         let raw_slope = if max_f64 == min_f64 {
-            1.0
+            // For constant volumes (including large magnitudes like 2.68e16 where ULP(min) > 1.0),
+            // choose a slope large enough that `min - slope < min` in both f64 and 16-char DICOM DS.
+            (min_f64.abs() * 1e-9).max(1.0)
         } else {
-            (max_f64 - min_f64) / QUANTITATIVE_STORED_SPAN
+            ((max_f64 - min_f64) / QUANTITATIVE_STORED_SPAN).max(min_f64.abs() * 1e-12)
         };
-        let ds_slope = ds_at_or_above(raw_slope)?;
-        // Shift intercept so stored value 1 maps to <= min_f64 and stored value 65535 maps to >= max_f64.
-        let target_intercept = min_f64 - ds_slope;
-        let ds_intercept = ds_at_or_below(target_intercept)?;
-        let final_slope = if f64::from(u16::MAX) * ds_slope + ds_intercept < max_f64 {
-            ds_at_or_above((max_f64 - ds_intercept) / f64::from(u16::MAX))?
-        } else {
-            ds_slope
-        };
+        let mut ds_slope = ds_at_or_above(raw_slope)?;
+        let mut ds_intercept = ds_at_or_below(min_f64 - ds_slope)?;
+        for _ in 0..4 {
+            if f64::from(u16::MAX) * ds_slope + ds_intercept < max_f64 {
+                ds_slope = ds_at_or_above((max_f64 - ds_intercept) / f64::from(u16::MAX))?;
+            }
+            if ds_slope + ds_intercept > min_f64 {
+                ds_intercept = ds_at_or_below(min_f64 - ds_slope)?;
+            } else if f64::from(u16::MAX) * ds_slope + ds_intercept >= max_f64 {
+                break;
+            }
+        }
 
-        Ok(Self {
-            slope: final_slope,
+        let scale = Self {
+            slope: ds_slope,
             intercept: ds_intercept,
-        })
+        };
+        // Guarantee both finite extrema encode cleanly onto 1..=65535.
+        scale.encode(Some(min))?;
+        scale.encode(Some(max))?;
+        Ok(scale)
     }
 
     /// Encode one optional physical float value into a stored `u16` pixel (`0` = invalid/missing,
@@ -338,5 +347,15 @@ mod tests {
         let hi = tiny.encode(Some(2e-9_f32)).unwrap();
         assert_eq!(lo, 1);
         assert_eq!(hi, u16::MAX);
+
+        // Large-magnitude constant volumes (where 1.0 < ULP(min) in f64) must still encode cleanly.
+        for constant in [0.0_f32, 2.684_354_6e16_f32, -2.684_354_6e16_f32, f32::MAX] {
+            let const_scale = QuantitativeRescale::dynamic_from_finite([constant]).unwrap();
+            let stored = const_scale.encode(Some(constant)).unwrap();
+            assert!(stored >= 1, "constant {constant} must not map to SV=0");
+        }
+        let full_span = QuantitativeRescale::dynamic_from_finite([0.0_f32, f32::MAX]).unwrap();
+        assert!(full_span.encode(Some(0.0_f32)).unwrap() >= 1);
+        assert!(full_span.encode(Some(f32::MAX)).unwrap() >= 1);
     }
 }

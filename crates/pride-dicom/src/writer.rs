@@ -368,6 +368,7 @@ fn load_and_validate_stack(
     let mut expected_series: Option<String> = None;
     let mut expected_study: Option<String> = None;
     let mut expected_for: Option<String> = None;
+    let mut expected_patient: Option<PatientIdentity> = None;
 
     for path in paths {
         let raw_meta = read_raw_part10_meta(path)?.ok_or_else(|| DicomError::InvalidAttribute {
@@ -478,6 +479,22 @@ fn load_and_validate_stack(
                 });
             }
             None => expected_for = Some(for_uid),
+            _ => {}
+        }
+        let patient_identity = extract_patient_identity(inner);
+        match &expected_patient {
+            Some(prev) if prev != &patient_identity => {
+                return Err(DicomError::InvalidGeometry {
+                    reason: format!(
+                        "conflicting patient identity within reference stack ({:?}/{:?} vs {:?}/{:?})",
+                        prev.patient_id,
+                        prev.issuer_of_patient_id,
+                        patient_identity.patient_id,
+                        patient_identity.issuer_of_patient_id
+                    ),
+                });
+            }
+            None => expected_patient = Some(patient_identity),
             _ => {}
         }
 
@@ -612,6 +629,152 @@ fn load_and_validate_stack(
         reason: "no valid slices".to_string(),
     })?;
     Ok((plane, loaded))
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct CodeItemIdentity {
+    code_value: Option<String>,
+    coding_scheme_designator: Option<String>,
+    coding_scheme_version: Option<String>,
+    long_code_value: Option<String>,
+    urn_code_value: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct HierarchicDesignatorIdentity {
+    local_namespace_entity_id: Option<String>,
+    universal_entity_id: Option<String>,
+    universal_entity_id_type: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct IssuerQualifiersIdentity {
+    local_namespace_entity_id: Option<String>,
+    universal_entity_id: Option<String>,
+    universal_entity_id_type: Option<String>,
+    identifier_type_code: Option<String>,
+    assigning_facility: Option<HierarchicDesignatorIdentity>,
+    assigning_jurisdiction: Option<CodeItemIdentity>,
+    assigning_agency_or_department: Option<CodeItemIdentity>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct PatientIdentity {
+    patient_id: Option<String>,
+    issuer_of_patient_id: Option<String>,
+    issuer_qualifiers: Option<IssuerQualifiersIdentity>,
+    patient_name: Option<String>,
+    patient_birth_date: Option<String>,
+    patient_sex: Option<String>,
+}
+
+fn normalize_person_name(raw: &str) -> Option<String> {
+    let mut groups: Vec<String> = raw
+        .split('=')
+        .map(|group| {
+            let mut comps: Vec<&str> = group.split('^').map(str::trim).collect();
+            while comps.last().is_some_and(|c| c.is_empty()) {
+                comps.pop();
+            }
+            comps.join("^")
+        })
+        .collect();
+    while groups.last().is_some_and(|g| g.is_empty()) {
+        groups.pop();
+    }
+    if groups.is_empty() {
+        None
+    } else {
+        Some(groups.join("="))
+    }
+}
+
+fn extract_code_item_identity(object: &InMemDicomObject, seq_tag: Tag) -> Option<CodeItemIdentity> {
+    let item = object.element(seq_tag).ok()?.items()?.first()?;
+    let id = CodeItemIdentity {
+        code_value: read_trimmed_str(item, tags::CODE_VALUE),
+        coding_scheme_designator: read_trimmed_str(item, tags::CODING_SCHEME_DESIGNATOR),
+        coding_scheme_version: read_trimmed_str(item, tags::CODING_SCHEME_VERSION),
+        long_code_value: read_trimmed_str(item, tags::LONG_CODE_VALUE),
+        urn_code_value: read_trimmed_str(item, tags::URN_CODE_VALUE),
+    };
+    if id.code_value.is_none()
+        && id.coding_scheme_designator.is_none()
+        && id.coding_scheme_version.is_none()
+        && id.long_code_value.is_none()
+        && id.urn_code_value.is_none()
+    {
+        None
+    } else {
+        Some(id)
+    }
+}
+
+fn extract_hierarchic_designator(
+    object: &InMemDicomObject,
+    seq_tag: Tag,
+) -> Option<HierarchicDesignatorIdentity> {
+    let item = object.element(seq_tag).ok()?.items()?.first()?;
+    let id = HierarchicDesignatorIdentity {
+        local_namespace_entity_id: read_trimmed_str(item, tags::LOCAL_NAMESPACE_ENTITY_ID),
+        universal_entity_id: read_trimmed_str(item, tags::UNIVERSAL_ENTITY_ID),
+        universal_entity_id_type: read_trimmed_str(item, tags::UNIVERSAL_ENTITY_ID_TYPE),
+    };
+    if id.local_namespace_entity_id.is_none()
+        && id.universal_entity_id.is_none()
+        && id.universal_entity_id_type.is_none()
+    {
+        None
+    } else {
+        Some(id)
+    }
+}
+
+fn extract_issuer_qualifiers(object: &InMemDicomObject) -> Option<IssuerQualifiersIdentity> {
+    let item = object
+        .element(tags::ISSUER_OF_PATIENT_ID_QUALIFIERS_SEQUENCE)
+        .ok()?
+        .items()?
+        .first()?;
+    let id = IssuerQualifiersIdentity {
+        local_namespace_entity_id: read_trimmed_str(item, tags::LOCAL_NAMESPACE_ENTITY_ID),
+        universal_entity_id: read_trimmed_str(item, tags::UNIVERSAL_ENTITY_ID),
+        universal_entity_id_type: read_trimmed_str(item, tags::UNIVERSAL_ENTITY_ID_TYPE),
+        identifier_type_code: read_trimmed_str(item, tags::IDENTIFIER_TYPE_CODE),
+        assigning_facility: extract_hierarchic_designator(item, tags::ASSIGNING_FACILITY_SEQUENCE),
+        assigning_jurisdiction: extract_code_item_identity(
+            item,
+            tags::ASSIGNING_JURISDICTION_CODE_SEQUENCE,
+        ),
+        assigning_agency_or_department: extract_code_item_identity(
+            item,
+            tags::ASSIGNING_AGENCY_OR_DEPARTMENT_CODE_SEQUENCE,
+        ),
+    };
+    if id.local_namespace_entity_id.is_none()
+        && id.universal_entity_id.is_none()
+        && id.universal_entity_id_type.is_none()
+        && id.identifier_type_code.is_none()
+        && id.assigning_facility.is_none()
+        && id.assigning_jurisdiction.is_none()
+        && id.assigning_agency_or_department.is_none()
+    {
+        None
+    } else {
+        Some(id)
+    }
+}
+
+fn extract_patient_identity(object: &InMemDicomObject) -> PatientIdentity {
+    PatientIdentity {
+        patient_id: read_trimmed_str(object, tags::PATIENT_ID),
+        issuer_of_patient_id: read_trimmed_str(object, tags::ISSUER_OF_PATIENT_ID),
+        issuer_qualifiers: extract_issuer_qualifiers(object),
+        patient_name: read_trimmed_str(object, tags::PATIENT_NAME)
+            .and_then(|raw| normalize_person_name(&raw)),
+        patient_birth_date: read_trimmed_str(object, tags::PATIENT_BIRTH_DATE),
+        patient_sex: read_trimmed_str(object, tags::PATIENT_SEX),
+    }
 }
 
 fn read_raw_part10_meta(path: &Path) -> Result<Option<FileMetaTable>> {
@@ -919,5 +1082,94 @@ mod tests {
         );
         assert!(!collide_dir.join(derived_filename(1, 1)).exists());
         assert_eq!(fs::read(&pre_existing).unwrap(), b"other-writer");
+    }
+
+    #[test]
+    fn rejects_conflicting_patient_id_or_issuer_within_reference_stack() {
+        let temp = tempfile::tempdir().unwrap();
+        let study_uid = new_uid();
+        let series_uid = new_uid();
+        let for_uid = new_uid();
+        let make_patient_slice = |name: &str, z: f64, pid: &str, issuer: &str| {
+            let sop = new_uid();
+            let mut obj = InMemDicomObject::new_empty();
+            put_str(
+                &mut obj,
+                tags::SOP_CLASS_UID,
+                VR::UI,
+                CLASSIC_MR_IMAGE_STORAGE,
+            );
+            put_str(&mut obj, tags::SOP_INSTANCE_UID, VR::UI, &sop);
+            put_str(&mut obj, tags::SERIES_INSTANCE_UID, VR::UI, &series_uid);
+            put_str(&mut obj, tags::STUDY_INSTANCE_UID, VR::UI, &study_uid);
+            put_str(&mut obj, tags::FRAME_OF_REFERENCE_UID, VR::UI, &for_uid);
+            put_str(&mut obj, tags::PATIENT_ID, VR::LO, pid);
+            put_str(&mut obj, tags::ISSUER_OF_PATIENT_ID, VR::LO, issuer);
+            put_str(&mut obj, tags::PATIENT_NAME, VR::PN, "DOE^JANE");
+            put_u16(&mut obj, tags::ROWS, 2);
+            put_u16(&mut obj, tags::COLUMNS, 2);
+            put_str(&mut obj, tags::PIXEL_SPACING, VR::DS, "1\\1");
+            put_str(
+                &mut obj,
+                tags::IMAGE_ORIENTATION_PATIENT,
+                VR::DS,
+                "1\\0\\0\\0\\1\\0",
+            );
+            put_str(
+                &mut obj,
+                tags::IMAGE_POSITION_PATIENT,
+                VR::DS,
+                format!("0\\0\\{z}"),
+            );
+            obj.put_element(DataElement::new(
+                tags::PIXEL_DATA,
+                VR::OW,
+                PrimitiveValue::U16(vec![100_u16; 4].into()),
+            ));
+            let path = temp.path().join(name);
+            obj.with_meta(
+                FileMetaTableBuilder::new()
+                    .transfer_syntax(uids::EXPLICIT_VR_LITTLE_ENDIAN)
+                    .media_storage_sop_class_uid(CLASSIC_MR_IMAGE_STORAGE)
+                    .media_storage_sop_instance_uid(&sop),
+            )
+            .unwrap()
+            .write_to_file(&path)
+            .unwrap();
+            path
+        };
+
+        let vol = NiftiVolume::from_array(
+            Array3::from_elem((2, 2, 2), 1.0_f32),
+            [
+                [-1.0, 0.0, 0.0, 0.0],
+                [0.0, -1.0, 0.0, 0.0],
+                [0.0, 0.0, 3.0, 0.0],
+                [0.0, 0.0, 0.0, 1.0],
+            ],
+        )
+        .unwrap();
+        let mode = DerivedOutputMode::LabelMap {
+            series_description: "Labels".to_string(),
+            image_type: "DERIVED\\PRIMARY\\OTHER\\SEGMENTATION".to_string(),
+            derivation_description: "test".to_string(),
+        };
+
+        // Mixed PatientID within the same Study/Series/FrameOfReference must fail before writing.
+        let s_p1 = make_patient_slice("p1.dcm", 0.0, "P1", "HOSP_A");
+        let s_p2 = make_patient_slice("p2.dcm", 3.0, "P2", "HOSP_A");
+        let out_pid = temp.path().join("out_mixed_pid");
+        let err_pid = write_derived_classic_series(&vol, &[s_p1.clone(), s_p2], &out_pid, 1, &mode)
+            .unwrap_err();
+        assert!(err_pid.to_string().contains("conflicting patient identity"));
+        assert!(!out_pid.exists());
+
+        // Mixed IssuerOfPatientID with identical PatientID must also fail before writing.
+        let s_iss_b = make_patient_slice("iss_b.dcm", 3.0, "P1", "HOSP_B");
+        let out_iss = temp.path().join("out_mixed_issuer");
+        let err_iss =
+            write_derived_classic_series(&vol, &[s_p1, s_iss_b], &out_iss, 1, &mode).unwrap_err();
+        assert!(err_iss.to_string().contains("conflicting patient identity"));
+        assert!(!out_iss.exists());
     }
 }

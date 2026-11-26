@@ -382,9 +382,6 @@ fn run_self_check(
                     cmd_rel
                 )
             })?;
-        let fallback_log = canon_bundle_dir.join("self-check.log");
-        let target_log = log_path.unwrap_or(&fallback_log);
-
         #[cfg(unix)]
         {
             use std::io::{Cursor, Read};
@@ -422,7 +419,7 @@ fn run_self_check(
                 &verified_bytes,
                 exec_name,
                 &manifest.self_check.args,
-                target_log,
+                log_path,
                 &candidate_parents,
                 |exec_path, args, log_file| run_captured(exec_path, args, log_file),
             )
@@ -439,9 +436,22 @@ fn run_self_check(
                     actual_cmd_sha
                 );
             }
+            // Never default to a predictable filename inside the bundle directory; use an
+            // exclusive private temporary directory when --log is omitted.
+            let _temp_log_dir;
+            let resolved_log = match log_path {
+                Some(path) => path.to_path_buf(),
+                None => {
+                    _temp_log_dir = tempfile::Builder::new()
+                        .prefix(".pride-selfcheck-log-")
+                        .tempdir()
+                        .context("creating temporary self-check log directory")?;
+                    _temp_log_dir.path().join("self-check.log")
+                }
+            };
             // On Windows, open_confined_file holds FILE_SHARE_READ only, preventing concurrent
             // modification, rename, or deletion while cmd_file remains open during execution.
-            run_captured(&cmd_path, &manifest.self_check.args, target_log)
+            run_captured(&cmd_path, &manifest.self_check.args, &resolved_log)
                 .with_context(|| format!("running preflight self-check {}", cmd_path.display()))?;
             drop(cmd_file);
         }
@@ -460,34 +470,67 @@ fn current_unix_uid() -> std::io::Result<u32> {
     Ok(probe.as_file().metadata()?.uid())
 }
 
-/// Return `Some(canonical_parent)` if `parent` and every ancestor directory up to `/` are owned
-/// by root (`uid == 0`) or `owner_uid` and protect their directory entries against untrusted
-/// `rename(2)` / `unlink(2)` (either not group/world-writable `(mode & 0o022) == 0`, or sticky
-/// `(mode & 0o1000) != 0`).
+/// Return `Ok(canonical_parent)` if `parent` and every ancestor directory up to `/` are owned
+/// by root (`uid == 0`), the root mount's UID (supporting rootless Linux user namespaces where
+/// unmapped host root appears as `65534`), or `owner_uid`, and protect their directory entries
+/// against untrusted `rename(2)` / `unlink(2)` (either not group/world-writable
+/// `(mode & 0o022) == 0`, or sticky `(mode & 0o1000) != 0`).
 #[cfg(unix)]
-fn trusted_unix_staging_parent(parent: &Path, owner_uid: u32) -> Option<PathBuf> {
+fn trusted_unix_staging_parent(
+    parent: &Path,
+    owner_uid: u32,
+) -> std::result::Result<PathBuf, String> {
     use std::os::unix::fs::{MetadataExt, PermissionsExt};
 
+    let root_uid = fs::symlink_metadata("/").map(|m| m.uid()).unwrap_or(0);
     let cleaned: PathBuf = parent.components().collect();
-    let raw_meta = fs::symlink_metadata(&cleaned).ok()?;
-    if raw_meta.file_type().is_symlink() && raw_meta.uid() != 0 {
-        return None;
+    let raw_meta = fs::symlink_metadata(&cleaned)
+        .map_err(|err| format!("cannot stat staging parent {}: {err}", cleaned.display()))?;
+    if raw_meta.file_type().is_symlink() {
+        // Permit only top-level system root symlinks (e.g. macOS `/tmp -> /private/tmp`).
+        let is_top_level_system_symlink = cleaned.parent() == Some(Path::new("/"))
+            && (raw_meta.uid() == 0 || raw_meta.uid() == root_uid);
+        if !is_top_level_system_symlink {
+            return Err(format!(
+                "staging parent {} is a symbolic link",
+                cleaned.display()
+            ));
+        }
     }
-    let canon = fs::canonicalize(&cleaned).ok()?;
+    let canon = fs::canonicalize(&cleaned).map_err(|err| {
+        format!(
+            "cannot canonicalize staging parent {}: {err}",
+            cleaned.display()
+        )
+    })?;
     for ancestor in canon.ancestors() {
-        let meta = fs::symlink_metadata(ancestor).ok()?;
+        let meta = fs::symlink_metadata(ancestor)
+            .map_err(|err| format!("cannot stat ancestor {}: {err}", ancestor.display()))?;
         if !meta.is_dir() || meta.file_type().is_symlink() {
-            return None;
+            return Err(format!(
+                "ancestor {} is not a real directory",
+                ancestor.display()
+            ));
         }
         let uid = meta.uid();
         let mode = meta.permissions().mode();
-        let owner_ok = uid == 0 || uid == owner_uid;
+        let owner_ok = uid == 0 || uid == root_uid || uid == owner_uid;
+        if !owner_ok {
+            return Err(format!(
+                "ancestor {} is owned by untrusted UID {uid} (expected 0, root UID {root_uid}, or caller UID {owner_uid})",
+                ancestor.display()
+            ));
+        }
         let entries_protected = (mode & 0o022) == 0 || (mode & 0o1000) != 0;
-        if !owner_ok || !entries_protected {
-            return None;
+        if !entries_protected {
+            return Err(format!(
+                "ancestor {} has unsafe permissions {:o} (group/world-writable without sticky bit)",
+                ancestor.display(),
+                mode & 0o7777
+            ));
         }
     }
-    Some(canon)
+    Ok(canon)
 }
 
 #[cfg(unix)]
@@ -495,7 +538,7 @@ fn stage_and_run_unix_candidates<F>(
     verified_bytes: &[u8],
     exec_name: &std::ffi::OsStr,
     args: &[String],
-    target_log: &Path,
+    explicit_log: Option<&Path>,
     candidate_parents: &[PathBuf],
     mut runner: F,
 ) -> std::result::Result<(), pride_core::PrideError>
@@ -516,16 +559,16 @@ where
     let mut last_pre_exec_err: Option<pride_core::PrideError> = None;
 
     for candidate in candidate_parents {
-        let Some(trusted_parent) = trusted_unix_staging_parent(candidate, owner_uid) else {
-            last_pre_exec_err = Some(pride_core::PrideError::Io {
-                action: "rejecting untrusted self-check staging parent (directory entries not protected from untrusted writers)",
-                path: candidate.clone(),
-                source: std::io::Error::new(
-                    std::io::ErrorKind::PermissionDenied,
-                    "staging parent or ancestor is writable by untrusted users without sticky bit",
-                ),
-            });
-            continue;
+        let trusted_parent = match trusted_unix_staging_parent(candidate, owner_uid) {
+            Ok(canon) => canon,
+            Err(reason) => {
+                last_pre_exec_err = Some(pride_core::PrideError::Io {
+                    action: "rejecting untrusted self-check staging parent",
+                    path: candidate.clone(),
+                    source: std::io::Error::new(std::io::ErrorKind::PermissionDenied, reason),
+                });
+                continue;
+            }
         };
         if !seen_parents.insert(trusted_parent.clone()) {
             continue;
@@ -592,6 +635,11 @@ where
                 })?;
         }
 
+        // When no explicit --log path was provided, write the log inside our private 0700 staging
+        // directory rather than a predictable filename in the bundle directory.
+        let private_log_path = exec_dir.path().join("self-check.log");
+        let target_log = explicit_log.unwrap_or(private_log_path.as_path());
+
         match runner(&immutable_copy, args, target_log) {
             Ok(()) => return Ok(()),
             // Only retry another trusted staging parent when exec itself was rejected with EACCES
@@ -601,6 +649,22 @@ where
                 if source.kind() == std::io::ErrorKind::PermissionDenied =>
             {
                 last_pre_exec_err = Some(pride_core::PrideError::ProcessStart { program, source });
+            }
+            Err(pride_core::PrideError::ProcessFailed { program, detail })
+                if explicit_log.is_none() =>
+            {
+                let captured = fs::read_to_string(&private_log_path).unwrap_or_default();
+                let trimmed = captured.trim();
+                let full_detail = if trimmed.is_empty() {
+                    detail
+                } else {
+                    let snippet: String = trimmed.chars().take(1024).collect();
+                    format!("{detail}; output: {snippet}")
+                };
+                return Err(pride_core::PrideError::ProcessFailed {
+                    program,
+                    detail: full_detail,
+                });
             }
             Err(err) => return Err(err),
         }
@@ -742,34 +806,75 @@ mod tests {
         let private_dir = temp.path().join("private");
         fs::create_dir(&private_dir).unwrap();
         fs::set_permissions(&private_dir, fs::Permissions::from_mode(0o700)).unwrap();
-        assert!(trusted_unix_staging_parent(&private_dir, owner_uid).is_some());
+        assert!(trusted_unix_staging_parent(&private_dir, owner_uid).is_ok());
 
         let group_writable = temp.path().join("group_writable");
         fs::create_dir(&group_writable).unwrap();
         fs::set_permissions(&group_writable, fs::Permissions::from_mode(0o775)).unwrap();
-        assert!(trusted_unix_staging_parent(&group_writable, owner_uid).is_none());
+        assert!(trusted_unix_staging_parent(&group_writable, owner_uid).is_err());
 
         let world_writable = temp.path().join("world_writable");
         fs::create_dir(&world_writable).unwrap();
         fs::set_permissions(&world_writable, fs::Permissions::from_mode(0o777)).unwrap();
-        assert!(trusted_unix_staging_parent(&world_writable, owner_uid).is_none());
+        assert!(trusted_unix_staging_parent(&world_writable, owner_uid).is_err());
 
         // Child under an untrusted non-sticky parent must also be rejected even if child is 0700.
         let nested_private = world_writable.join("nested");
         fs::create_dir(&nested_private).unwrap();
         fs::set_permissions(&nested_private, fs::Permissions::from_mode(0o700)).unwrap();
-        assert!(trusted_unix_staging_parent(&nested_private, owner_uid).is_none());
+        assert!(trusted_unix_staging_parent(&nested_private, owner_uid).is_err());
 
         // Sticky world-writable directory (like /tmp) is protected by S_ISVTX.
         let sticky_dir = temp.path().join("sticky");
         fs::create_dir(&sticky_dir).unwrap();
         fs::set_permissions(&sticky_dir, fs::Permissions::from_mode(0o1777)).unwrap();
-        assert!(trusted_unix_staging_parent(&sticky_dir, owner_uid).is_some());
+        assert!(trusted_unix_staging_parent(&sticky_dir, owner_uid).is_ok());
 
-        // Non-root symlink must be rejected.
+        // Any non-top-level symlink is rejected regardless of whether the test runs as UID 0.
         let link_dir = temp.path().join("link_private");
         std::os::unix::fs::symlink(&private_dir, &link_dir).unwrap();
-        assert!(trusted_unix_staging_parent(&link_dir, owner_uid).is_none());
+        assert!(trusted_unix_staging_parent(&link_dir, owner_uid).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn self_check_default_log_never_follows_or_truncates_bundle_symlink() {
+        let temp = tempfile::tempdir().unwrap();
+        let bundle = temp.path().join("bundle");
+        fs::create_dir_all(&bundle).unwrap();
+        let bin_copy = bundle.join("true_bin");
+        fs::copy("/bin/true", &bin_copy).unwrap();
+        let sha_bin = pride_core::manifest::sha256_file(&bin_copy).unwrap();
+
+        let victim = temp.path().join("victim.txt");
+        fs::write(&victim, "do-not-truncate").unwrap();
+        std::os::unix::fs::symlink(&victim, bundle.join("self-check.log")).unwrap();
+
+        let manifest_path = bundle.join("app.toml");
+        fs::write(
+            &manifest_path,
+            format!(
+                "id = \"test\"\n\
+                 version = \"0.1.0\"\n\
+                 runtime_tier = \"native-cli\"\n\
+                 [pride]\n\
+                 package_name = \"Test\"\n\
+                 install_dir = \"inlineTest\"\n\
+                 entrypoint = \"pride-launch.pl\"\n\
+                 work_dir_name = \"test-work\"\n\
+                 [inputs]\n\
+                 min_series = 1\n\
+                 max_series = 1\n\
+                 [self_check]\n\
+                 command = \"true_bin\"\n\
+                 command_sha256 = \"{sha_bin}\"\n\
+                 min_free_ram_mib = 1\n"
+            ),
+        )
+        .unwrap();
+        let manifest = AppManifest::load(&manifest_path).unwrap();
+        run_self_check(&manifest, &bundle, None).unwrap();
+        assert_eq!(fs::read_to_string(&victim).unwrap(), "do-not-truncate");
     }
 
     #[cfg(unix)]
@@ -792,7 +897,7 @@ mod tests {
             b"#!/bin/sh\nexit 17\n",
             std::ffi::OsStr::new("check.sh"),
             &[],
-            &log_path,
+            Some(&log_path),
             &[noexec_sim, fallback_fail, fallback_never],
             |exec_path, _args, log_file| {
                 attempts += 1;

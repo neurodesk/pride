@@ -8,9 +8,11 @@ use std::path::Path;
 use dicom::core::header::HasLength;
 use dicom::core::{DataElement, PrimitiveValue, Tag, VR};
 use dicom::dictionary_std::{tags, uids};
+use dicom::encoding::{Codec, Endianness, TransferSyntaxIndex};
 use dicom::object::mem::InMemElement;
 use dicom::object::{from_reader, DefaultDicomObject, FileMetaTable, InMemDicomObject};
 use dicom::transfer_syntax::entries::IMPLICIT_VR_LITTLE_ENDIAN;
+use dicom::transfer_syntax::TransferSyntaxRegistry;
 use serde::Serialize;
 
 use crate::{DicomError, Result};
@@ -124,7 +126,8 @@ fn normalize_part10_undef_un(raw: &[u8]) -> NormalizeOutcome {
     let Ok(meta) = FileMetaTable::from_reader(&mut cursor) else {
         return NormalizeOutcome::Unchanged;
     };
-    if meta.transfer_syntax().trim_end_matches(['\0', ' ']) != uids::EXPLICIT_VR_LITTLE_ENDIAN {
+    let ts_uid = meta.transfer_syntax().trim_end_matches(['\0', ' ']);
+    if !is_uncompressed_explicit_vr_le_dataset_ts(ts_uid) {
         return NormalizeOutcome::Unchanged;
     }
     let Ok(meta_len) = usize::try_from(cursor.position()) else {
@@ -138,6 +141,23 @@ fn normalize_part10_undef_un(raw: &[u8]) -> NormalizeOutcome {
         Ok((_, false)) => NormalizeOutcome::Unchanged,
         Err(reason) => NormalizeOutcome::Failed(reason),
     }
+}
+
+/// Returns `true` for Part 10 transfer syntaxes whose outer dataset (all non-pixel-data
+/// attributes) is encoded as uncompressed Explicit VR Little Endian, including native Explicit VR
+/// LE (`1.2.840.10008.1.2.1`) and encapsulated pixel-data syntaxes such as RLE Lossless
+/// (`1.2.840.10008.1.2.5`) and JPEG / JPEG-LS / JPEG 2000 (DICOM PS3.5 §A.4).
+fn is_uncompressed_explicit_vr_le_dataset_ts(ts_uid: &str) -> bool {
+    if ts_uid == uids::EXPLICIT_VR_LITTLE_ENDIAN || ts_uid == uids::RLE_LOSSLESS {
+        return true;
+    }
+    if ts_uid == uids::IMPLICIT_VR_LITTLE_ENDIAN || ts_uid == "1.2.840.113619.5.2" {
+        return false;
+    }
+    let Some(ts) = TransferSyntaxRegistry.get(ts_uid) else {
+        return false;
+    };
+    ts.endianness() == Endianness::Little && !matches!(ts.codec(), Codec::Dataset(_))
 }
 
 fn is_long_explicit_vr(vr: [u8; 2]) -> bool {
@@ -1261,5 +1281,77 @@ mod tests {
         )
         .unwrap();
         assert!(open_dicom_file(&deep_path).is_err());
+    }
+
+    #[test]
+    fn rle_encapsulated_enhanced_mr_with_undef_un_recovers_philips_scale_slope() {
+        let mut inner = InMemDicomObject::new_empty();
+        inner.put_element(DataElement::new(
+            tags::IN_STACK_POSITION_NUMBER,
+            VR::UL,
+            PrimitiveValue::from(1_u32),
+        ));
+        inner.put_element(DataElement::new(
+            Tag(PHILIPS_MR_GROUP, 0x0010),
+            VR::LO,
+            PHILIPS_MR_IMAGING_DD_001,
+        ));
+        inner.put_element(DataElement::new(
+            private_tag(PHILIPS_MR_GROUP, 0x10, PHILIPS_MR_SCALE_SLOPE),
+            VR::FL,
+            PrimitiveValue::from(0.25_f32),
+        ));
+        let mut item_payload = Vec::new();
+        inner
+            .write_dataset_with_ts(&mut item_payload, &IMPLICIT_VR_LITTLE_ENDIAN.erased())
+            .unwrap();
+
+        let mut dataset = Vec::new();
+        let creator = b"Philips MR Imaging DD 005 ";
+        dataset.extend_from_slice(&[0x05, 0x20, 0x14, 0x00, b'L', b'O']);
+        dataset.extend_from_slice(&(creator.len() as u16).to_le_bytes());
+        dataset.extend_from_slice(creator);
+        dataset.extend_from_slice(&[
+            0x05, 0x20, 0x0F, 0x14, b'U', b'N', 0, 0, 0xFF, 0xFF, 0xFF, 0xFF,
+        ]);
+        dataset.extend_from_slice(&[0xFE, 0xFF, 0x00, 0xE0]);
+        dataset.extend_from_slice(&(item_payload.len() as u32).to_le_bytes());
+        dataset.extend_from_slice(&item_payload);
+        dataset.extend_from_slice(&[0xFE, 0xFF, 0xDD, 0xE0, 0, 0, 0, 0]);
+        // Encapsulated PixelData (7FE0,0010 OB undefined length: empty BOT + 1 dummy RLE fragment)
+        dataset.extend_from_slice(&[
+            0xE0, 0x7F, 0x10, 0x00, b'O', b'B', 0, 0, 0xFF, 0xFF, 0xFF, 0xFF,
+        ]);
+        dataset.extend_from_slice(&[0xFE, 0xFF, 0x00, 0xE0, 0, 0, 0, 0]);
+        dataset.extend_from_slice(&[0xFE, 0xFF, 0x00, 0xE0, 4, 0, 0, 0, 0, 0, 0, 0]);
+        dataset.extend_from_slice(&[0xFE, 0xFF, 0xDD, 0xE0, 0, 0, 0, 0]);
+
+        let mut stub = InMemDicomObject::new_empty();
+        stub.put_element(DataElement::new(
+            tags::SOP_CLASS_UID,
+            VR::UI,
+            uids::ENHANCED_MR_IMAGE_STORAGE,
+        ));
+        let mut part10 = Vec::new();
+        stub.with_meta(
+            FileMetaTableBuilder::new()
+                .media_storage_sop_class_uid(uids::ENHANCED_MR_IMAGE_STORAGE)
+                .media_storage_sop_instance_uid("1.2.3.4.5.6.7.8.99")
+                .transfer_syntax(uids::RLE_LOSSLESS),
+        )
+        .unwrap()
+        .write_all(&mut part10)
+        .unwrap();
+        let mut cursor = Cursor::new(&part10[128..]);
+        let _ = FileMetaTable::from_reader(&mut cursor).unwrap();
+        part10.truncate(128 + cursor.position() as usize);
+        part10.extend_from_slice(&dataset);
+
+        let temp = tempfile::tempdir().unwrap();
+        let rle_path = temp.path().join("rle_undef_un.dcm");
+        fs::write(&rle_path, part10).unwrap();
+        let loaded = open_dicom_file(&rle_path).unwrap();
+        let scaling = PhilipsIntensityScaling::from_object(&loaded).unwrap();
+        assert_eq!(scaling.scale_slope, Some(0.25));
     }
 }
