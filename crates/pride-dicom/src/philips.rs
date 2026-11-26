@@ -5,9 +5,10 @@ use std::fs;
 use std::io::Cursor;
 use std::path::Path;
 
+use dicom::core::dictionary::{DataDictionary, DataDictionaryEntry, VirtualVr};
 use dicom::core::header::HasLength;
 use dicom::core::{DataElement, PrimitiveValue, Tag, VR};
-use dicom::dictionary_std::{tags, uids};
+use dicom::dictionary_std::{tags, uids, StandardDataDictionary};
 use dicom::encoding::{Codec, Endianness, TransferSyntaxIndex};
 use dicom::object::mem::InMemElement;
 use dicom::object::{from_reader, DefaultDicomObject, FileMetaTable, InMemDicomObject};
@@ -15,7 +16,7 @@ use dicom::transfer_syntax::entries::IMPLICIT_VR_LITTLE_ENDIAN;
 use dicom::transfer_syntax::TransferSyntaxRegistry;
 use serde::Serialize;
 
-use crate::writer::is_uncompressed_transfer_syntax;
+use crate::writer::{is_uncompressed_transfer_syntax, EXPLICIT_VR_BIG_ENDIAN_RETIRED};
 use crate::{DicomError, Result};
 
 /// Philips Imaging private group (`0x2001`).
@@ -188,6 +189,32 @@ fn read_u16_le(data: &[u8], pos: usize) -> Option<u16> {
 fn read_u32_le(data: &[u8], pos: usize) -> Option<u32> {
     let slice = data.get(pos..pos + 4)?;
     Some(u32::from_le_bytes([slice[0], slice[1], slice[2], slice[3]]))
+}
+
+fn read_u16_endian(data: &[u8], pos: usize, big_endian: bool) -> Option<u16> {
+    let slice = data.get(pos..pos + 2)?;
+    let bytes = [slice[0], slice[1]];
+    Some(if big_endian {
+        u16::from_be_bytes(bytes)
+    } else {
+        u16::from_le_bytes(bytes)
+    })
+}
+
+fn read_u32_endian(data: &[u8], pos: usize, big_endian: bool) -> Option<u32> {
+    let slice = data.get(pos..pos + 4)?;
+    let bytes = [slice[0], slice[1], slice[2], slice[3]];
+    Some(if big_endian {
+        u32::from_be_bytes(bytes)
+    } else {
+        u32::from_le_bytes(bytes)
+    })
+}
+
+fn is_standard_sq_tag(group: u16, elem: u16) -> bool {
+    StandardDataDictionary
+        .by_tag(Tag(group, elem))
+        .is_some_and(|entry| entry.vr() == VirtualVr::Exact(VR::SQ))
 }
 
 /// Single-pass Explicit VR Little Endian normalizer appending directly into shared `out` with
@@ -474,13 +501,58 @@ fn scan_implicit_vr_undefined_item(
                 scan_implicit_vr_sequence_body(data, pos, depth + 1, reject_encapsulated_ts)?;
             pos = after_seq;
         } else {
-            pos = pos
+            let end = pos
                 .checked_add(len as usize)
                 .filter(|&e| e <= data.len())
                 .ok_or_else(|| "Implicit VR element length exceeds input buffer".to_string())?;
+            if let Some(ts_uid) = reject_encapsulated_ts {
+                if is_standard_sq_tag(group, elem) {
+                    validate_implicit_vr_defined_sequence(&data[pos..end], ts_uid, depth + 1)?;
+                }
+            }
+            pos = end;
         }
     }
     Err("unterminated Implicit VR undefined-length item".to_string())
+}
+
+fn validate_implicit_vr_defined_sequence(
+    data: &[u8],
+    ts_uid: &str,
+    depth: usize,
+) -> std::result::Result<(), String> {
+    if depth > MAX_DICOM_NESTING_DEPTH {
+        return Err(format!(
+            "DICOM sequence nesting exceeded maximum supported depth ({MAX_DICOM_NESTING_DEPTH})"
+        ));
+    }
+    const UNDEF_LEN: u32 = 0xFFFF_FFFF;
+    let mut pos = 0usize;
+    while pos < data.len() {
+        let group =
+            read_u16_le(data, pos).ok_or_else(|| "truncated sequence item group".to_string())?;
+        let elem = read_u16_le(data, pos + 2)
+            .ok_or_else(|| "truncated sequence item element".to_string())?;
+        let len = read_u32_le(data, pos + 4)
+            .ok_or_else(|| "truncated sequence item length".to_string())?;
+        if group != 0xFFFE || elem != 0xE000 {
+            return Err(format!(
+                "unexpected tag ({group:04X},{elem:04X}) inside defined-length Implicit VR sequence"
+            ));
+        }
+        let body_start = pos + 8;
+        if len == UNDEF_LEN {
+            pos = scan_implicit_vr_undefined_item(data, body_start, depth, Some(ts_uid))?;
+        } else {
+            let end = body_start
+                .checked_add(len as usize)
+                .filter(|&e| e <= data.len())
+                .ok_or_else(|| "defined Implicit VR item exceeds input buffer".to_string())?;
+            validate_implicit_vr_le_wire(&data[body_start..end], ts_uid, depth)?;
+            pos = end;
+        }
+    }
+    Ok(())
 }
 
 /// Inspect raw on-disk Part 10 dataset wire framing for MR files to catch issues that `dicom-rs`
@@ -505,7 +577,9 @@ pub(crate) fn validate_part10_mr_wire(path: &Path) -> std::result::Result<(), St
         .map_err(|_| "Part 10 file meta offset overflow".to_string())?;
     let dataset = &raw[meta_start + meta_len..];
     if is_uncompressed_explicit_vr_le_dataset_ts(ts_uid) {
-        validate_explicit_vr_le_wire(dataset, false, 0, ts_uid).map(|_| ())
+        validate_explicit_vr_wire(dataset, false, 0, ts_uid, false).map(|_| ())
+    } else if ts_uid == EXPLICIT_VR_BIG_ENDIAN_RETIRED {
+        validate_explicit_vr_wire(dataset, false, 0, ts_uid, true).map(|_| ())
     } else if ts_uid == uids::IMPLICIT_VR_LITTLE_ENDIAN {
         validate_implicit_vr_le_wire(dataset, ts_uid, 0)
     } else {
@@ -548,22 +622,27 @@ fn validate_implicit_vr_le_wire(
                 scan_implicit_vr_sequence_body(data, val_start, depth + 1, Some(ts_uid))?;
             pos = after_seq;
         } else {
-            pos = val_start
+            let end = val_start
                 .checked_add(len as usize)
                 .filter(|&e| e <= data.len())
                 .ok_or_else(|| {
                     format!("Implicit VR element ({group:04X},{elem:04X}) exceeds input buffer")
                 })?;
+            if is_standard_sq_tag(group, elem) {
+                validate_implicit_vr_defined_sequence(&data[val_start..end], ts_uid, depth + 1)?;
+            }
+            pos = end;
         }
     }
     Ok(())
 }
 
-fn validate_explicit_vr_le_wire(
+fn validate_explicit_vr_wire(
     data: &[u8],
     stop_at_item_delim: bool,
     depth: usize,
     ts_uid: &str,
+    big_endian: bool,
 ) -> std::result::Result<usize, String> {
     if depth > MAX_DICOM_NESTING_DEPTH {
         return Err(format!(
@@ -573,12 +652,12 @@ fn validate_explicit_vr_le_wire(
     const UNDEF_LEN: u32 = 0xFFFF_FFFF;
     let mut pos = 0usize;
     while pos < data.len() {
-        let group =
-            read_u16_le(data, pos).ok_or_else(|| "truncated Explicit VR tag group".to_string())?;
-        let elem = read_u16_le(data, pos + 2)
+        let group = read_u16_endian(data, pos, big_endian)
+            .ok_or_else(|| "truncated Explicit VR tag group".to_string())?;
+        let elem = read_u16_endian(data, pos + 2, big_endian)
             .ok_or_else(|| "truncated Explicit VR tag element".to_string())?;
         if group == 0xFFFE && elem == 0xE00D {
-            let len = read_u32_le(data, pos + 4)
+            let len = read_u32_endian(data, pos + 4, big_endian)
                 .ok_or_else(|| "truncated item delimitation length".to_string())?;
             if len != 0 || !stop_at_item_delim {
                 return Err("unexpected item delimitation tag in Explicit VR dataset".to_string());
@@ -599,7 +678,7 @@ fn validate_explicit_vr_le_wire(
                 .ok_or_else(|| "truncated Explicit VR".to_string())?,
         ];
         if is_long_explicit_vr(vr) {
-            let len = read_u32_le(data, pos + 8)
+            let len = read_u32_endian(data, pos + 8, big_endian)
                 .ok_or_else(|| "truncated long Explicit VR length".to_string())?;
             let val_start = pos + 12;
             if group == 0x7FE0 && elem == 0x0010 && len == UNDEF_LEN {
@@ -617,15 +696,26 @@ fn validate_explicit_vr_le_wire(
                 pos = validate_encapsulated_pixel_data_wire(data, val_start)?;
             } else if &vr == b"SQ" {
                 if len == UNDEF_LEN {
-                    let consumed =
-                        skip_explicit_vr_le_sequence(&data[val_start..], true, depth + 1, ts_uid)?;
+                    let consumed = skip_explicit_vr_sequence(
+                        &data[val_start..],
+                        true,
+                        depth + 1,
+                        ts_uid,
+                        big_endian,
+                    )?;
                     pos = val_start + consumed;
                 } else {
                     let end = val_start
                         .checked_add(len as usize)
                         .filter(|&e| e <= data.len())
                         .ok_or_else(|| "defined-length SQ exceeds input buffer".to_string())?;
-                    skip_explicit_vr_le_sequence(&data[val_start..end], false, depth + 1, ts_uid)?;
+                    skip_explicit_vr_sequence(
+                        &data[val_start..end],
+                        false,
+                        depth + 1,
+                        ts_uid,
+                        big_endian,
+                    )?;
                     pos = end;
                 }
             } else if &vr == b"UN" && len == UNDEF_LEN {
@@ -663,7 +753,7 @@ fn validate_explicit_vr_le_wire(
             }
         } else {
             let len = usize::from(
-                read_u16_le(data, pos + 6)
+                read_u16_endian(data, pos + 6, big_endian)
                     .ok_or_else(|| "truncated short Explicit VR length".to_string())?,
             );
             let val_start = pos + 8;
@@ -695,11 +785,12 @@ fn validate_explicit_vr_le_wire(
     Ok(pos)
 }
 
-fn skip_explicit_vr_le_sequence(
+fn skip_explicit_vr_sequence(
     data: &[u8],
     undef_seq: bool,
     depth: usize,
     ts_uid: &str,
+    big_endian: bool,
 ) -> std::result::Result<usize, String> {
     if depth > MAX_DICOM_NESTING_DEPTH {
         return Err(format!(
@@ -709,11 +800,11 @@ fn skip_explicit_vr_le_sequence(
     const UNDEF_LEN: u32 = 0xFFFF_FFFF;
     let mut pos = 0usize;
     while pos < data.len() {
-        let group =
-            read_u16_le(data, pos).ok_or_else(|| "truncated sequence item group".to_string())?;
-        let elem = read_u16_le(data, pos + 2)
+        let group = read_u16_endian(data, pos, big_endian)
+            .ok_or_else(|| "truncated sequence item group".to_string())?;
+        let elem = read_u16_endian(data, pos + 2, big_endian)
             .ok_or_else(|| "truncated sequence item element".to_string())?;
-        let len = read_u32_le(data, pos + 4)
+        let len = read_u32_endian(data, pos + 4, big_endian)
             .ok_or_else(|| "truncated sequence item length".to_string())?;
         if group == 0xFFFE && elem == 0xE0DD {
             if len != 0 || !undef_seq {
@@ -728,14 +819,15 @@ fn skip_explicit_vr_le_sequence(
         }
         let body_start = pos + 8;
         if len == UNDEF_LEN {
-            let consumed = validate_explicit_vr_le_wire(&data[body_start..], true, depth, ts_uid)?;
+            let consumed =
+                validate_explicit_vr_wire(&data[body_start..], true, depth, ts_uid, big_endian)?;
             pos = body_start + consumed;
         } else {
             let end = body_start
                 .checked_add(len as usize)
                 .filter(|&e| e <= data.len())
                 .ok_or_else(|| "defined-length sequence item exceeds input buffer".to_string())?;
-            validate_explicit_vr_le_wire(&data[body_start..end], false, depth, ts_uid)?;
+            validate_explicit_vr_wire(&data[body_start..end], false, depth, ts_uid, big_endian)?;
             pos = end;
         }
     }

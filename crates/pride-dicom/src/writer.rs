@@ -953,7 +953,7 @@ fn extract_patient_identity(object: &InMemDicomObject) -> PatientIdentity {
     }
 }
 
-const EXPLICIT_VR_BIG_ENDIAN_RETIRED: &str = "1.2.840.10008.1.2.2";
+pub(crate) const EXPLICIT_VR_BIG_ENDIAN_RETIRED: &str = "1.2.840.10008.1.2.2";
 
 pub(crate) fn is_uncompressed_transfer_syntax(ts: &str) -> bool {
     matches!(
@@ -1052,6 +1052,14 @@ pub(crate) fn validate_mr_pixel_data(
     let elem = object
         .element(tags::PIXEL_DATA)
         .map_err(|_| "MR image is missing PixelData".to_string())?;
+    if object.element(tags::FLOAT_PIXEL_DATA).is_ok()
+        || object.element(tags::DOUBLE_FLOAT_PIXEL_DATA).is_ok()
+    {
+        return Err(
+            "MR image cannot contain both PixelData and FloatPixelData/DoubleFloatPixelData (DICOM PS3.5 §8.2)"
+                .to_string(),
+        );
+    }
     if !matches!(elem.vr(), VR::OB | VR::OW | VR::UN) {
         return Err(format!(
             "MR image PixelData has invalid VR {} (expected OB, OW, or UN)",
@@ -1094,6 +1102,11 @@ pub(crate) fn validate_mr_pixel_data(
     }
 
     validate_part10_mr_wire(path)?;
+    if let Some(ts) = transfer_syntax_uid {
+        if is_uncompressed_transfer_syntax(ts) {
+            validate_no_nested_encapsulated_pixel_data(object, ts, 0)?;
+        }
+    }
 
     let layout = NativePixelLayout {
         rows,
@@ -1340,6 +1353,32 @@ fn validate_extended_offset_table(
     Ok(())
 }
 
+fn validate_no_nested_encapsulated_pixel_data(
+    object: &InMemDicomObject,
+    ts_uid: &str,
+    depth: usize,
+) -> std::result::Result<(), String> {
+    if depth > 64 {
+        return Err("DICOM sequence nesting exceeded maximum supported depth (64)".to_string());
+    }
+    for elem in object {
+        match elem.value() {
+            DicomValue::PixelSequence(_) if depth > 0 => {
+                return Err(format!(
+                    "uncompressed transfer syntax '{ts_uid}' cannot contain encapsulated PixelData"
+                ));
+            }
+            DicomValue::Sequence(seq) => {
+                for item in seq.items() {
+                    validate_no_nested_encapsulated_pixel_data(item, ts_uid, depth + 1)?;
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
 #[derive(Debug, Clone, Copy)]
 struct NativePixelLayout {
     rows: u64,
@@ -1481,6 +1520,14 @@ mod tests {
             put_u16(&mut obj, tags::SMALLEST_IMAGE_PIXEL_VALUE, 10);
             put_u16(&mut obj, tags::LARGEST_IMAGE_PIXEL_VALUE, 999);
             use dicom::core::value::PixelFragmentSequence;
+            // Valid DICOM PS3.5 Annex G RLE Lossless 2x2 16-bit frame (4 pixels = 100 = 0x0064):
+            // 64-byte header (2 segments at offsets 64 and 66) + [0xFD, 0x00] + [0xFD, 0x64] = 68 bytes.
+            let mut rle_frame = vec![0_u8; 68];
+            rle_frame[0..4].copy_from_slice(&2_u32.to_le_bytes());
+            rle_frame[4..8].copy_from_slice(&64_u32.to_le_bytes());
+            rle_frame[8..12].copy_from_slice(&66_u32.to_le_bytes());
+            rle_frame[64..66].copy_from_slice(&[0xFD, 0x00]);
+            rle_frame[66..68].copy_from_slice(&[0xFD, 0x64]);
             obj.put_element(DataElement::new(
                 tags::EXTENDED_OFFSET_TABLE,
                 VR::OV,
@@ -1489,22 +1536,12 @@ mod tests {
             obj.put_element(DataElement::new(
                 tags::EXTENDED_OFFSET_TABLE_LENGTHS,
                 VR::OV,
-                PrimitiveValue::U64(vec![64_u64].into()),
+                PrimitiveValue::U64(vec![68_u64].into()),
             ));
             obj.put_element(DataElement::new(
                 tags::ENCAPSULATED_PIXEL_DATA_VALUE_TOTAL_LENGTH,
                 VR::UV,
-                PrimitiveValue::from(332_u64),
-            ));
-            obj.put_element(DataElement::new(
-                tags::FLOAT_PIXEL_DATA,
-                VR::OF,
-                PrimitiveValue::F32(vec![1.0_f32; 4].into()),
-            ));
-            obj.put_element(DataElement::new(
-                tags::DOUBLE_FLOAT_PIXEL_DATA,
-                VR::OD,
-                PrimitiveValue::F64(vec![2.0_f64; 4].into()),
+                PrimitiveValue::from(68_u64),
             ));
             put_str(&mut obj, tags::PIXEL_SPACING, VR::DS, "1\\1");
             put_str(
@@ -1522,7 +1559,7 @@ mod tests {
             obj.put_element(DataElement::new(
                 tags::PIXEL_DATA,
                 VR::OB,
-                PixelFragmentSequence::new(Vec::<u32>::new(), vec![vec![0_u8; 64]]),
+                PixelFragmentSequence::new(Vec::<u32>::new(), vec![rle_frame]),
             ));
             let path = temp.path().join(format!("src_{i}.dcm"));
             obj.with_meta(

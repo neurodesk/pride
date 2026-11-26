@@ -2223,11 +2223,269 @@ mod tests {
             raw.extend_from_slice(&[0xFE, 0xFF, 0xDD, 0xE0, 0, 0, 0, 0]);
             fs::write(bad_meta_dir.path().join("rle_4byte_ov_eot.dcm"), &raw).unwrap();
         }
+        // Helper to build raw Implicit VR LE encapsulated PixelData bytes (for icon tests).
+        let build_implicit_icon_item = || -> Vec<u8> {
+            let mut item_body = Vec::new();
+            // PixelData (7FE0,0010) undefined length + empty BOT + 64-byte fragment + delim
+            item_body.extend_from_slice(&[0xE0, 0x7F, 0x10, 0x00]);
+            item_body.extend_from_slice(&0xFFFF_FFFF_u32.to_le_bytes());
+            item_body.extend_from_slice(&[0xFE, 0xFF, 0x00, 0xE0, 0, 0, 0, 0]);
+            item_body.extend_from_slice(&[0xFE, 0xFF, 0x00, 0xE0]);
+            item_body.extend_from_slice(&64_u32.to_le_bytes());
+            item_body.extend_from_slice(&[0_u8; 64]);
+            item_body.extend_from_slice(&[0xFE, 0xFF, 0xDD, 0xE0, 0, 0, 0, 0]);
+            item_body
+        };
+        let write_implicit_mr_with_extra_prefix =
+            |filename: &str, sop: &str, extra_prefix: &[u8]| {
+                let mut obj = InMemDicomObject::new_empty();
+                obj.put_element(DataElement::new(
+                    tags::SOP_CLASS_UID,
+                    VR::UI,
+                    CLASSIC_MR_IMAGE_STORAGE,
+                ));
+                obj.put_element(DataElement::new(tags::SOP_INSTANCE_UID, VR::UI, sop));
+                obj.put_element(DataElement::new(
+                    tags::SERIES_INSTANCE_UID,
+                    VR::UI,
+                    "1.2.840.10008.88.10",
+                ));
+                obj.put_element(DataElement::new(
+                    tags::SAMPLES_PER_PIXEL,
+                    VR::US,
+                    PrimitiveValue::from(1_u16),
+                ));
+                obj.put_element(DataElement::new(
+                    tags::ROWS,
+                    VR::US,
+                    PrimitiveValue::from(2_u16),
+                ));
+                obj.put_element(DataElement::new(
+                    tags::COLUMNS,
+                    VR::US,
+                    PrimitiveValue::from(2_u16),
+                ));
+                obj.put_element(DataElement::new(
+                    tags::BITS_ALLOCATED,
+                    VR::US,
+                    PrimitiveValue::from(16_u16),
+                ));
+                let mut raw = Vec::new();
+                obj.with_meta(
+                    FileMetaTableBuilder::new()
+                        .transfer_syntax(uids::IMPLICIT_VR_LITTLE_ENDIAN)
+                        .media_storage_sop_class_uid(CLASSIC_MR_IMAGE_STORAGE)
+                        .media_storage_sop_instance_uid(sop),
+                )
+                .unwrap()
+                .write_all(&mut raw)
+                .unwrap();
+                raw.extend_from_slice(extra_prefix);
+                // Native PixelData (7FE0,0010) defined length 8 bytes (2x2x16-bit)
+                raw.extend_from_slice(&[0xE0, 0x7F, 0x10, 0x00]);
+                raw.extend_from_slice(&8_u32.to_le_bytes());
+                raw.extend_from_slice(&[1_u8; 8]);
+                fs::write(bad_meta_dir.path().join(filename), &raw).unwrap();
+            };
+        // Implicit VR LE Classic MR with defined-length IconImageSequence containing encapsulated PixelData.
+        {
+            let item_body = build_implicit_icon_item();
+            let mut item = Vec::new();
+            item.extend_from_slice(&[0xFE, 0xFF, 0x00, 0xE0]);
+            item.extend_from_slice(&(item_body.len() as u32).to_le_bytes());
+            item.extend_from_slice(&item_body);
+            let mut sq = Vec::new();
+            sq.extend_from_slice(&[0x88, 0x00, 0x00, 0x02]); // IconImageSequence (0088,0200)
+            sq.extend_from_slice(&(item.len() as u32).to_le_bytes());
+            sq.extend_from_slice(&item);
+            write_implicit_mr_with_extra_prefix(
+                "implicit_defined_sq_rle_icon.dcm",
+                "1.2.840.10008.88.10.31",
+                &sq,
+            );
+        }
+        // Implicit VR LE Classic MR with undefined-length outer SQ -> undefined-length item ->
+        // defined-length IconImageSequence containing encapsulated PixelData.
+        {
+            let item_body = build_implicit_icon_item();
+            let mut inner_item = Vec::new();
+            inner_item.extend_from_slice(&[0xFE, 0xFF, 0x00, 0xE0]);
+            inner_item.extend_from_slice(&(item_body.len() as u32).to_le_bytes());
+            inner_item.extend_from_slice(&item_body);
+            let mut inner_sq = Vec::new();
+            inner_sq.extend_from_slice(&[0x88, 0x00, 0x00, 0x02]); // IconImageSequence (0088,0200)
+            inner_sq.extend_from_slice(&(inner_item.len() as u32).to_le_bytes());
+            inner_sq.extend_from_slice(&inner_item);
+            let mut outer = Vec::new();
+            // Outer private undefined-length SQ (2005,1010)
+            outer.extend_from_slice(&[0x05, 0x20, 0x10, 0x10]);
+            outer.extend_from_slice(&0xFFFF_FFFF_u32.to_le_bytes());
+            // Undefined-length item
+            outer.extend_from_slice(&[0xFE, 0xFF, 0x00, 0xE0]);
+            outer.extend_from_slice(&0xFFFF_FFFF_u32.to_le_bytes());
+            outer.extend_from_slice(&inner_sq);
+            // Item delim + Sequence delim
+            outer.extend_from_slice(&[0xFE, 0xFF, 0x0D, 0xE0, 0, 0, 0, 0]);
+            outer.extend_from_slice(&[0xFE, 0xFF, 0xDD, 0xE0, 0, 0, 0, 0]);
+            write_implicit_mr_with_extra_prefix(
+                "implicit_undef_item_defined_sq_rle_icon.dcm",
+                "1.2.840.10008.88.10.32",
+                &outer,
+            );
+        }
+        // Retired Explicit VR Big Endian Classic MR with encapsulated IconImageSequence.
+        {
+            use dicom::core::value::PixelFragmentSequence;
+            let mut icon = InMemDicomObject::new_empty();
+            icon.put_element(DataElement::new(
+                tags::SAMPLES_PER_PIXEL,
+                VR::US,
+                PrimitiveValue::from(1_u16),
+            ));
+            icon.put_element(DataElement::new(
+                tags::PHOTOMETRIC_INTERPRETATION,
+                VR::CS,
+                "MONOCHROME2",
+            ));
+            icon.put_element(DataElement::new(
+                tags::ROWS,
+                VR::US,
+                PrimitiveValue::from(2_u16),
+            ));
+            icon.put_element(DataElement::new(
+                tags::COLUMNS,
+                VR::US,
+                PrimitiveValue::from(2_u16),
+            ));
+            icon.put_element(DataElement::new(
+                tags::BITS_ALLOCATED,
+                VR::US,
+                PrimitiveValue::from(8_u16),
+            ));
+            icon.put_element(DataElement::new(
+                tags::PIXEL_DATA,
+                VR::OB,
+                PixelFragmentSequence::new(Vec::<u32>::new(), vec![vec![0_u8; 64]]),
+            ));
+            let mut obj = InMemDicomObject::new_empty();
+            obj.put_element(DataElement::new(
+                tags::SOP_CLASS_UID,
+                VR::UI,
+                CLASSIC_MR_IMAGE_STORAGE,
+            ));
+            obj.put_element(DataElement::new(
+                tags::SOP_INSTANCE_UID,
+                VR::UI,
+                "1.2.840.10008.88.10.33",
+            ));
+            obj.put_element(DataElement::new(
+                tags::SERIES_INSTANCE_UID,
+                VR::UI,
+                "1.2.840.10008.88.10",
+            ));
+            obj.put_element(DataElement::new(
+                tags::ICON_IMAGE_SEQUENCE,
+                VR::SQ,
+                DataSetSequence::from(vec![icon]),
+            ));
+            obj.put_element(DataElement::new(
+                tags::SAMPLES_PER_PIXEL,
+                VR::US,
+                PrimitiveValue::from(1_u16),
+            ));
+            obj.put_element(DataElement::new(
+                tags::ROWS,
+                VR::US,
+                PrimitiveValue::from(2_u16),
+            ));
+            obj.put_element(DataElement::new(
+                tags::COLUMNS,
+                VR::US,
+                PrimitiveValue::from(2_u16),
+            ));
+            obj.put_element(DataElement::new(
+                tags::BITS_ALLOCATED,
+                VR::US,
+                PrimitiveValue::from(16_u16),
+            ));
+            obj.put_element(DataElement::new(
+                tags::PIXEL_DATA,
+                VR::OW,
+                PrimitiveValue::U16(vec![1_u16; 4].into()),
+            ));
+            obj.with_meta(
+                FileMetaTableBuilder::new()
+                    .transfer_syntax("1.2.840.10008.1.2.2")
+                    .media_storage_sop_class_uid(CLASSIC_MR_IMAGE_STORAGE)
+                    .media_storage_sop_instance_uid("1.2.840.10008.88.10.33"),
+            )
+            .unwrap()
+            .write_to_file(bad_meta_dir.path().join("big_endian_rle_icon.dcm"))
+            .unwrap();
+        }
+        // Classic MR with conflicting top-level PixelData and FloatPixelData (PS3.5 §8.2).
+        {
+            let mut obj = InMemDicomObject::new_empty();
+            obj.put_element(DataElement::new(
+                tags::SOP_CLASS_UID,
+                VR::UI,
+                CLASSIC_MR_IMAGE_STORAGE,
+            ));
+            obj.put_element(DataElement::new(
+                tags::SOP_INSTANCE_UID,
+                VR::UI,
+                "1.2.840.10008.88.10.34",
+            ));
+            obj.put_element(DataElement::new(
+                tags::SERIES_INSTANCE_UID,
+                VR::UI,
+                "1.2.840.10008.88.10",
+            ));
+            obj.put_element(DataElement::new(
+                tags::SAMPLES_PER_PIXEL,
+                VR::US,
+                PrimitiveValue::from(1_u16),
+            ));
+            obj.put_element(DataElement::new(
+                tags::ROWS,
+                VR::US,
+                PrimitiveValue::from(2_u16),
+            ));
+            obj.put_element(DataElement::new(
+                tags::COLUMNS,
+                VR::US,
+                PrimitiveValue::from(2_u16),
+            ));
+            obj.put_element(DataElement::new(
+                tags::BITS_ALLOCATED,
+                VR::US,
+                PrimitiveValue::from(16_u16),
+            ));
+            obj.put_element(DataElement::new(
+                tags::FLOAT_PIXEL_DATA,
+                VR::OF,
+                PrimitiveValue::F32(vec![1.0_f32; 4].into()),
+            ));
+            obj.put_element(DataElement::new(
+                tags::PIXEL_DATA,
+                VR::OW,
+                PrimitiveValue::U16(vec![1_u16; 4].into()),
+            ));
+            obj.with_meta(
+                FileMetaTableBuilder::new()
+                    .transfer_syntax(uids::EXPLICIT_VR_LITTLE_ENDIAN)
+                    .media_storage_sop_class_uid(CLASSIC_MR_IMAGE_STORAGE)
+                    .media_storage_sop_instance_uid("1.2.840.10008.88.10.34"),
+            )
+            .unwrap()
+            .write_to_file(bad_meta_dir.path().join("conflicting_float_pixel_data.dcm"))
+            .unwrap();
+        }
 
         let (bad_meta_cat, bad_meta_report) = probe_directory(bad_meta_dir.path(), false).unwrap();
         assert!(bad_meta_cat.unreadable_files.is_empty());
-        assert_eq!(bad_meta_cat.malformed_mr_files.len(), 30);
-        assert_eq!(bad_meta_report.malformed_mr_file_count, 30);
+        assert_eq!(bad_meta_cat.malformed_mr_files.len(), 34);
+        assert_eq!(bad_meta_report.malformed_mr_file_count, 34);
         assert!(bad_meta_report.series.is_empty());
         let reasons: std::collections::BTreeMap<String, String> = bad_meta_cat
             .malformed_mr_files
@@ -2365,6 +2623,28 @@ mod tests {
         assert_eq!(
             reasons["rle_4byte_ov_eot.dcm"],
             "MR image ExtendedOffsetTable has byte length 4 that is not a multiple of 8"
+        );
+        assert_eq!(
+            reasons["implicit_defined_sq_rle_icon.dcm"],
+            format!(
+                "uncompressed transfer syntax '{}' cannot contain encapsulated PixelData",
+                uids::IMPLICIT_VR_LITTLE_ENDIAN
+            )
+        );
+        assert_eq!(
+            reasons["implicit_undef_item_defined_sq_rle_icon.dcm"],
+            format!(
+                "uncompressed transfer syntax '{}' cannot contain encapsulated PixelData",
+                uids::IMPLICIT_VR_LITTLE_ENDIAN
+            )
+        );
+        assert_eq!(
+            reasons["big_endian_rle_icon.dcm"],
+            "uncompressed transfer syntax '1.2.840.10008.1.2.2' cannot contain encapsulated PixelData"
+        );
+        assert_eq!(
+            reasons["conflicting_float_pixel_data.dcm"],
+            "MR image cannot contain both PixelData and FloatPixelData/DoubleFloatPixelData (DICOM PS3.5 §8.2)"
         );
 
         // 5. Symlinked root directory must be refused by DicomCatalog::scan (with or without
