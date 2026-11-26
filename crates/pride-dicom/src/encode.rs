@@ -94,12 +94,29 @@ impl QuantitativeRescale {
 
     /// Encode one optional physical float value into a stored `u16` pixel (`0` = invalid/missing,
     /// `1..=65535` = valid quantitative value).
-    pub fn encode(self, value: Option<f32>) -> u16 {
+    ///
+    /// # Errors
+    /// Returns [`DicomError::Scaling`] if a finite value falls outside the representable range
+    /// `[intercept + 0.5 * slope, intercept + 65535.5 * slope]` rather than silently clamping.
+    pub fn encode(self, value: Option<f32>) -> Result<u16> {
         let Some(v) = value.filter(|v| v.is_finite()) else {
-            return 0;
+            return Ok(0);
         };
-        let raw = ((f64::from(v) - self.intercept) / self.slope).round();
-        raw.clamp(f64::from(QUANTITATIVE_MIN_STORED), f64::from(u16::MAX)) as u16
+        let raw = (f64::from(v) - self.intercept) / self.slope;
+        let min_stored = f64::from(QUANTITATIVE_MIN_STORED);
+        let max_stored = f64::from(u16::MAX);
+        if !raw.is_finite() || raw < min_stored - 0.5 || raw > max_stored + 0.5 {
+            let min_phys = min_stored * self.slope + self.intercept;
+            let max_phys = max_stored * self.slope + self.intercept;
+            return Err(DicomError::Scaling {
+                reason: format!(
+                    "quantitative value {v} is outside representable range [{min_phys}, {max_phys}] \
+                     (slope={}, intercept={})",
+                    self.slope, self.intercept
+                ),
+            });
+        }
+        Ok(raw.round().clamp(min_stored, max_stored) as u16)
     }
 
     /// Build a DICOM `RealWorldValueMappingSequence` item for this rescale and UCUM unit,
@@ -194,22 +211,37 @@ fn ds_at_or_above(target: f64) -> Result<f64> {
         });
     }
     let mut candidate = parse_ds(&format_ds(target))?;
-    let mut factor = 1.0 + 1e-8;
-    while candidate < target {
-        candidate = parse_ds(&format_ds(target * factor))?;
-        factor = 1.0 + (factor - 1.0) * 10.0;
+    let mut delta = (target * 1e-12).max(f64::MIN_POSITIVE);
+    for _ in 0..64 {
+        if candidate >= target {
+            return Ok(candidate);
+        }
+        candidate = parse_ds(&format_ds(target + delta))?;
+        delta *= 2.0;
     }
-    Ok(candidate)
+    Err(DicomError::Scaling {
+        reason: format!("could not represent slope >= {target} within 16-char DICOM DS"),
+    })
 }
 
 fn ds_at_or_below(target: f64) -> Result<f64> {
-    let mut candidate = parse_ds(&format_ds(target))?;
-    let mut step = target.abs().max(1.0) * 1e-8;
-    while candidate > target {
-        candidate = parse_ds(&format_ds(target - step))?;
-        step *= 10.0;
+    if !target.is_finite() {
+        return Err(DicomError::Scaling {
+            reason: format!("non-finite intercept target {target}"),
+        });
     }
-    Ok(candidate)
+    let mut candidate = parse_ds(&format_ds(target))?;
+    let mut step = (target.abs() * 1e-12).max(f64::MIN_POSITIVE);
+    for _ in 0..64 {
+        if candidate <= target {
+            return Ok(candidate);
+        }
+        candidate = parse_ds(&format_ds(target - step))?;
+        step *= 2.0;
+    }
+    Err(DicomError::Scaling {
+        reason: format!("could not represent intercept <= {target} within 16-char DICOM DS"),
+    })
 }
 
 #[cfg(test)]
@@ -229,30 +261,43 @@ mod tests {
     }
 
     #[test]
-    fn fixed_ms_scaling_reserves_zero_for_invalid_and_decodes_accurately() {
+    fn fixed_ms_scaling_reserves_zero_for_invalid_and_rejects_out_of_range() {
         let scale = QuantitativeRescale::fixed(0.01, 0.0).unwrap();
-        assert_eq!(scale.encode(None), 0);
-        assert_eq!(scale.encode(Some(f32::NAN)), 0);
-        assert_eq!(scale.encode(Some(45.23)), 4523);
-        let decoded = f64::from(scale.encode(Some(45.23))) * scale.slope + scale.intercept;
+        assert_eq!(scale.encode(None).unwrap(), 0);
+        assert_eq!(scale.encode(Some(f32::NAN)).unwrap(), 0);
+        assert_eq!(scale.encode(Some(45.23)).unwrap(), 4523);
+        let decoded = f64::from(scale.encode(Some(45.23)).unwrap()) * scale.slope + scale.intercept;
         assert!((decoded - 45.23).abs() < 1e-6);
+        // Out-of-range values must fail rather than silently clamping 0 ms -> 0.01 ms or 1000 ms -> 655.35 ms.
+        assert!(scale.encode(Some(0.0)).is_err());
+        assert!(scale.encode(Some(1000.0)).is_err());
+
+        // Shifting intercept by -0.01 allows exact 0.00 ms at SV = 1 while keeping SV = 0 reserved.
+        let zero_inclusive = QuantitativeRescale::fixed(0.01, -0.01).unwrap();
+        assert_eq!(zero_inclusive.encode(Some(0.0)).unwrap(), 1);
     }
 
     #[test]
-    fn dynamic_scaling_reserves_zero_for_missing_and_matches_ds_exactly() {
+    fn dynamic_scaling_preserves_tiny_distinct_values_and_matches_ds_exactly() {
         let scale = QuantitativeRescale::dynamic_from_finite([0.0_f32, 0.5, 1.0]).unwrap();
-        assert_eq!(scale.encode(None), 0);
-        assert_eq!(scale.encode(Some(f32::NAN)), 0);
-        let encoded_min = scale.encode(Some(0.0));
-        let encoded_max = scale.encode(Some(1.0));
+        assert_eq!(scale.encode(None).unwrap(), 0);
+        assert_eq!(scale.encode(Some(f32::NAN)).unwrap(), 0);
+        let encoded_min = scale.encode(Some(0.0)).unwrap();
+        let encoded_max = scale.encode(Some(1.0)).unwrap();
         assert!(encoded_min >= 1);
         assert!(encoded_max > encoded_min);
-        // Serialized DS string must parse back to the exact slope/intercept used in RWVM.
         let ds_slope: f64 = format_ds(scale.slope).parse().unwrap();
         let ds_intercept: f64 = format_ds(scale.intercept).parse().unwrap();
         assert_eq!(ds_slope, scale.slope);
         assert_eq!(ds_intercept, scale.intercept);
         let decoded_max = f64::from(encoded_max) * ds_slope + ds_intercept;
         assert!((decoded_max - 1.0).abs() <= ds_slope);
+
+        // Magnitude-aware DS rounding must distinguish tiny values like 1e-9 and 2e-9.
+        let tiny = QuantitativeRescale::dynamic_from_finite([1e-9_f32, 2e-9_f32]).unwrap();
+        let lo = tiny.encode(Some(1e-9_f32)).unwrap();
+        let hi = tiny.encode(Some(2e-9_f32)).unwrap();
+        assert_eq!(lo, 1);
+        assert_eq!(hi, u16::MAX);
     }
 }

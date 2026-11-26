@@ -1,15 +1,17 @@
 //! Unified CLI entry point invoked by `perl/pride-launch.pl` (or directly in CI/offline tests).
 
+use std::collections::BTreeSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 
 use anyhow::{bail, Context, Result};
 use clap::{Parser, Subcommand};
 use pride_core::args::JobInvocation;
-use pride_core::manifest::{sha256_file, AppManifest};
+use pride_core::manifest::{sha256_reader, AppManifest};
 use pride_core::paths::{discover_export_dir, JobWorkspace, PrideEnvironment};
 use pride_core::process::run_captured;
 use pride_dicom::probe::probe_directory;
+use sysinfo::{MemoryRefreshKind, RefreshKind, System};
 
 #[derive(Debug, Parser)]
 #[command(
@@ -161,6 +163,16 @@ fn main() -> Result<()> {
                     catalog.unreadable_files[0].display()
                 );
             }
+            if !catalog.malformed_mr_files.is_empty() {
+                let (path, reason) = &catalog.malformed_mr_files[0];
+                bail!(
+                    "probe encountered {} malformed MR file(s) under {} (first: {}: {})",
+                    catalog.malformed_mr_files.len(),
+                    dicom_dir.display(),
+                    path.display(),
+                    reason
+                );
+            }
             if catalog.series.is_empty() {
                 bail!(
                     "no readable MR DICOM series found under {}",
@@ -250,18 +262,39 @@ fn main() -> Result<()> {
                     catalog.unreadable_files[0].display()
                 );
             }
+            if !catalog.malformed_mr_files.is_empty() {
+                let (path, reason) = &catalog.malformed_mr_files[0];
+                bail!(
+                    "exported directory {} contains {} malformed MR file(s) (first: {}: {})",
+                    export_dir.display(),
+                    catalog.malformed_mr_files.len(),
+                    path.display(),
+                    reason
+                );
+            }
             if catalog.series.is_empty() {
                 bail!(
                     "PRIDE export {} produced zero readable MR series",
                     export_dir.display()
                 );
             }
-            for requested_uid in &invocation.series_uids {
-                if !catalog.series.contains_key(requested_uid) {
+            let requested_set: BTreeSet<&str> =
+                invocation.series_uids.iter().map(String::as_str).collect();
+            for requested_uid in &requested_set {
+                if !catalog.series.contains_key(*requested_uid) {
                     bail!(
                         "requested SeriesInstanceUID '{}' was not found among exported MR series in {}",
                         requested_uid,
                         export_dir.display()
+                    );
+                }
+            }
+            for exported_uid in catalog.series.keys() {
+                if !requested_set.contains(exported_uid.as_str()) {
+                    bail!(
+                        "PRIDE export {} contained unrequested MR SeriesInstanceUID '{}'",
+                        export_dir.display(),
+                        exported_uid
                     );
                 }
             }
@@ -302,8 +335,8 @@ fn run_self_check(
     check_available_memory(manifest.self_check.min_free_ram_mib)?;
 
     for asset in &manifest.assets {
-        let asset_path = manifest
-            .resolve_confined_file(bundle_dir, &asset.relative_path)
+        let (asset_path, mut asset_file) = manifest
+            .open_confined_file(bundle_dir, &asset.relative_path)
             .with_context(|| format!("resolving pinned asset '{}'", asset.id))?;
         let Some(expected_sha) = asset.file_sha256.as_deref() else {
             bail!(
@@ -312,7 +345,7 @@ fn run_self_check(
                 asset_path.display()
             );
         };
-        let actual_sha = sha256_file(&asset_path)?;
+        let actual_sha = sha256_reader(&mut asset_file, &asset_path)?;
         if !actual_sha.eq_ignore_ascii_case(expected_sha) {
             bail!(
                 "SHA-256 mismatch for asset '{}' ({}): expected {}, got {}",
@@ -325,8 +358,8 @@ fn run_self_check(
     }
 
     if let Some(ref cmd_rel) = manifest.self_check.command {
-        let cmd_path = manifest
-            .resolve_confined_file(bundle_dir, cmd_rel)
+        let (cmd_path, mut cmd_file) = manifest
+            .open_confined_file(bundle_dir, cmd_rel)
             .context("resolving preflight self-check command")?;
         let expected_cmd_sha = manifest
             .self_check
@@ -345,7 +378,7 @@ fn run_self_check(
                     cmd_rel
                 )
             })?;
-        let actual_cmd_sha = sha256_file(&cmd_path)?;
+        let actual_cmd_sha = sha256_reader(&mut cmd_file, &cmd_path)?;
         if !actual_cmd_sha.eq_ignore_ascii_case(expected_cmd_sha) {
             bail!(
                 "SHA-256 mismatch for self-check command {}: expected {}, got {}",
@@ -353,6 +386,24 @@ fn run_self_check(
                 expected_cmd_sha,
                 actual_cmd_sha
             );
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            let opened_meta = cmd_file.metadata().with_context(|| {
+                format!("stat opened self-check command {}", cmd_path.display())
+            })?;
+            let path_meta = fs::symlink_metadata(&cmd_path)
+                .with_context(|| format!("lstat self-check command {}", cmd_path.display()))?;
+            if path_meta.file_type().is_symlink()
+                || opened_meta.dev() != path_meta.dev()
+                || opened_meta.ino() != path_meta.ino()
+            {
+                bail!(
+                    "self-check command {} changed on disk after SHA-256 verification",
+                    cmd_path.display()
+                );
+            }
         }
         let fallback_log = bundle_dir.join("self-check.log");
         let target_log = log_path.unwrap_or(&fallback_log);
@@ -366,22 +417,14 @@ fn check_available_memory(min_free_ram_mib: u64) -> Result<()> {
     if min_free_ram_mib == 0 {
         return Ok(());
     }
-    #[cfg(target_os = "linux")]
-    {
-        if let Ok(meminfo) = fs::read_to_string("/proc/meminfo") {
-            if let Some(avail_kib) = meminfo.lines().find_map(|line| {
-                line.strip_prefix("MemAvailable:")
-                    .and_then(|rest| rest.split_whitespace().next())
-                    .and_then(|num| num.parse::<u64>().ok())
-            }) {
-                let avail_mib = avail_kib / 1024;
-                if avail_mib < min_free_ram_mib {
-                    bail!(
-                        "insufficient available memory: {avail_mib} MiB available, manifest requires at least {min_free_ram_mib} MiB"
-                    );
-                }
-            }
-        }
+    let sys = System::new_with_specifics(
+        RefreshKind::nothing().with_memory(MemoryRefreshKind::everything()),
+    );
+    let avail_mib = sys.available_memory() / (1024 * 1024);
+    if avail_mib < min_free_ram_mib {
+        bail!(
+            "insufficient available memory: {avail_mib} MiB available, manifest requires at least {min_free_ram_mib} MiB"
+        );
     }
     Ok(())
 }

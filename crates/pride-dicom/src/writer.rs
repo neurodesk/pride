@@ -154,8 +154,13 @@ pub fn write_derived_classic_series(
             };
             let encoded = raw_slices
                 .into_iter()
-                .map(|row_vals| row_vals.into_iter().map(|v| rescale.encode(v)).collect())
-                .collect::<Vec<Vec<u16>>>();
+                .map(|row_vals| {
+                    row_vals
+                        .into_iter()
+                        .map(|v| rescale.encode(v))
+                        .collect::<Result<Vec<u16>>>()
+                })
+                .collect::<Result<Vec<Vec<u16>>>>()?;
             let rwvm = rescale.build_rwvm_item(lut_label, lut_explanation, ucum_code, ucum_meaning);
             (
                 encoded,
@@ -177,175 +182,182 @@ pub fn write_derived_classic_series(
 
     let new_series_uid = new_uid();
     let total_slices = slices.len();
-    let mut written = Vec::with_capacity(total_slices);
+    let mut created_files: Vec<PathBuf> = Vec::with_capacity(total_slices);
 
-    for (idx, (slice, pixels)) in slices.into_iter().zip(pixel_slices).enumerate() {
-        let mut object = slice.object;
-        for &tag in STALE_STANDARD_TAGS {
-            object.remove_element(tag);
-        }
-
-        let new_sop_uid = new_uid();
-        let (series_description, image_type, derivation_description) = match mode {
-            DerivedOutputMode::LabelMap {
-                series_description,
-                image_type,
-                derivation_description,
+    let write_result: Result<()> = (|| {
+        for (idx, (slice, pixels)) in slices.into_iter().zip(pixel_slices).enumerate() {
+            let mut object = slice.object;
+            for &tag in STALE_STANDARD_TAGS {
+                object.remove_element(tag);
             }
-            | DerivedOutputMode::QuantitativeMap {
-                series_description,
-                image_type,
-                derivation_description,
-                ..
-            } => (series_description, image_type, derivation_description),
-        };
 
-        put_str(
-            &mut object,
-            tags::SOP_CLASS_UID,
-            VR::UI,
-            CLASSIC_MR_IMAGE_STORAGE,
-        );
-        put_str(&mut object, tags::SOP_INSTANCE_UID, VR::UI, &new_sop_uid);
-        put_str(
-            &mut object,
-            tags::SERIES_INSTANCE_UID,
-            VR::UI,
-            &new_series_uid,
-        );
-        put_str(&mut object, tags::IMAGE_TYPE, VR::CS, image_type);
-        put_str(
-            &mut object,
-            tags::SERIES_DESCRIPTION,
-            VR::LO,
-            series_description,
-        );
-        put_str(
-            &mut object,
-            tags::DERIVATION_DESCRIPTION,
-            VR::ST,
-            derivation_description,
-        );
-        put_str(
-            &mut object,
-            tags::INSTANCE_NUMBER,
-            VR::IS,
-            (idx + 1).to_string(),
-        );
-        put_str(
-            &mut object,
-            tags::SLICE_LOCATION,
-            VR::DS,
-            format_ds(slice.projection),
-        );
-        put_str(&mut object, tags::ECHO_TIME, VR::DS, "");
-
-        let source_item = InMemDicomObject::from_element_iter([
-            DataElement::new(Tag(0x0008, 0x1150), VR::UI, CLASSIC_MR_IMAGE_STORAGE),
-            DataElement::new(Tag(0x0008, 0x1155), VR::UI, slice.sop_instance_uid),
-        ]);
-        object.put_element(DataElement::new(
-            tags::SOURCE_IMAGE_SEQUENCE,
-            VR::SQ,
-            DataSetSequence::from(vec![source_item]),
-        ));
-
-        if let Some(ref rwvm_item) = rwvm {
-            object.put_element(DataElement::new(
-                tags::REAL_WORLD_VALUE_MAPPING_SEQUENCE,
-                VR::SQ,
-                DataSetSequence::from(vec![rwvm_item.clone()]),
-            ));
-        }
-        if is_quantitative {
-            put_u16(&mut object, tags::PIXEL_PADDING_VALUE, 0);
-        }
-
-        put_u16(&mut object, tags::BITS_ALLOCATED, 16);
-        put_u16(&mut object, tags::BITS_STORED, 16);
-        put_u16(&mut object, tags::HIGH_BIT, 15);
-        put_u16(&mut object, tags::PIXEL_REPRESENTATION, 0);
-        put_u16(&mut object, tags::SAMPLES_PER_PIXEL, 1);
-        put_str(
-            &mut object,
-            tags::PHOTOMETRIC_INTERPRETATION,
-            VR::CS,
-            "MONOCHROME2",
-        );
-        put_str(&mut object, tags::RESCALE_SLOPE, VR::DS, format_ds(slope));
-        put_str(
-            &mut object,
-            tags::RESCALE_INTERCEPT,
-            VR::DS,
-            format_ds(intercept),
-        );
-        put_str(&mut object, tags::RESCALE_TYPE, VR::LO, &rescale_type);
-
-        if let Some((ref wc, ref ww)) = window {
-            put_str(&mut object, tags::WINDOW_CENTER, VR::DS, wc);
-            put_str(&mut object, tags::WINDOW_WIDTH, VR::DS, ww);
-        }
-
-        let win_pair = window.as_ref().map(|(c, w)| (c.as_str(), w.as_str()));
-        update_philips_derived_metadata(
-            &mut object,
-            idx + 1,
-            total_slices,
-            slope,
-            intercept,
-            win_pair,
-        )?;
-
-        object.put_element(DataElement::new(
-            tags::PIXEL_DATA,
-            VR::OW,
-            PrimitiveValue::U16(pixels.into()),
-        ));
-
-        let file = object
-            .with_meta(
-                FileMetaTableBuilder::new()
-                    .transfer_syntax(uids::EXPLICIT_VR_LITTLE_ENDIAN)
-                    .media_storage_sop_class_uid(CLASSIC_MR_IMAGE_STORAGE)
-                    .media_storage_sop_instance_uid(&new_sop_uid),
-            )
-            .map_err(|err| DicomError::DicomWrite {
-                path: output_dir.to_path_buf(),
-                detail: err.to_string(),
-            })?;
-
-        let out_path = output_dir.join(derived_filename(series_index, idx + 1));
-        let out_file = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&out_path)
-            .map_err(|err| {
-                if err.kind() == io::ErrorKind::AlreadyExists {
-                    DicomError::OutputNotEmpty {
-                        path: out_path.clone(),
-                    }
-                } else {
-                    DicomError::Io {
-                        action: "creating derived DICOM file",
-                        path: out_path.clone(),
-                        source: err,
-                    }
+            let new_sop_uid = new_uid();
+            let (series_description, image_type, derivation_description) = match mode {
+                DerivedOutputMode::LabelMap {
+                    series_description,
+                    image_type,
+                    derivation_description,
                 }
-            })?;
-        if let Err(err) = file.write_all(BufWriter::new(out_file)) {
-            let _ = fs::remove_file(&out_path);
-            for prev in &written {
-                let _ = fs::remove_file(prev);
+                | DerivedOutputMode::QuantitativeMap {
+                    series_description,
+                    image_type,
+                    derivation_description,
+                    ..
+                } => (series_description, image_type, derivation_description),
+            };
+
+            put_str(
+                &mut object,
+                tags::SOP_CLASS_UID,
+                VR::UI,
+                CLASSIC_MR_IMAGE_STORAGE,
+            );
+            put_str(&mut object, tags::SOP_INSTANCE_UID, VR::UI, &new_sop_uid);
+            put_str(
+                &mut object,
+                tags::SERIES_INSTANCE_UID,
+                VR::UI,
+                &new_series_uid,
+            );
+            put_str(&mut object, tags::IMAGE_TYPE, VR::CS, image_type);
+            put_str(
+                &mut object,
+                tags::SERIES_DESCRIPTION,
+                VR::LO,
+                series_description,
+            );
+            put_str(
+                &mut object,
+                tags::DERIVATION_DESCRIPTION,
+                VR::ST,
+                derivation_description,
+            );
+            put_str(
+                &mut object,
+                tags::INSTANCE_NUMBER,
+                VR::IS,
+                (idx + 1).to_string(),
+            );
+            put_str(
+                &mut object,
+                tags::SLICE_LOCATION,
+                VR::DS,
+                format_ds(slice.projection),
+            );
+            put_str(&mut object, tags::ECHO_TIME, VR::DS, "");
+
+            let source_item = InMemDicomObject::from_element_iter([
+                DataElement::new(Tag(0x0008, 0x1150), VR::UI, CLASSIC_MR_IMAGE_STORAGE),
+                DataElement::new(Tag(0x0008, 0x1155), VR::UI, slice.sop_instance_uid),
+            ]);
+            object.put_element(DataElement::new(
+                tags::SOURCE_IMAGE_SEQUENCE,
+                VR::SQ,
+                DataSetSequence::from(vec![source_item]),
+            ));
+
+            if let Some(ref rwvm_item) = rwvm {
+                object.put_element(DataElement::new(
+                    tags::REAL_WORLD_VALUE_MAPPING_SEQUENCE,
+                    VR::SQ,
+                    DataSetSequence::from(vec![rwvm_item.clone()]),
+                ));
             }
-            return Err(DicomError::DicomWrite {
-                path: out_path,
-                detail: err.to_string(),
-            });
+            if is_quantitative {
+                put_u16(&mut object, tags::PIXEL_PADDING_VALUE, 0);
+            }
+
+            put_u16(&mut object, tags::BITS_ALLOCATED, 16);
+            put_u16(&mut object, tags::BITS_STORED, 16);
+            put_u16(&mut object, tags::HIGH_BIT, 15);
+            put_u16(&mut object, tags::PIXEL_REPRESENTATION, 0);
+            put_u16(&mut object, tags::SAMPLES_PER_PIXEL, 1);
+            put_str(
+                &mut object,
+                tags::PHOTOMETRIC_INTERPRETATION,
+                VR::CS,
+                "MONOCHROME2",
+            );
+            put_str(&mut object, tags::RESCALE_SLOPE, VR::DS, format_ds(slope));
+            put_str(
+                &mut object,
+                tags::RESCALE_INTERCEPT,
+                VR::DS,
+                format_ds(intercept),
+            );
+            put_str(&mut object, tags::RESCALE_TYPE, VR::LO, &rescale_type);
+
+            if let Some((ref wc, ref ww)) = window {
+                put_str(&mut object, tags::WINDOW_CENTER, VR::DS, wc);
+                put_str(&mut object, tags::WINDOW_WIDTH, VR::DS, ww);
+            }
+
+            let win_pair = window.as_ref().map(|(c, w)| (c.as_str(), w.as_str()));
+            update_philips_derived_metadata(
+                &mut object,
+                idx + 1,
+                total_slices,
+                slope,
+                intercept,
+                win_pair,
+            )?;
+
+            object.put_element(DataElement::new(
+                tags::PIXEL_DATA,
+                VR::OW,
+                PrimitiveValue::U16(pixels.into()),
+            ));
+
+            let file = object
+                .with_meta(
+                    FileMetaTableBuilder::new()
+                        .transfer_syntax(uids::EXPLICIT_VR_LITTLE_ENDIAN)
+                        .media_storage_sop_class_uid(CLASSIC_MR_IMAGE_STORAGE)
+                        .media_storage_sop_instance_uid(&new_sop_uid),
+                )
+                .map_err(|err| DicomError::DicomWrite {
+                    path: output_dir.to_path_buf(),
+                    detail: err.to_string(),
+                })?;
+
+            let out_path = output_dir.join(derived_filename(series_index, idx + 1));
+            let out_file = OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&out_path)
+                .map_err(|err| {
+                    if err.kind() == io::ErrorKind::AlreadyExists {
+                        DicomError::OutputNotEmpty {
+                            path: out_path.clone(),
+                        }
+                    } else {
+                        DicomError::Io {
+                            action: "creating derived DICOM file",
+                            path: out_path.clone(),
+                            source: err,
+                        }
+                    }
+                })?;
+            // Record ownership immediately after create_new succeeds so any subsequent error
+            // rolls back only files created by this call.
+            created_files.push(out_path.clone());
+            file.write_all(BufWriter::new(out_file))
+                .map_err(|err| DicomError::DicomWrite {
+                    path: out_path,
+                    detail: err.to_string(),
+                })?;
         }
-        written.push(out_path);
+        Ok(())
+    })();
+
+    if let Err(err) = write_result {
+        for owned in &created_files {
+            let _ = fs::remove_file(owned);
+        }
+        return Err(err);
     }
 
-    Ok(written)
+    Ok(created_files)
 }
 
 fn load_and_validate_stack(
@@ -355,7 +367,7 @@ fn load_and_validate_stack(
     let mut expected_plane: Option<PlaneGeometry> = None;
     let mut expected_series: Option<String> = None;
     let mut expected_study: Option<String> = None;
-    let mut expected_for: Option<Option<String>> = None;
+    let mut expected_for: Option<String> = None;
 
     for path in paths {
         let raw_meta = read_raw_part10_meta(path)?.ok_or_else(|| DicomError::InvalidAttribute {
@@ -368,6 +380,13 @@ fn load_and_validate_stack(
             detail: err.to_string(),
         })?;
         let inner: &InMemDicomObject = &obj;
+        if inner.element(tags::PIXEL_DATA).is_err() {
+            return Err(DicomError::InvalidAttribute {
+                path: path.clone(),
+                attribute: "PixelData",
+                detail: "source MR image is missing PixelData".to_string(),
+            });
+        }
         let sop_class = read_trimmed_str(inner, tags::SOP_CLASS_UID).ok_or_else(|| {
             DicomError::InvalidAttribute {
                 path: path.clone(),
@@ -422,7 +441,13 @@ fn load_and_validate_stack(
                 detail: "missing or empty".to_string(),
             }
         })?;
-        let for_uid = read_trimmed_str(inner, tags::FRAME_OF_REFERENCE_UID);
+        let for_uid = read_trimmed_str(inner, tags::FRAME_OF_REFERENCE_UID).ok_or_else(|| {
+            DicomError::InvalidAttribute {
+                path: path.clone(),
+                attribute: "FrameOfReferenceUID",
+                detail: "missing or empty".to_string(),
+            }
+        })?;
 
         match &expected_series {
             Some(prev) if prev != &series_uid => {
@@ -785,5 +810,114 @@ mod tests {
                 .trim_end_matches(['\0', ' ']),
             src_sops[0]
         );
+    }
+
+    #[test]
+    fn rejects_missing_for_or_pixel_data_and_rolls_back_on_slice_collision() {
+        let temp = tempfile::tempdir().unwrap();
+        let series_uid = new_uid();
+        let study_uid = new_uid();
+        let for_uid = new_uid();
+
+        let make_slice = |name: &str, z: f64, with_for: bool, with_pixels: bool| {
+            let sop = new_uid();
+            let mut obj = InMemDicomObject::new_empty();
+            put_str(
+                &mut obj,
+                tags::SOP_CLASS_UID,
+                VR::UI,
+                CLASSIC_MR_IMAGE_STORAGE,
+            );
+            put_str(&mut obj, tags::SOP_INSTANCE_UID, VR::UI, &sop);
+            put_str(&mut obj, tags::SERIES_INSTANCE_UID, VR::UI, &series_uid);
+            put_str(&mut obj, tags::STUDY_INSTANCE_UID, VR::UI, &study_uid);
+            if with_for {
+                put_str(&mut obj, tags::FRAME_OF_REFERENCE_UID, VR::UI, &for_uid);
+            }
+            put_u16(&mut obj, tags::ROWS, 2);
+            put_u16(&mut obj, tags::COLUMNS, 2);
+            put_str(&mut obj, tags::PIXEL_SPACING, VR::DS, "1\\1");
+            put_str(
+                &mut obj,
+                tags::IMAGE_ORIENTATION_PATIENT,
+                VR::DS,
+                "1\\0\\0\\0\\1\\0",
+            );
+            put_str(
+                &mut obj,
+                tags::IMAGE_POSITION_PATIENT,
+                VR::DS,
+                format!("0\\0\\{z}"),
+            );
+            if with_pixels {
+                obj.put_element(DataElement::new(
+                    tags::PIXEL_DATA,
+                    VR::OW,
+                    PrimitiveValue::U16(vec![100_u16; 4].into()),
+                ));
+            }
+            let path = temp.path().join(name);
+            obj.with_meta(
+                FileMetaTableBuilder::new()
+                    .transfer_syntax(uids::EXPLICIT_VR_LITTLE_ENDIAN)
+                    .media_storage_sop_class_uid(CLASSIC_MR_IMAGE_STORAGE)
+                    .media_storage_sop_instance_uid(&sop),
+            )
+            .unwrap()
+            .write_to_file(&path)
+            .unwrap();
+            path
+        };
+
+        let no_for = make_slice("no_for.dcm", 0.0, false, true);
+        let no_pix = make_slice("no_pix.dcm", 0.0, true, false);
+        let valid_0 = make_slice("valid_0.dcm", 0.0, true, true);
+        let valid_1 = make_slice("valid_1.dcm", 3.0, true, true);
+
+        let vol = NiftiVolume::from_array(
+            Array3::from_elem((2, 2, 2), 1.0_f32),
+            [
+                [-1.0, 0.0, 0.0, 0.0],
+                [0.0, -1.0, 0.0, 0.0],
+                [0.0, 0.0, 3.0, 0.0],
+                [0.0, 0.0, 0.0, 1.0],
+            ],
+        )
+        .unwrap();
+        let mode = DerivedOutputMode::LabelMap {
+            series_description: "Labels".to_string(),
+            image_type: "DERIVED\\PRIMARY\\OTHER\\SEGMENTATION".to_string(),
+            derivation_description: "test".to_string(),
+        };
+
+        assert!(write_derived_classic_series(
+            &vol,
+            &[no_for],
+            &temp.path().join("out_no_for"),
+            1,
+            &mode
+        )
+        .is_err());
+        assert!(write_derived_classic_series(
+            &vol,
+            &[no_pix],
+            &temp.path().join("out_no_pix"),
+            1,
+            &mode
+        )
+        .is_err());
+
+        // Pre-create slice 2 to simulate a collision; slice 1 must roll back while pre-existing slice 2 stays intact.
+        let collide_dir = temp.path().join("collide_out");
+        fs::create_dir_all(&collide_dir).unwrap();
+        let pre_existing = collide_dir.join(derived_filename(1, 2));
+        fs::write(&pre_existing, b"other-writer").unwrap();
+
+        assert!(
+            write_derived_classic_series(&vol, &[valid_0, valid_1], &collide_dir, 1, &mode)
+                .is_err()
+        );
+        assert!(!collide_dir.join(derived_filename(1, 1)).exists());
+        assert_eq!(fs::read(&pre_existing).unwrap(), b"other-writer");
     }
 }

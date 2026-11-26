@@ -95,7 +95,12 @@ $Lines += Get-ChildItem -LiteralPath $Root -Recurse -File -Force |
 Set-Content -LiteralPath (Join-Path $OutDir 'BUNDLE-MANIFEST.txt') -Value $Lines -Encoding UTF8
 
 if ($Zip) {
-    if (Test-Path -LiteralPath $Zip) { Remove-Item -LiteralPath $Zip }
+    if (Test-Path -LiteralPath $Zip) {
+        if (-not $Force) {
+            throw "Zip archive '$Zip' already exists; pass -Force to overwrite it"
+        }
+        Remove-Item -LiteralPath $Zip -Force
+    }
     $ZipInputs = @(Get-ChildItem -LiteralPath $OutDir -Force | ForEach-Object { $_.FullName })
     Compress-Archive -LiteralPath $ZipInputs -DestinationPath $Zip
 }

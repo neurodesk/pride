@@ -42,34 +42,35 @@ pub struct JobWorkspace {
     pub derived_dir: PathBuf,
 }
 
+const GUID_LOCK_DIR_NAME: &str = ".pride-job.lock";
+
 impl JobWorkspace {
-    /// Prepare a fresh job workspace with atomic exclusive reservation of `work_dir`, rejecting
-    /// symlinked roots, pre-existing `DICOM_*` exports, pre-existing work directories, and
-    /// non-empty output directories before mutating work state.
+    /// Prepare a fresh job workspace with an atomic GUID-level reservation (`<input_dir>/.pride-job.lock`)
+    /// and exclusive `work_dir` creation, rejecting symlinked roots, concurrent apps targeting the same
+    /// GUID, pre-existing `DICOM_*` exports, pre-existing work directories, and non-empty output directories.
     ///
     /// # Errors
     /// Returns [`PrideError::DirectoryNotClean`], [`PrideError::SymlinkRefused`], or [`PrideError::Io`].
     pub fn prepare(env: &PrideEnvironment, guid: &str, work_dir_name: &str) -> Result<Self> {
-        let input_dir = env.input_root.join(guid);
-        let output_dir = env.output_root.join(guid);
-        let work_dir = input_dir.join(work_dir_name);
-        let derived_dir = work_dir.join("derived-dicom");
-
         // Reject symbolic links at the roots or GUID directories before creating anything.
-        for path in [&env.input_root, &env.output_root, &input_dir, &output_dir] {
+        for path in [&env.input_root, &env.output_root] {
+            reject_if_symlink(path)?;
+        }
+        let raw_input_dir = env.input_root.join(guid);
+        let raw_output_dir = env.output_root.join(guid);
+        for path in [&raw_input_dir, &raw_output_dir] {
             reject_if_symlink(path)?;
         }
 
-        // Check existing output directory BEFORE creating work directories.
-        if output_dir.exists() {
-            ensure_empty_dir(&output_dir)?;
+        // Pre-check existing directories BEFORE mutating anything.
+        if raw_output_dir.exists() {
+            ensure_empty_dir(&raw_output_dir)?;
         }
-        // Reject any pre-existing DICOM_<id> export directory so stale data is never reused.
-        if input_dir.exists() {
-            ensure_no_prior_exports(&input_dir)?;
+        if raw_input_dir.exists() {
+            ensure_no_prior_exports(&raw_input_dir)?;
         }
 
-        for dir in [&input_dir, &output_dir] {
+        for dir in [&raw_input_dir, &raw_output_dir] {
             fs::create_dir_all(dir).map_err(|source| PrideError::Io {
                 action: "creating GUID directory",
                 path: dir.clone(),
@@ -77,31 +78,76 @@ impl JobWorkspace {
             })?;
             reject_if_symlink(dir)?;
         }
-        ensure_empty_dir(&output_dir)?;
 
-        // Atomically reserve work_dir so concurrent runs on the same GUID cannot race.
-        match fs::create_dir(&work_dir) {
+        let canon_input_root = canonicalize_dir(&env.input_root, "input root")?;
+        let canon_output_root = canonicalize_dir(&env.output_root, "output root")?;
+        let input_dir = canonicalize_dir(&raw_input_dir, "GUID input directory")?;
+        let output_dir = canonicalize_dir(&raw_output_dir, "GUID output directory")?;
+        if !input_dir.starts_with(&canon_input_root) {
+            return Err(PrideError::SymlinkRefused {
+                path: raw_input_dir,
+            });
+        }
+        if !output_dir.starts_with(&canon_output_root) {
+            return Err(PrideError::SymlinkRefused {
+                path: raw_output_dir,
+            });
+        }
+
+        // Atomically claim a GUID-level reservation so two apps with different work_dir_name values
+        // cannot share the same GUID export/output directories.
+        let guid_lock = input_dir.join(GUID_LOCK_DIR_NAME);
+        match fs::create_dir(&guid_lock) {
             Ok(()) => {}
             Err(err) if err.kind() == ErrorKind::AlreadyExists => {
                 return Err(PrideError::DirectoryNotClean {
-                    kind: "work directory",
-                    path: work_dir,
+                    kind: "GUID job reservation",
+                    path: guid_lock,
                 });
             }
             Err(source) => {
                 return Err(PrideError::Io {
-                    action: "reserving work directory",
-                    path: work_dir,
+                    action: "reserving GUID workspace",
+                    path: guid_lock,
                     source,
                 });
             }
         }
 
-        fs::create_dir(&derived_dir).map_err(|source| PrideError::Io {
-            action: "creating derived staging directory",
-            path: derived_dir.clone(),
-            source,
-        })?;
+        let work_dir = input_dir.join(work_dir_name);
+        let derived_dir = work_dir.join("derived-dicom");
+        let setup: Result<()> = (|| {
+            ensure_empty_dir(&output_dir)?;
+            ensure_no_prior_exports(&input_dir)?;
+            reject_if_symlink(&work_dir)?;
+            match fs::create_dir(&work_dir) {
+                Ok(()) => {}
+                Err(err) if err.kind() == ErrorKind::AlreadyExists => {
+                    return Err(PrideError::DirectoryNotClean {
+                        kind: "work directory",
+                        path: work_dir.clone(),
+                    });
+                }
+                Err(source) => {
+                    return Err(PrideError::Io {
+                        action: "reserving work directory",
+                        path: work_dir.clone(),
+                        source,
+                    });
+                }
+            }
+            fs::create_dir(&derived_dir).map_err(|source| PrideError::Io {
+                action: "creating derived staging directory",
+                path: derived_dir.clone(),
+                source,
+            })?;
+            Ok(())
+        })();
+
+        if let Err(err) = setup {
+            let _ = fs::remove_dir(&guid_lock);
+            return Err(err);
+        }
 
         Ok(Self {
             input_dir,
@@ -110,6 +156,15 @@ impl JobWorkspace {
             derived_dir,
         })
     }
+}
+
+fn canonicalize_dir(path: &Path, action: &'static str) -> Result<PathBuf> {
+    reject_if_symlink(path)?;
+    fs::canonicalize(path).map_err(|source| PrideError::Io {
+        action,
+        path: path.to_path_buf(),
+        source,
+    })
 }
 
 /// Refuse `path` if it exists and is a symbolic link.
@@ -253,6 +308,9 @@ mod tests {
         let ws = JobWorkspace::prepare(&env, "job1", "app-work").unwrap();
         assert!(ws.work_dir.is_dir());
         assert!(JobWorkspace::prepare(&env, "job1", "app-work").is_err());
+        // A second app with a DIFFERENT work_dir_name must also be blocked on the same GUID.
+        assert!(JobWorkspace::prepare(&env, "job1", "other-app-work").is_err());
+        assert!(!env.input_root.join("job1").join("other-app-work").exists());
 
         // Non-empty output directory must fail BEFORE creating work directory.
         fs::create_dir_all(env.output_root.join("job2")).unwrap();

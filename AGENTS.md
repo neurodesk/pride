@@ -10,7 +10,7 @@
 - Run `pride-runner self-check --manifest app.toml` **before** invoking the PRIDE exporter so missing DLLs, broken runtimes, or corrupted model hashes fail fast.
 - For scanner-aligned Classic MR outputs, clone the matching source slice (preserving patient/study/Frame of Reference context), sample derived NIfTI volumes in physical LPS coordinates (`LPS -> RAS`), assign fresh `2.25.<uuid>` Series/SOP UIDs, and keep Philips private scaling (`(2005,xx0D/xx0E)`, `(2005,xx09/xx0A)`) and private windows (`(2005,xx0F/xx10)`) consistent with the encoded values.
 - For quantitative Philips MR reads (e.g., MAPSS T1rho/T2, DESS RSS), decode per-frame Philips floating-point signal values `FP = (SV * RS + RI) / (RS * SS)` whenever Philips private Scale Slope `(2005,xx0E)` is present. Never silently substitute defaults for missing acquisition timing metadata (such as spin-lock times `TSL`).
-- Offline Windows bundles must pin all upstream binaries and model weights by SHA-256 (never unpinned moving branches), emit `BUNDLE-MANIFEST.txt`, include all third-party license/notice files, and pass Windows Server Core Docker e2e checks (`none`, `vc2019`, and a negative control stripping app-local VC++ DLLs).
+- Offline Windows bundles must pin all upstream binaries and model weights by SHA-256 (never unpinned moving branches), emit `BUNDLE-MANIFEST.txt`, and include all third-party license/notice files. GitHub Actions (`windows-2022`) builds, extracts, verifies `BUNDLE-MANIFEST.txt`, and runs `self-check` for the Phase 0 `probe` bundle; Windows Server Core container checks (`none`, `vc2019`, and VC++ DLL-removal negative control) are required before releasing ONNX/VC++-dependent app bundles (Tier 2/3).
 
 ## Rust Implementation Practices
 

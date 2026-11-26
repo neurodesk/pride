@@ -1,10 +1,14 @@
 //! Philips private DICOM creator resolution, Implicit/Explicit VR private decoding,
 //! floating-point intensity decoding, and write-side scaling/window normalization.
 
+use std::io::Cursor;
+
+use dicom::core::header::HasLength;
 use dicom::core::{DataElement, PrimitiveValue, Tag, VR};
 use dicom::dictionary_std::tags;
 use dicom::object::mem::InMemElement;
 use dicom::object::InMemDicomObject;
+use dicom::transfer_syntax::entries::IMPLICIT_VR_LITTLE_ENDIAN;
 use serde::Serialize;
 
 use crate::{DicomError, Result};
@@ -154,10 +158,84 @@ pub fn find_private_creator_block(
 }
 
 /// Return the first item inside Philips `MR Image Attributes Sequence (2005,xx0F)` if present.
-pub fn find_philips_private_frame_attrs(object: &InMemDicomObject) -> Option<&InMemDicomObject> {
-    let block = find_private_creator_block(object, PHILIPS_MR_GROUP, PHILIPS_MR_IMAGING_DD_005)?;
+///
+/// Handles both parsed `SQ` sequences (Explicit VR / undefined-length Implicit VR) and
+/// defined-length `VR::UN` raw byte sequences (Implicit VR Little Endian per DICOM PS3.5 §6.2.2).
+///
+/// # Errors
+/// Returns [`DicomError::Scaling`] if `(2005,xx0F)` is present but cannot be parsed as a DICOM sequence item.
+pub fn find_philips_private_frame_attrs(
+    object: &InMemDicomObject,
+) -> Result<Option<InMemDicomObject>> {
+    let Some(block) =
+        find_private_creator_block(object, PHILIPS_MR_GROUP, PHILIPS_MR_IMAGING_DD_005)
+    else {
+        return Ok(None);
+    };
     let seq_tag = private_tag(PHILIPS_MR_GROUP, block, PHILIPS_MR_DD005_IMAGE_ATTRS_SEQ);
-    object.element(seq_tag).ok()?.items()?.first()
+    let Ok(element) = object.element(seq_tag) else {
+        return Ok(None);
+    };
+    if let Some(items) = element.items() {
+        return Ok(items.first().cloned());
+    }
+    if matches!(element.vr(), VR::UN | VR::OB | VR::OW) {
+        let bytes = element.to_bytes().map_err(|err| DicomError::Scaling {
+            reason: format!("failed reading raw bytes of Philips sequence {seq_tag}: {err}"),
+        })?;
+        if bytes.is_empty() {
+            return Ok(None);
+        }
+        return parse_first_implicit_vr_sequence_item(&bytes, seq_tag).map(Some);
+    }
+    Err(DicomError::Scaling {
+        reason: format!(
+            "Philips private sequence {seq_tag} has unsupported VR {:?}",
+            element.vr()
+        ),
+    })
+}
+
+fn parse_first_implicit_vr_sequence_item(bytes: &[u8], tag: Tag) -> Result<InMemDicomObject> {
+    const ITEM_TAG_LE: [u8; 4] = [0xFE, 0xFF, 0x00, 0xE0];
+    const UNDEFINED_LEN: u32 = 0xFFFF_FFFF;
+
+    if bytes.len() < 8 || bytes[0..4] != ITEM_TAG_LE {
+        return Err(DicomError::Scaling {
+            reason: format!(
+                "Philips private sequence {tag} raw UN payload does not start with a DICOM Item tag"
+            ),
+        });
+    }
+    let item_len = u32::from_le_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]);
+    let payload = if item_len == UNDEFINED_LEN {
+        const ITEM_DELIM_LE: [u8; 8] = [0xFE, 0xFF, 0x0D, 0xE0, 0x00, 0x00, 0x00, 0x00];
+        let rest = &bytes[8..];
+        let end = rest
+            .windows(8)
+            .position(|w| w == ITEM_DELIM_LE)
+            .unwrap_or(rest.len());
+        &rest[..end]
+    } else {
+        let end = 8usize
+            .checked_add(item_len as usize)
+            .filter(|&e| e <= bytes.len())
+            .ok_or_else(|| DicomError::Scaling {
+                reason: format!(
+                    "Philips private sequence {tag} item length {item_len} exceeds payload length {}",
+                    bytes.len()
+                ),
+            })?;
+        &bytes[8..end]
+    };
+
+    InMemDicomObject::read_dataset_with_ts(
+        Cursor::new(payload),
+        &IMPLICIT_VR_LITTLE_ENDIAN.erased(),
+    )
+    .map_err(|err| DicomError::Scaling {
+        reason: format!("failed parsing Implicit VR Philips sequence item {tag}: {err}"),
+    })
 }
 
 /// Resolved per-frame intensity scaling parameters (public + Philips private).
@@ -177,66 +255,49 @@ impl PhilipsIntensityScaling {
     /// Extract public and Philips private intensity scaling from a Classic MR object or
     /// Enhanced MR functional-group item (including `Philips MR Imaging DD 005` nested
     /// `MR Image Attributes Sequence` when present).
-    pub fn from_object(object: &InMemDicomObject) -> Self {
-        let (mut rs, mut ri, mut ss, mut si) = extract_direct_scaling(object);
-        if let Some(priv_attrs) = find_philips_private_frame_attrs(object) {
-            let (p_rs, p_ri, p_ss, p_si) = extract_direct_scaling(priv_attrs);
-            if rs.is_none() {
-                rs = p_rs;
-            }
-            if ri.is_none() {
-                ri = p_ri;
-            }
-            if ss.is_none() {
-                ss = p_ss;
-            }
-            if si.is_none() {
-                si = p_si;
-            }
-        }
-        Self {
-            rescale_slope: rs.unwrap_or(1.0),
-            rescale_intercept: ri.unwrap_or(0.0),
-            scale_slope: ss,
-            scale_intercept: si,
-        }
+    ///
+    /// # Errors
+    /// Returns [`DicomError::Scaling`] if any present scaling attribute is malformed or non-positive.
+    pub fn from_object(object: &InMemDicomObject) -> Result<Self> {
+        Self::from_scopes([object])
     }
 
     /// Resolve per-frame scaling across a prioritized sequence of DICOM scopes
     /// (e.g. Enhanced per-frame private attrs -> per-frame pixel transform -> shared FG -> top-level).
-    pub fn from_scopes<'a>(scopes: impl IntoIterator<Item = &'a InMemDicomObject>) -> Self {
+    ///
+    /// # Errors
+    /// Returns [`DicomError::Scaling`] if any present scaling attribute is malformed or non-positive.
+    pub fn from_scopes<'a>(scopes: impl IntoIterator<Item = &'a InMemDicomObject>) -> Result<Self> {
         let mut rs = None;
         let mut ri = None;
         let mut ss = None;
         let mut si = None;
 
         for scope in scopes {
-            for candidate in [find_philips_private_frame_attrs(scope), Some(scope)]
-                .into_iter()
-                .flatten()
-            {
-                let (c_rs, c_ri, c_ss, c_si) = extract_direct_scaling(candidate);
+            let private_item = find_philips_private_frame_attrs(scope)?;
+            for candidate in [private_item.as_ref(), Some(scope)].into_iter().flatten() {
+                let direct = extract_direct_scaling(candidate)?;
                 if rs.is_none() {
-                    rs = c_rs;
+                    rs = direct.rescale_slope;
                 }
                 if ri.is_none() {
-                    ri = c_ri;
+                    ri = direct.rescale_intercept;
                 }
                 if ss.is_none() {
-                    ss = c_ss;
+                    ss = direct.scale_slope;
                 }
                 if si.is_none() {
-                    si = c_si;
+                    si = direct.scale_intercept;
                 }
             }
         }
 
-        Self {
+        Ok(Self {
             rescale_slope: rs.unwrap_or(1.0),
             rescale_intercept: ri.unwrap_or(0.0),
             scale_slope: ss,
             scale_intercept: si,
-        }
+        })
     }
 
     /// Decode a stored pixel value `sv` into Philips quantitative Floating-Point (FP) signal space.
@@ -270,27 +331,42 @@ impl PhilipsIntensityScaling {
     }
 }
 
-fn extract_direct_scaling(
-    object: &InMemDicomObject,
-) -> (Option<f64>, Option<f64>, Option<f64>, Option<f64>) {
-    let mut rs = read_public_f64(object, tags::RESCALE_SLOPE);
-    let mut ri = read_public_f64(object, tags::RESCALE_INTERCEPT);
+struct DirectScaling {
+    rescale_slope: Option<f64>,
+    rescale_intercept: Option<f64>,
+    scale_slope: Option<f64>,
+    scale_intercept: Option<f64>,
+}
+
+fn extract_direct_scaling(object: &InMemDicomObject) -> Result<DirectScaling> {
+    let mut rs = read_optional_positive(
+        object,
+        tags::RESCALE_SLOPE,
+        "RescaleSlope",
+        decode_private_ds,
+    )?;
+    let mut ri = read_optional_finite(
+        object,
+        tags::RESCALE_INTERCEPT,
+        "RescaleIntercept",
+        decode_private_ds,
+    )?;
     let (si, ss) = if let Some(block) =
         find_private_creator_block(object, PHILIPS_MR_GROUP, PHILIPS_MR_IMAGING_DD_001)
     {
         (
-            object
-                .element(private_tag(
-                    PHILIPS_MR_GROUP,
-                    block,
-                    PHILIPS_MR_SCALE_INTERCEPT,
-                ))
-                .ok()
-                .and_then(decode_private_f64),
-            object
-                .element(private_tag(PHILIPS_MR_GROUP, block, PHILIPS_MR_SCALE_SLOPE))
-                .ok()
-                .and_then(decode_private_f64),
+            read_optional_finite(
+                object,
+                private_tag(PHILIPS_MR_GROUP, block, PHILIPS_MR_SCALE_INTERCEPT),
+                "Philips MR Scale Intercept (2005,xx0D)",
+                decode_private_f64,
+            )?,
+            read_optional_positive(
+                object,
+                private_tag(PHILIPS_MR_GROUP, block, PHILIPS_MR_SCALE_SLOPE),
+                "Philips MR Scale Slope (2005,xx0E)",
+                decode_private_f64,
+            )?,
         )
     } else {
         (None, None)
@@ -304,29 +380,72 @@ fn extract_direct_scaling(
             find_private_creator_block(object, PHILIPS_MR_GROUP, PHILIPS_MR_IMAGING_DD_005)
         {
             if ri.is_none() {
-                ri = object
-                    .element(private_tag(
-                        PHILIPS_MR_GROUP,
-                        block,
-                        PHILIPS_MR_DD005_RESCALE_INTERCEPT,
-                    ))
-                    .ok()
-                    .and_then(decode_private_ds);
+                ri = read_optional_finite(
+                    object,
+                    private_tag(PHILIPS_MR_GROUP, block, PHILIPS_MR_DD005_RESCALE_INTERCEPT),
+                    "Philips DD 005 Rescale Intercept (2005,xx09)",
+                    decode_private_ds,
+                )?;
             }
             if rs.is_none() {
-                rs = object
-                    .element(private_tag(
-                        PHILIPS_MR_GROUP,
-                        block,
-                        PHILIPS_MR_DD005_RESCALE_SLOPE,
-                    ))
-                    .ok()
-                    .and_then(decode_private_ds);
+                rs = read_optional_positive(
+                    object,
+                    private_tag(PHILIPS_MR_GROUP, block, PHILIPS_MR_DD005_RESCALE_SLOPE),
+                    "Philips DD 005 Rescale Slope (2005,xx0A)",
+                    decode_private_ds,
+                )?;
             }
         }
     }
 
-    (rs, ri, ss, si)
+    Ok(DirectScaling {
+        rescale_slope: rs,
+        rescale_intercept: ri,
+        scale_slope: ss,
+        scale_intercept: si,
+    })
+}
+
+fn read_optional_finite(
+    object: &InMemDicomObject,
+    tag: Tag,
+    label: &str,
+    decoder: fn(&InMemElement) -> Option<f64>,
+) -> Result<Option<f64>> {
+    let Ok(element) = object.element(tag) else {
+        return Ok(None);
+    };
+    if element_is_empty(element) {
+        return Ok(None);
+    }
+    let val = decoder(element).ok_or_else(|| DicomError::Scaling {
+        reason: format!("invalid or unparseable {label} ({tag})"),
+    })?;
+    Ok(Some(val))
+}
+
+fn read_optional_positive(
+    object: &InMemDicomObject,
+    tag: Tag,
+    label: &str,
+    decoder: fn(&InMemElement) -> Option<f64>,
+) -> Result<Option<f64>> {
+    let Some(val) = read_optional_finite(object, tag, label, decoder)? else {
+        return Ok(None);
+    };
+    if !val.is_finite() || val <= 0.0 {
+        return Err(DicomError::Scaling {
+            reason: format!("non-positive {label} ({tag}): {val}"),
+        });
+    }
+    Ok(Some(val))
+}
+
+fn element_is_empty(element: &InMemElement) -> bool {
+    match element.value() {
+        dicom::core::DicomValue::Primitive(p) => p.is_empty(),
+        _ => false,
+    }
 }
 
 /// Update Philips private slice indexing and scaling metadata on a derived Classic MR instance.
@@ -453,11 +572,6 @@ pub fn update_philips_derived_metadata(
     Ok(())
 }
 
-fn read_public_f64(object: &InMemDicomObject, tag: Tag) -> Option<f64> {
-    let element = object.element(tag).ok()?;
-    decode_private_ds(element)
-}
-
 #[cfg(test)]
 mod tests {
     use dicom::dictionary_std::uids;
@@ -485,7 +599,7 @@ mod tests {
     }
 
     #[test]
-    fn decodes_implicit_vr_un_private_fl_scale_slope_and_roundtrips_from_disk() {
+    fn decodes_implicit_vr_un_private_fl_scale_slope_and_rejects_invalid_slope() {
         let mut obj = InMemDicomObject::new_empty();
         obj.put_element(DataElement::new(
             Tag(PHILIPS_MR_GROUP, 0x0010),
@@ -502,9 +616,23 @@ mod tests {
             VR::UN,
             PrimitiveValue::from(1.5_f32.to_le_bytes().to_vec()),
         ));
-        let scaling = PhilipsIntensityScaling::from_object(&obj);
+        let scaling = PhilipsIntensityScaling::from_object(&obj).unwrap();
         assert_eq!(scaling.scale_slope, Some(0.25));
         assert_eq!(scaling.scale_intercept, Some(1.5));
+
+        // Present but invalid (zero or unparseable) ScaleSlope must fail rather than return None.
+        let mut bad = InMemDicomObject::new_empty();
+        bad.put_element(DataElement::new(
+            Tag(PHILIPS_MR_GROUP, 0x0010),
+            VR::LO,
+            PHILIPS_MR_IMAGING_DD_001,
+        ));
+        bad.put_element(DataElement::new(
+            private_tag(PHILIPS_MR_GROUP, 0x10, PHILIPS_MR_SCALE_SLOPE),
+            VR::FL,
+            PrimitiveValue::from(0.0_f32),
+        ));
+        assert!(PhilipsIntensityScaling::from_object(&bad).is_err());
 
         // Round-trip two Implicit VR Little Endian files with distinct FL ScaleSlopes (0.5 vs 0.25).
         let temp = tempdir().unwrap();
@@ -550,8 +678,47 @@ mod tests {
                 .unwrap();
 
             let loaded = open_file(&path).unwrap();
-            let decoded = PhilipsIntensityScaling::from_object(&loaded);
+            let decoded = PhilipsIntensityScaling::from_object(&loaded).unwrap();
             assert_eq!(decoded.scale_slope, Some(f64::from(expected_ss)));
         }
+    }
+
+    #[test]
+    fn decodes_defined_length_implicit_vr_un_private_sequence_2005_xx0f() {
+        // Build an Implicit VR Little Endian inner item containing Philips DD 001 ScaleSlope = 0.25.
+        let mut inner = InMemDicomObject::new_empty();
+        inner.put_element(DataElement::new(
+            Tag(PHILIPS_MR_GROUP, 0x0010),
+            VR::LO,
+            PHILIPS_MR_IMAGING_DD_001,
+        ));
+        inner.put_element(DataElement::new(
+            private_tag(PHILIPS_MR_GROUP, 0x10, PHILIPS_MR_SCALE_SLOPE),
+            VR::FL,
+            PrimitiveValue::from(0.25_f32),
+        ));
+        let mut item_payload = Vec::new();
+        inner
+            .write_dataset_with_ts(&mut item_payload, &IMPLICIT_VR_LITTLE_ENDIAN.erased())
+            .unwrap();
+        let mut raw_seq = Vec::with_capacity(8 + item_payload.len());
+        raw_seq.extend_from_slice(&[0xFE, 0xFF, 0x00, 0xE0]); // Item tag
+        raw_seq.extend_from_slice(&(item_payload.len() as u32).to_le_bytes()); // Defined length
+        raw_seq.extend_from_slice(&item_payload);
+
+        let mut per_frame = InMemDicomObject::new_empty();
+        per_frame.put_element(DataElement::new(
+            Tag(PHILIPS_MR_GROUP, 0x0014),
+            VR::UN,
+            PrimitiveValue::from(PHILIPS_MR_IMAGING_DD_005.as_bytes().to_vec()),
+        ));
+        per_frame.put_element(DataElement::new(
+            private_tag(PHILIPS_MR_GROUP, 0x14, PHILIPS_MR_DD005_IMAGE_ATTRS_SEQ),
+            VR::UN,
+            PrimitiveValue::from(raw_seq),
+        ));
+
+        let scaling = PhilipsIntensityScaling::from_scopes([&per_frame]).unwrap();
+        assert_eq!(scaling.scale_slope, Some(0.25));
     }
 }

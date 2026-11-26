@@ -6,6 +6,10 @@ param(
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
 
+$BundleItem = Get-Item -LiteralPath $Bundle -Force
+if (($BundleItem.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0) {
+    throw "Bundle root must not be a symbolic link or junction: $Bundle"
+}
 $Root = (Resolve-Path -LiteralPath $Bundle).Path
 $RootWithSep = $Root.TrimEnd('\', '/') + [IO.Path]::DirectorySeparatorChar
 $ManifestFile = Join-Path $Root 'BUNDLE-MANIFEST.txt'
@@ -13,16 +17,32 @@ if (-not (Test-Path -LiteralPath $ManifestFile)) {
     throw "BUNDLE-MANIFEST.txt not found under $Root"
 }
 
+function Assert-NotReparsePoint([string]$PathToCheck) {
+    if (Test-Path -LiteralPath $PathToCheck) {
+        $Item = Get-Item -LiteralPath $PathToCheck -Force
+        if (($Item.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0) {
+            throw "Symbolic link or junction refused inside bundle: $PathToCheck"
+        }
+    }
+}
+
+function Normalize-RelKey([string]$RelPath) {
+    return ($RelPath -replace '/', '\').ToLowerInvariant()
+}
+
 function Resolve-ConfinedPath([string]$RelPath) {
     if ([string]::IsNullOrWhiteSpace($RelPath) -or [IO.Path]::IsPathRooted($RelPath)) {
         throw "Manifest path must be relative: $RelPath"
     }
+    $Current = $Root
     foreach ($seg in ($RelPath -split '[\\/]')) {
-        if ($seg -eq '' -or $seg -eq '.' -or $seg -eq '..') {
+        if ($seg -eq '' -or $seg -eq '.' -or $seg -eq '..' -or $seg.Contains(':')) {
             throw "Unsafe path segment in manifest entry: $RelPath"
         }
+        $Current = Join-Path $Current $seg
+        Assert-NotReparsePoint $Current
     }
-    $Full = [IO.Path]::GetFullPath((Join-Path $Root $RelPath))
+    $Full = [IO.Path]::GetFullPath($Current)
     if (-not $Full.StartsWith($RootWithSep, [StringComparison]::OrdinalIgnoreCase)) {
         throw "Manifest path escapes bundle root: $RelPath"
     }
@@ -30,6 +50,7 @@ function Resolve-ConfinedPath([string]$RelPath) {
 }
 
 $Entries = @{}
+$EntryRelPaths = @{}
 $InTable = $false
 foreach ($Line in Get-Content -LiteralPath $ManifestFile) {
     if ($Line -eq 'SHA-256  path') { $InTable = $true; continue }
@@ -40,31 +61,42 @@ foreach ($Line in Get-Content -LiteralPath $ManifestFile) {
     $Hash = $Matches[1].ToUpperInvariant()
     $Rel  = $Matches[2]
     $null = Resolve-ConfinedPath $Rel
-    if ($Entries.ContainsKey($Rel)) {
-        throw "Duplicate manifest entry: $Rel"
+    $Key  = Normalize-RelKey $Rel
+    if ($Entries.ContainsKey($Key)) {
+        throw "Duplicate manifest entry (normalized): $Rel"
     }
-    $Entries[$Rel] = $Hash
+    $Entries[$Key] = $Hash
+    $EntryRelPaths[$Key] = $Rel
 }
 
 if ($Entries.Count -eq 0) {
     throw "No file entries found in $ManifestFile"
 }
 
-$ActualFiles = Get-ChildItem -LiteralPath $Root -Recurse -File -Force |
-    Where-Object { $_.FullName -ne $ManifestFile } |
+$AllItems = Get-ChildItem -LiteralPath $Root -Recurse -Force
+foreach ($Item in $AllItems) {
+    if (($Item.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0) {
+        throw "Symbolic link or junction refused inside bundle: $($Item.FullName)"
+    }
+}
+
+$ActualFiles = $AllItems |
+    Where-Object { -not $_.PSIsContainer -and $_.FullName -ne $ManifestFile } |
     ForEach-Object { $_.FullName.Substring($RootWithSep.Length) }
 
-foreach ($Rel in $Entries.Keys) {
+foreach ($Key in $Entries.Keys) {
+    $Rel  = $EntryRelPaths[$Key]
     $Full = Resolve-ConfinedPath $Rel
-    if (-not (Test-Path -LiteralPath $Full)) { throw "Missing bundled file: $Rel" }
+    if (-not (Test-Path -LiteralPath $Full -PathType Leaf)) { throw "Missing bundled file: $Rel" }
     $Actual = (Get-FileHash -LiteralPath $Full -Algorithm SHA256).Hash.ToUpperInvariant()
-    if ($Actual -ne $Entries[$Rel]) {
-        throw "SHA-256 mismatch for ${Rel}: expected $($Entries[$Rel]), got $Actual"
+    if ($Actual -ne $Entries[$Key]) {
+        throw "SHA-256 mismatch for ${Rel}: expected $($Entries[$Key]), got $Actual"
     }
 }
 
 foreach ($Rel in $ActualFiles) {
-    if (-not $Entries.ContainsKey($Rel)) {
+    $Key = Normalize-RelKey $Rel
+    if (-not $Entries.ContainsKey($Key)) {
         throw "Unexpected file not listed in BUNDLE-MANIFEST.txt: $Rel"
     }
 }

@@ -8,9 +8,21 @@ use Test::More;
 my $script = File::Spec->catfile($Bin, '..', 'perl', 'pride-launch.pl');
 require $script;
 
-# 1. Per-GUID log naming prevents concurrent job log clobbering.
-is(log_filename_for_args('job_42', '1.2.3'), 'perl_out_job_42.log', 'uses GUID-scoped log filename');
-is(log_filename_for_args('../bad'), 'perl_out.log', 'falls back to default log for invalid GUID');
+# 1. Per-GUID log path stays outside the installation directory (supports read-only installs).
+my $log_dir = tempdir(CLEANUP => 1);
+{
+    local $ENV{PRIDE_LOG_DIR} = $log_dir;
+    is(
+        resolve_log_path('job_42', '1.2.3'),
+        File::Spec->catfile($log_dir, 'pride-launch-job_42.log'),
+        'places GUID-scoped log under PRIDE_LOG_DIR instead of install dir'
+    );
+    is(
+        resolve_log_path('../bad'),
+        File::Spec->catfile($log_dir, 'pride-launch.log'),
+        'falls back to generic log filename for invalid GUID'
+    );
+}
 
 # 2. Rejects missing positional arguments.
 eval { run_trampoline(tempdir(CLEANUP => 1), 'only-guid'); };

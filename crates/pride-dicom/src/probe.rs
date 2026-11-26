@@ -67,8 +67,52 @@ pub struct ProbeReport {
     pub skipped_non_mr_files: usize,
     /// Number of unreadable files that failed DICOM parsing.
     pub unreadable_file_count: usize,
+    /// Number of malformed MR files missing required tags or with invalid scaling.
+    pub malformed_mr_file_count: usize,
     /// Per-series de-identified summaries ordered deterministically.
     pub series: Vec<SeriesProbeSummary>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct OrderedF64(u64);
+
+impl OrderedF64 {
+    fn new(v: f64) -> Self {
+        let normalized = if v == 0.0 { 0.0_f64 } else { v };
+        Self(normalized.to_bits())
+    }
+
+    fn value(self) -> f64 {
+        f64::from_bits(self.0)
+    }
+}
+
+impl Ord for OrderedF64 {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        self.value().total_cmp(&other.value())
+    }
+}
+
+impl PartialOrd for OrderedF64 {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+struct ScalingKey {
+    rescale_slope: OrderedF64,
+    rescale_intercept: OrderedF64,
+    scale_slope: Option<OrderedF64>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+struct TimingScalingKey {
+    echo_time_ms: Option<OrderedF64>,
+    trigger_time_ms: Option<OrderedF64>,
+    inversion_time_ms: Option<OrderedF64>,
+    temporal_position: Option<i64>,
+    scaling: ScalingKey,
 }
 
 /// Scan an exported `DICOM_<id>` directory and build a de-identified [`ProbeReport`].
@@ -129,30 +173,23 @@ pub fn build_probe_report(catalog: &DicomCatalog, include_free_text: bool) -> Pr
                 .into_iter()
                 .collect();
 
-            let mut groups: BTreeMap<String, TimingScalingGroup> = BTreeMap::new();
-            let mut scaling_keys = BTreeSet::new();
+            let mut groups: BTreeMap<TimingScalingKey, TimingScalingGroup> = BTreeMap::new();
+            let mut scaling_keys: BTreeSet<ScalingKey> = BTreeSet::new();
             for f in frames {
-                let s_key = format!(
-                    "{:.8}|{:.8}|{}",
-                    f.intensity_scaling.rescale_slope,
-                    f.intensity_scaling.rescale_intercept,
-                    f.intensity_scaling
-                        .scale_slope
-                        .map(|v| format!("{v:.8}"))
-                        .unwrap_or_else(|| "none".to_string())
-                );
-                scaling_keys.insert(s_key.clone());
+                let s_key = ScalingKey {
+                    rescale_slope: OrderedF64::new(f.intensity_scaling.rescale_slope),
+                    rescale_intercept: OrderedF64::new(f.intensity_scaling.rescale_intercept),
+                    scale_slope: f.intensity_scaling.scale_slope.map(OrderedF64::new),
+                };
+                scaling_keys.insert(s_key);
 
-                let group_key = format!(
-                    "{}|{}|{}|{}|{}",
-                    fmt_opt_f64(f.echo_time_ms),
-                    fmt_opt_f64(f.trigger_time_ms),
-                    fmt_opt_f64(f.inversion_time_ms),
-                    f.temporal_position
-                        .map(|t| t.to_string())
-                        .unwrap_or_else(|| "none".to_string()),
-                    s_key
-                );
+                let group_key = TimingScalingKey {
+                    echo_time_ms: f.echo_time_ms.map(OrderedF64::new),
+                    trigger_time_ms: f.trigger_time_ms.map(OrderedF64::new),
+                    inversion_time_ms: f.inversion_time_ms.map(OrderedF64::new),
+                    temporal_position: f.temporal_position,
+                    scaling: s_key,
+                };
                 groups
                     .entry(group_key)
                     .and_modify(|g| g.frame_count += 1)
@@ -195,13 +232,9 @@ pub fn build_probe_report(catalog: &DicomCatalog, include_free_text: bool) -> Pr
     ProbeReport {
         skipped_non_mr_files: catalog.skipped_non_mr_files,
         unreadable_file_count: catalog.unreadable_files.len(),
+        malformed_mr_file_count: catalog.malformed_mr_files.len(),
         series,
     }
-}
-
-fn fmt_opt_f64(v: Option<f64>) -> String {
-    v.map(|x| format!("{x:.4}"))
-        .unwrap_or_else(|| "none".to_string())
 }
 
 #[cfg(test)]
@@ -352,6 +385,98 @@ mod tests {
         assert!(!serialized.contains(series_uid));
         assert!(!serialized.contains(for_uid));
         assert!(!serialized.contains("PATIENT_SECRET_DESC"));
-        let _ = CLASSIC_MR_IMAGE_STORAGE;
+    }
+
+    #[test]
+    fn probe_preserves_tiny_distinct_slopes_and_flags_malformed_mr_files() {
+        let temp = tempfile::tempdir().unwrap();
+        let series_uid = "1.2.840.10008.77.1";
+        let study_uid = "1.2.840.10008.77.0";
+
+        // Two Classic MR slices with tiny distinct ScaleSlopes (1e-9 vs 2e-9) must not merge.
+        for (idx, ss) in [1e-9_f32, 2e-9_f32].into_iter().enumerate() {
+            let sop = format!("1.2.840.10008.77.1.{idx}");
+            let mut obj = InMemDicomObject::new_empty();
+            obj.put_element(DataElement::new(
+                tags::SOP_CLASS_UID,
+                VR::UI,
+                CLASSIC_MR_IMAGE_STORAGE,
+            ));
+            obj.put_element(DataElement::new(
+                tags::SOP_INSTANCE_UID,
+                VR::UI,
+                sop.as_str(),
+            ));
+            obj.put_element(DataElement::new(
+                tags::SERIES_INSTANCE_UID,
+                VR::UI,
+                series_uid,
+            ));
+            obj.put_element(DataElement::new(
+                tags::STUDY_INSTANCE_UID,
+                VR::UI,
+                study_uid,
+            ));
+            obj.put_element(DataElement::new(
+                Tag(PHILIPS_MR_GROUP, 0x0010),
+                VR::LO,
+                PHILIPS_MR_IMAGING_DD_001,
+            ));
+            obj.put_element(DataElement::new(
+                private_tag(PHILIPS_MR_GROUP, 0x10, PHILIPS_MR_SCALE_SLOPE),
+                VR::FL,
+                PrimitiveValue::from(ss),
+            ));
+            obj.put_element(DataElement::new(
+                tags::PIXEL_DATA,
+                VR::OW,
+                PrimitiveValue::U16(vec![10_u16; 2].into()),
+            ));
+            obj.with_meta(
+                FileMetaTableBuilder::new()
+                    .transfer_syntax(uids::EXPLICIT_VR_LITTLE_ENDIAN)
+                    .media_storage_sop_class_uid(CLASSIC_MR_IMAGE_STORAGE)
+                    .media_storage_sop_instance_uid(&sop),
+            )
+            .unwrap()
+            .write_to_file(temp.path().join(format!("tiny_{idx}.dcm")))
+            .unwrap();
+        }
+
+        // Malformed MR without PixelData must be recorded in malformed_mr_files, not skipped_non_mr_files.
+        let mut no_pix = InMemDicomObject::new_empty();
+        no_pix.put_element(DataElement::new(
+            tags::SOP_CLASS_UID,
+            VR::UI,
+            CLASSIC_MR_IMAGE_STORAGE,
+        ));
+        no_pix.put_element(DataElement::new(
+            tags::SOP_INSTANCE_UID,
+            VR::UI,
+            "1.2.840.10008.77.99",
+        ));
+        no_pix.put_element(DataElement::new(
+            tags::SERIES_INSTANCE_UID,
+            VR::UI,
+            series_uid,
+        ));
+        no_pix
+            .with_meta(
+                FileMetaTableBuilder::new()
+                    .transfer_syntax(uids::EXPLICIT_VR_LITTLE_ENDIAN)
+                    .media_storage_sop_class_uid(CLASSIC_MR_IMAGE_STORAGE)
+                    .media_storage_sop_instance_uid("1.2.840.10008.77.99"),
+            )
+            .unwrap()
+            .write_to_file(temp.path().join("malformed_no_pix.dcm"))
+            .unwrap();
+
+        let (catalog, report) = probe_directory(temp.path(), false).unwrap();
+        assert_eq!(catalog.skipped_non_mr_files, 0);
+        assert_eq!(catalog.malformed_mr_files.len(), 1);
+        assert_eq!(report.malformed_mr_file_count, 1);
+        assert_eq!(report.series.len(), 1);
+        assert_eq!(report.series[0].distinct_scaling_count, 2);
+        assert_eq!(report.series[0].timing_scaling_groups.len(), 2);
     }
 }

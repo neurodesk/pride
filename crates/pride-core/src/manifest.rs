@@ -366,19 +366,41 @@ impl AppManifest {
         Ok(())
     }
 
-    /// Resolve a bundle-confined relative path inside `bundle_dir`, refusing symlinks and path escape.
+    /// Open a bundle-confined regular file inside `bundle_dir`, refusing symlinks at `bundle_dir`
+    /// or any relative path segment, verifying canonical confinement, and returning both the
+    /// canonical path and the already-opened [`fs::File`] handle so callers hash the verified descriptor.
     ///
     /// # Errors
     /// Returns [`PrideError::InvalidManifest`], [`PrideError::SymlinkRefused`],
     /// [`PrideError::MissingAsset`], or [`PrideError::Io`].
-    pub fn resolve_confined_file(&self, bundle_dir: &Path, relative_path: &str) -> Result<PathBuf> {
+    pub fn open_confined_file(
+        &self,
+        bundle_dir: &Path,
+        relative_path: &str,
+    ) -> Result<(PathBuf, fs::File)> {
         if !is_bundle_confined_relative_path(relative_path) {
             return Err(PrideError::InvalidManifest {
                 path: bundle_dir.join("app.toml"),
                 reason: format!("unconfined bundle path '{relative_path}'"),
             });
         }
-        let mut current = bundle_dir.to_path_buf();
+        let root_meta = fs::symlink_metadata(bundle_dir).map_err(|source| PrideError::Io {
+            action: "inspecting bundle root",
+            path: bundle_dir.to_path_buf(),
+            source,
+        })?;
+        if root_meta.file_type().is_symlink() {
+            return Err(PrideError::SymlinkRefused {
+                path: bundle_dir.to_path_buf(),
+            });
+        }
+        let canon_root = fs::canonicalize(bundle_dir).map_err(|source| PrideError::Io {
+            action: "canonicalizing bundle root",
+            path: bundle_dir.to_path_buf(),
+            source,
+        })?;
+
+        let mut current = canon_root.clone();
         for comp in Path::new(relative_path).components() {
             let Component::Normal(seg) = comp else {
                 return Err(PrideError::InvalidManifest {
@@ -404,10 +426,53 @@ impl AppManifest {
                 return Err(PrideError::SymlinkRefused { path: current });
             }
         }
-        if !current.is_file() {
+        let pre_meta = fs::symlink_metadata(&current).map_err(|source| PrideError::Io {
+            action: "inspecting bundle asset",
+            path: current.clone(),
+            source,
+        })?;
+        if !pre_meta.file_type().is_file() {
             return Err(PrideError::MissingAsset { path: current });
         }
-        Ok(current)
+        let file = fs::File::open(&current).map_err(|source| PrideError::Io {
+            action: "opening bundle asset",
+            path: current.clone(),
+            source,
+        })?;
+        let opened_meta = file.metadata().map_err(|source| PrideError::Io {
+            action: "inspecting opened bundle asset",
+            path: current.clone(),
+            source,
+        })?;
+        if !opened_meta.is_file() {
+            return Err(PrideError::MissingAsset { path: current });
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            if opened_meta.dev() != pre_meta.dev() || opened_meta.ino() != pre_meta.ino() {
+                return Err(PrideError::SymlinkRefused { path: current });
+            }
+        }
+        let canon_file = fs::canonicalize(&current).map_err(|source| PrideError::Io {
+            action: "canonicalizing bundle asset",
+            path: current.clone(),
+            source,
+        })?;
+        if !canon_file.starts_with(&canon_root) {
+            return Err(PrideError::SymlinkRefused { path: current });
+        }
+        Ok((canon_file, file))
+    }
+
+    /// Resolve a bundle-confined relative path inside `bundle_dir`, refusing symlinks and path escape.
+    ///
+    /// # Errors
+    /// Returns [`PrideError::InvalidManifest`], [`PrideError::SymlinkRefused`],
+    /// [`PrideError::MissingAsset`], or [`PrideError::Io`].
+    pub fn resolve_confined_file(&self, bundle_dir: &Path, relative_path: &str) -> Result<PathBuf> {
+        let (path, _) = self.open_confined_file(bundle_dir, relative_path)?;
+        Ok(path)
     }
 
     /// Validate a parsed [`JobInvocation`] against this manifest and return effective option values.
@@ -499,20 +564,15 @@ impl AppManifest {
     }
 }
 
-/// Compute lowercase hex SHA-256 of a file on disk.
+/// Compute lowercase hex SHA-256 from an already-opened [`Read`] handle.
 ///
 /// # Errors
 /// Returns [`PrideError::Io`] on read failure.
-pub fn sha256_file(path: &Path) -> Result<String> {
-    let mut file = File::open(path).map_err(|source| PrideError::Io {
-        action: "opening file for SHA-256",
-        path: path.to_path_buf(),
-        source,
-    })?;
+pub fn sha256_reader(reader: &mut impl Read, path: &Path) -> Result<String> {
     let mut hasher = Sha256::new();
     let mut buf = [0_u8; 64 * 1024];
     loop {
-        let n = file.read(&mut buf).map_err(|source| PrideError::Io {
+        let n = reader.read(&mut buf).map_err(|source| PrideError::Io {
             action: "reading file for SHA-256",
             path: path.to_path_buf(),
             source,
@@ -524,6 +584,19 @@ pub fn sha256_file(path: &Path) -> Result<String> {
     }
     let digest = hasher.finalize();
     Ok(digest.iter().map(|b| format!("{b:02x}")).collect())
+}
+
+/// Compute lowercase hex SHA-256 of a file on disk.
+///
+/// # Errors
+/// Returns [`PrideError::Io`] on read failure.
+pub fn sha256_file(path: &Path) -> Result<String> {
+    let mut file = File::open(path).map_err(|source| PrideError::Io {
+        action: "opening file for SHA-256",
+        path: path.to_path_buf(),
+        source,
+    })?;
+    sha256_reader(&mut file, path)
 }
 
 /// Return `true` when `raw` is a safe relative path with only normal components (no `..`, root, or drive prefix).

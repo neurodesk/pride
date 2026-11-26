@@ -3,9 +3,12 @@
 use std::fs::{self, File, OpenOptions};
 use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::paths::{ensure_empty_dir, reject_if_symlink};
 use crate::{PrideError, Result};
+
+static STAGING_NONCE: AtomicU64 = AtomicU64::new(0);
 
 /// Format a non-colliding derived DICOM filename for multi-series PRIDE publication.
 pub fn derived_filename(series_index: usize, slice_index: usize) -> String {
@@ -29,9 +32,14 @@ pub fn is_valid_derived_filename(name: &str) -> bool {
         && slice_part.bytes().all(|b| b.is_ascii_digit())
 }
 
-/// Copy all staged derived DICOM files (`S<nn>_IM_<nnnn>.dcm`) from `derived_dir` into an empty
-/// `output_dir` using exclusive file creation (`create_new`), refusing symlinks, verifying byte
-/// lengths, and cleaning up partial copies if an error occurs mid-publication.
+/// Stage and publish all derived DICOM files (`S<nn>_IM_<nnnn>.dcm`) from `derived_dir` into an
+/// empty `output_dir`.
+///
+/// Every file is first copied, flushed (`sync_all`), and size-verified in a private sibling staging
+/// directory so partial copies are never visible under final names in `output_dir`. Completed files
+/// are then exposed via atomic non-overwriting links (`hard_link`, with `create_new` fallback).
+/// Rollback removes only files created by this call and never deletes pre-existing files belonging
+/// to another writer.
 ///
 /// Originals remain intact inside `derived_dir` for post-job inspection.
 ///
@@ -43,7 +51,7 @@ pub fn publish_derived_dicoms(derived_dir: &Path, output_dir: &Path) -> Result<V
     reject_if_symlink(output_dir)?;
     ensure_empty_dir(output_dir)?;
 
-    let mut staged = Vec::new();
+    let mut sources = Vec::new();
     let entries = fs::read_dir(derived_dir).map_err(|source| PrideError::Io {
         action: "listing derived DICOM directory",
         path: derived_dir.to_path_buf(),
@@ -71,37 +79,85 @@ pub fn publish_derived_dicoms(derived_dir: &Path, output_dir: &Path) -> Result<V
                 .to_str()
                 .is_some_and(is_valid_derived_filename)
         {
-            staged.push(path);
+            sources.push(path);
         }
     }
-    staged.sort();
+    sources.sort();
 
-    if staged.is_empty() {
+    if sources.is_empty() {
         return Err(PrideError::NoDerivedDicoms {
             dir: derived_dir.to_path_buf(),
         });
     }
 
-    let mut published = Vec::with_capacity(staged.len());
-    for source in staged {
-        let Some(file_name) = source.file_name() else {
-            continue;
-        };
-        let destination = output_dir.join(file_name);
-        let result = copy_exclusive_verified(&source, &destination);
-        match result {
-            Ok(()) => published.push(destination),
-            Err(err) => {
-                for partial in &published {
-                    let _ = fs::remove_file(partial);
+    publish_verified_list(&sources, output_dir)
+}
+
+fn publish_verified_list(sources: &[PathBuf], output_dir: &Path) -> Result<Vec<PathBuf>> {
+    let staging_parent = output_dir.parent().unwrap_or(output_dir);
+    let nonce = STAGING_NONCE.fetch_add(1, Ordering::Relaxed);
+    let staging_dir = staging_parent.join(format!(
+        ".pride-publish-staging-{}-{nonce}",
+        std::process::id()
+    ));
+    fs::create_dir(&staging_dir).map_err(|source| PrideError::Io {
+        action: "creating publish staging directory",
+        path: staging_dir.clone(),
+        source,
+    })?;
+
+    let outcome = (|| -> Result<Vec<PathBuf>> {
+        // Phase 1: copy, flush, and size-verify every file inside the private staging directory.
+        let mut staged_files = Vec::with_capacity(sources.len());
+        for source in sources {
+            let Some(file_name) = source.file_name() else {
+                continue;
+            };
+            let staged_path = staging_dir.join(file_name);
+            copy_exclusive_verified(source, &staged_path)?;
+            staged_files.push((staged_path, file_name.to_os_string()));
+        }
+
+        // Phase 2: atomically expose completed files into output_dir, tracking only files created
+        // by THIS call so rollback never deletes another writer's pre-existing file.
+        let mut owned_published = Vec::with_capacity(staged_files.len());
+        for (staged_path, file_name) in staged_files {
+            let destination = output_dir.join(&file_name);
+            match expose_staged_file(&staged_path, &destination) {
+                Ok(()) => owned_published.push(destination),
+                Err(err) => {
+                    for owned in &owned_published {
+                        let _ = fs::remove_file(owned);
+                    }
+                    return Err(err);
                 }
-                let _ = fs::remove_file(&destination);
-                return Err(err);
             }
         }
-    }
+        Ok(owned_published)
+    })();
 
-    Ok(published)
+    let _ = fs::remove_dir_all(&staging_dir);
+    outcome
+}
+
+fn expose_staged_file(staged: &Path, destination: &Path) -> Result<()> {
+    match fs::hard_link(staged, destination) {
+        Ok(()) => Ok(()),
+        Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {
+            Err(PrideError::DirectoryNotClean {
+                kind: "output DICOM file",
+                path: destination.to_path_buf(),
+            })
+        }
+        Err(err) if err.kind() == io::ErrorKind::Unsupported => {
+            copy_exclusive_verified(staged, destination)
+        }
+        Err(source) => Err(PrideError::Io {
+            action: "publishing staged DICOM",
+            path: destination.to_path_buf(),
+            source,
+        }),
+    }
 }
 
 fn copy_exclusive_verified(source: &Path, destination: &Path) -> Result<()> {
@@ -135,22 +191,30 @@ fn copy_exclusive_verified(source: &Path, destination: &Path) -> Result<()> {
                 }
             }
         })?;
-    let written = io::copy(&mut reader, &mut writer).map_err(|err| PrideError::Io {
-        action: "copying derived DICOM to PRIDE output",
-        path: destination.to_path_buf(),
-        source: err,
-    })?;
-    writer.sync_all().map_err(|err| PrideError::Io {
-        action: "flushing published DICOM",
-        path: destination.to_path_buf(),
-        source: err,
-    })?;
-    if written != expected_len {
-        return Err(PrideError::PublishSizeMismatch {
-            destination: destination.to_path_buf(),
-            expected: expected_len,
-            actual: written,
-        });
+    // Destination was newly created by THIS call; remove it if writing/flushing/verification fails.
+    let copy_res: Result<()> = (|| {
+        let written = io::copy(&mut reader, &mut writer).map_err(|err| PrideError::Io {
+            action: "copying derived DICOM to PRIDE output",
+            path: destination.to_path_buf(),
+            source: err,
+        })?;
+        writer.sync_all().map_err(|err| PrideError::Io {
+            action: "flushing published DICOM",
+            path: destination.to_path_buf(),
+            source: err,
+        })?;
+        if written != expected_len {
+            return Err(PrideError::PublishSizeMismatch {
+                destination: destination.to_path_buf(),
+                expected: expected_len,
+                actual: written,
+            });
+        }
+        Ok(())
+    })();
+    if let Err(err) = copy_res {
+        let _ = fs::remove_file(destination);
+        return Err(err);
     }
     Ok(())
 }
@@ -180,5 +244,29 @@ mod tests {
         assert!(output.join("S01_IM_0001.dcm").is_file());
         assert!(output.join("S02_IM_0001.dcm").is_file());
         assert!(!output.join("stray.dcm").exists());
+    }
+
+    #[test]
+    fn rollback_never_deletes_pre_existing_file_owned_by_another_writer() {
+        let temp = tempfile::tempdir().unwrap();
+        let derived = temp.path().join("derived");
+        let output = temp.path().join("output");
+        fs::create_dir_all(&derived).unwrap();
+        fs::create_dir_all(&output).unwrap();
+
+        let f1 = derived.join(derived_filename(1, 1));
+        let f2 = derived.join(derived_filename(2, 1));
+        fs::write(&f1, b"series-1").unwrap();
+        fs::write(&f2, b"series-2").unwrap();
+
+        // Another writer already created S02_IM_0001.dcm in output_dir.
+        let other_writers_file = output.join(derived_filename(2, 1));
+        fs::write(&other_writers_file, b"do-not-delete").unwrap();
+
+        let err = publish_verified_list(&[f1, f2], &output).unwrap_err();
+        assert!(matches!(err, PrideError::DirectoryNotClean { .. }));
+        // S01 created by this call was rolled back, while the other writer's S02 remains untouched.
+        assert!(!output.join(derived_filename(1, 1)).exists());
+        assert_eq!(fs::read(&other_writers_file).unwrap(), b"do-not-delete");
     }
 }

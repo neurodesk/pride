@@ -87,19 +87,30 @@ pub struct DicomCatalog {
     pub skipped_non_mr_files: usize,
     /// Files that could not be opened or parsed as valid DICOM (distinct from intentional skips).
     pub unreadable_files: Vec<PathBuf>,
+    /// MR DICOM files missing required attributes (`PixelData`, `SeriesInstanceUID`,
+    /// `SOPInstanceUID`, Enhanced functional groups) or containing invalid scaling metadata.
+    pub malformed_mr_files: Vec<(PathBuf, String)>,
     /// MR frames grouped by `SeriesInstanceUID`.
     pub series: BTreeMap<String, Vec<FrameRecord>>,
 }
 
+enum ExtractedFile {
+    MrFrames(Vec<FrameRecord>),
+    NonMr,
+    Malformed(String),
+}
+
 impl DicomCatalog {
     /// Recursively scan `root` (refusing symlinks), separate readable non-MR DICOM objects from
-    /// unreadable files, and normalize both Classic and Enhanced MR instances into [`FrameRecord`] entries.
+    /// unreadable or malformed MR files, and normalize both Classic and Enhanced MR instances into
+    /// [`FrameRecord`] entries.
     ///
     /// # Errors
     /// Returns [`DicomError::SymlinkRefused`] or [`DicomError::Io`].
     pub fn scan(root: &Path) -> Result<Self> {
         let mut skipped_non_mr_files = 0usize;
         let mut unreadable_files = Vec::new();
+        let mut malformed_mr_files = Vec::new();
         let mut series: BTreeMap<String, Vec<FrameRecord>> = BTreeMap::new();
         let mut pending = vec![root.to_path_buf()];
 
@@ -132,11 +143,14 @@ impl DicomCatalog {
                     pending.push(path);
                 } else if file_type.is_file() {
                     match open_file(&path) {
-                        Ok(object) => {
-                            let frames = extract_mr_frames(&path, &object);
-                            if frames.is_empty() {
+                        Ok(object) => match extract_mr_frames(&path, &object) {
+                            ExtractedFile::NonMr => {
                                 skipped_non_mr_files += 1;
-                            } else {
+                            }
+                            ExtractedFile::Malformed(reason) => {
+                                malformed_mr_files.push((path, reason));
+                            }
+                            ExtractedFile::MrFrames(frames) => {
                                 for frame in frames {
                                     series
                                         .entry(frame.series_instance_uid.clone())
@@ -144,7 +158,7 @@ impl DicomCatalog {
                                         .push(frame);
                                 }
                             }
-                        }
+                        },
                         Err(_) => {
                             unreadable_files.push(path);
                         }
@@ -157,32 +171,35 @@ impl DicomCatalog {
             root: root.to_path_buf(),
             skipped_non_mr_files,
             unreadable_files,
+            malformed_mr_files,
             series,
         })
     }
 }
 
-fn extract_mr_frames(path: &Path, object: &DefaultDicomObject) -> Vec<FrameRecord> {
+fn extract_mr_frames(path: &Path, object: &DefaultDicomObject) -> ExtractedFile {
     let inner: &InMemDicomObject = object;
     let Some(sop_class_uid) = read_trimmed_str(inner, tags::SOP_CLASS_UID) else {
-        return Vec::new();
+        return ExtractedFile::Malformed("missing SOPClassUID".to_string());
     };
     let storage_kind = if sop_class_uid == CLASSIC_MR_IMAGE_STORAGE {
         MrStorageKind::ClassicMr
     } else if sop_class_uid == ENHANCED_MR_IMAGE_STORAGE {
         MrStorageKind::EnhancedMr
     } else {
-        return Vec::new();
+        return ExtractedFile::NonMr;
     };
 
     if inner.element(tags::PIXEL_DATA).is_err() {
-        return Vec::new();
+        return ExtractedFile::Malformed("MR image is missing PixelData".to_string());
     }
-
-    let sop_instance_uid = read_trimmed_str(inner, tags::SOP_INSTANCE_UID).unwrap_or_default();
+    let Some(sop_instance_uid) = read_trimmed_str(inner, tags::SOP_INSTANCE_UID) else {
+        return ExtractedFile::Malformed("MR image is missing SOPInstanceUID".to_string());
+    };
+    let Some(series_instance_uid) = read_trimmed_str(inner, tags::SERIES_INSTANCE_UID) else {
+        return ExtractedFile::Malformed("MR image is missing SeriesInstanceUID".to_string());
+    };
     let study_instance_uid = read_trimmed_str(inner, tags::STUDY_INSTANCE_UID).unwrap_or_default();
-    let series_instance_uid =
-        read_trimmed_str(inner, tags::SERIES_INSTANCE_UID).unwrap_or_default();
     let frame_of_reference_uid = read_trimmed_str(inner, tags::FRAME_OF_REFERENCE_UID);
     let series_number = read_i64(inner, tags::SERIES_NUMBER);
     let series_description = read_trimmed_str(inner, tags::SERIES_DESCRIPTION);
@@ -192,133 +209,152 @@ fn extract_mr_frames(path: &Path, object: &DefaultDicomObject) -> Vec<FrameRecor
     let columns = read_usize(inner, tags::COLUMNS);
 
     match storage_kind {
-        MrStorageKind::ClassicMr => vec![FrameRecord {
-            path: path.to_path_buf(),
-            frame_index: 0,
-            storage_kind,
-            sop_class_uid,
-            sop_instance_uid,
-            study_instance_uid,
-            series_instance_uid,
-            frame_of_reference_uid,
-            series_number,
-            series_description,
-            protocol_name,
-            image_type,
-            rows,
-            columns,
-            position_lps: read_fixed_floats::<3>(inner, tags::IMAGE_POSITION_PATIENT),
-            orientation_lps: read_fixed_floats::<6>(inner, tags::IMAGE_ORIENTATION_PATIENT),
-            pixel_spacing_mm: read_fixed_floats::<2>(inner, tags::PIXEL_SPACING),
-            slice_thickness_mm: read_f64(inner, tags::SLICE_THICKNESS),
-            echo_time_ms: read_f64(inner, tags::ECHO_TIME),
-            repetition_time_ms: read_f64(inner, tags::REPETITION_TIME),
-            flip_angle_deg: read_f64(inner, tags::FLIP_ANGLE),
-            trigger_time_ms: read_f64(inner, tags::TRIGGER_TIME),
-            inversion_time_ms: read_f64(inner, tags::INVERSION_TIME),
-            temporal_position: read_i64(inner, tags::TEMPORAL_POSITION_IDENTIFIER),
-            in_stack_position_number: read_i64(inner, tags::IN_STACK_POSITION_NUMBER),
-            intensity_scaling: PhilipsIntensityScaling::from_object(inner),
-        }],
+        MrStorageKind::ClassicMr => {
+            let intensity_scaling = match PhilipsIntensityScaling::from_object(inner) {
+                Ok(s) => s,
+                Err(err) => return ExtractedFile::Malformed(err.to_string()),
+            };
+            ExtractedFile::MrFrames(vec![FrameRecord {
+                path: path.to_path_buf(),
+                frame_index: 0,
+                storage_kind,
+                sop_class_uid,
+                sop_instance_uid,
+                study_instance_uid,
+                series_instance_uid,
+                frame_of_reference_uid,
+                series_number,
+                series_description,
+                protocol_name,
+                image_type,
+                rows,
+                columns,
+                position_lps: read_fixed_floats::<3>(inner, tags::IMAGE_POSITION_PATIENT),
+                orientation_lps: read_fixed_floats::<6>(inner, tags::IMAGE_ORIENTATION_PATIENT),
+                pixel_spacing_mm: read_fixed_floats::<2>(inner, tags::PIXEL_SPACING),
+                slice_thickness_mm: read_f64(inner, tags::SLICE_THICKNESS),
+                echo_time_ms: read_f64(inner, tags::ECHO_TIME),
+                repetition_time_ms: read_f64(inner, tags::REPETITION_TIME),
+                flip_angle_deg: read_f64(inner, tags::FLIP_ANGLE),
+                trigger_time_ms: read_f64(inner, tags::TRIGGER_TIME),
+                inversion_time_ms: read_f64(inner, tags::INVERSION_TIME),
+                temporal_position: read_i64(inner, tags::TEMPORAL_POSITION_IDENTIFIER),
+                in_stack_position_number: read_i64(inner, tags::IN_STACK_POSITION_NUMBER),
+                intensity_scaling,
+            }])
+        }
         MrStorageKind::EnhancedMr => {
-            let num_frames = read_usize(inner, tags::NUMBER_OF_FRAMES).unwrap_or(1);
+            let Some(num_frames) = read_usize(inner, tags::NUMBER_OF_FRAMES).filter(|&n| n > 0)
+            else {
+                return ExtractedFile::Malformed(
+                    "Enhanced MR image is missing positive NumberOfFrames".to_string(),
+                );
+            };
             let shared_fg = first_sequence_item(inner, tags::SHARED_FUNCTIONAL_GROUPS_SEQUENCE);
-            let per_frame_fgs = inner
+            let Some(per_frame_fgs) = inner
                 .element(tags::PER_FRAME_FUNCTIONAL_GROUPS_SEQUENCE)
                 .ok()
-                .and_then(|el| el.items());
+                .and_then(|el| el.items())
+                .filter(|items| items.len() >= num_frames)
+            else {
+                return ExtractedFile::Malformed(
+                    "Enhanced MR image is missing PerFrameFunctionalGroupsSequence items"
+                        .to_string(),
+                );
+            };
 
-            (0..num_frames)
-                .map(|frame_idx| {
-                    let per_frame = per_frame_fgs.and_then(|items| items.get(frame_idx));
-                    let fg = |seq_tag: Tag| {
-                        per_frame
-                            .and_then(|item| first_sequence_item(item, seq_tag))
-                            .or_else(|| {
-                                shared_fg.and_then(|item| first_sequence_item(item, seq_tag))
-                            })
-                    };
+            let mut frames = Vec::with_capacity(num_frames);
+            for frame_idx in 0..num_frames {
+                let per_frame = per_frame_fgs.get(frame_idx);
+                let fg = |seq_tag: Tag| {
+                    per_frame
+                        .and_then(|item| first_sequence_item(item, seq_tag))
+                        .or_else(|| shared_fg.and_then(|item| first_sequence_item(item, seq_tag)))
+                };
 
-                    let plane_pos = fg(tags::PLANE_POSITION_SEQUENCE);
-                    let plane_ori = fg(tags::PLANE_ORIENTATION_SEQUENCE);
-                    let pixel_measures = fg(tags::PIXEL_MEASURES_SEQUENCE);
-                    let mr_echo = fg(tags::MR_ECHO_SEQUENCE);
-                    let mr_timing = fg(tags::MR_TIMING_AND_RELATED_PARAMETERS_SEQUENCE);
-                    let mr_modifier = fg(tags::MR_MODIFIER_SEQUENCE);
-                    let cardiac_sync = fg(tags::CARDIAC_SYNCHRONIZATION_SEQUENCE);
-                    let pixel_xform = fg(tags::PIXEL_VALUE_TRANSFORMATION_SEQUENCE);
-                    let frame_content = fg(tags::FRAME_CONTENT_SEQUENCE);
+                let plane_pos = fg(tags::PLANE_POSITION_SEQUENCE);
+                let plane_ori = fg(tags::PLANE_ORIENTATION_SEQUENCE);
+                let pixel_measures = fg(tags::PIXEL_MEASURES_SEQUENCE);
+                let mr_echo = fg(tags::MR_ECHO_SEQUENCE);
+                let mr_timing = fg(tags::MR_TIMING_AND_RELATED_PARAMETERS_SEQUENCE);
+                let mr_modifier = fg(tags::MR_MODIFIER_SEQUENCE);
+                let cardiac_sync = fg(tags::CARDIAC_SYNCHRONIZATION_SEQUENCE);
+                let pixel_xform = fg(tags::PIXEL_VALUE_TRANSFORMATION_SEQUENCE);
+                let frame_content = fg(tags::FRAME_CONTENT_SEQUENCE);
 
-                    // Priority: per-frame item (incl. Philips 2005,xx0F) -> per-frame PixelValueTransformation
-                    // -> shared FG (incl. Philips 2005,xx0F) -> top-level dataset.
-                    let mut scopes: Vec<&InMemDicomObject> = Vec::with_capacity(4);
-                    if let Some(pf) = per_frame {
-                        scopes.push(pf);
+                let mut scopes: Vec<&InMemDicomObject> = Vec::with_capacity(4);
+                if let Some(pf) = per_frame {
+                    scopes.push(pf);
+                }
+                if let Some(px) = pixel_xform {
+                    scopes.push(px);
+                }
+                if let Some(sf) = shared_fg {
+                    scopes.push(sf);
+                }
+                scopes.push(inner);
+                let scaling = match PhilipsIntensityScaling::from_scopes(scopes) {
+                    Ok(s) => s,
+                    Err(err) => {
+                        return ExtractedFile::Malformed(format!("frame {frame_idx}: {err}"));
                     }
-                    if let Some(px) = pixel_xform {
-                        scopes.push(px);
-                    }
-                    if let Some(sf) = shared_fg {
-                        scopes.push(sf);
-                    }
-                    scopes.push(inner);
-                    let scaling = PhilipsIntensityScaling::from_scopes(scopes);
+                };
 
-                    let trigger_time_ms = cardiac_sync
-                        .and_then(|item| {
-                            read_f64(item, tags::NOMINAL_CARDIAC_TRIGGER_DELAY_TIME)
-                                .or_else(|| read_f64(item, tags::TRIGGER_TIME))
-                        })
-                        .or_else(|| read_f64(inner, tags::TRIGGER_TIME));
+                let trigger_time_ms = cardiac_sync
+                    .and_then(|item| {
+                        read_f64(item, tags::NOMINAL_CARDIAC_TRIGGER_DELAY_TIME)
+                            .or_else(|| read_f64(item, tags::TRIGGER_TIME))
+                    })
+                    .or_else(|| read_f64(inner, tags::TRIGGER_TIME));
 
-                    let inversion_time_ms = mr_modifier
-                        .and_then(|item| {
-                            read_first_multi_f64(item, tags::INVERSION_TIMES)
-                                .or_else(|| read_f64(item, tags::INVERSION_TIME))
-                        })
-                        .or_else(|| read_f64(inner, tags::INVERSION_TIME));
+                let inversion_time_ms = mr_modifier
+                    .and_then(|item| {
+                        read_first_multi_f64(item, tags::INVERSION_TIMES)
+                            .or_else(|| read_f64(item, tags::INVERSION_TIME))
+                    })
+                    .or_else(|| read_f64(inner, tags::INVERSION_TIME));
 
-                    FrameRecord {
-                        path: path.to_path_buf(),
-                        frame_index: frame_idx,
-                        storage_kind,
-                        sop_class_uid: sop_class_uid.clone(),
-                        sop_instance_uid: sop_instance_uid.clone(),
-                        study_instance_uid: study_instance_uid.clone(),
-                        series_instance_uid: series_instance_uid.clone(),
-                        frame_of_reference_uid: frame_of_reference_uid.clone(),
-                        series_number,
-                        series_description: series_description.clone(),
-                        protocol_name: protocol_name.clone(),
-                        image_type: image_type.clone(),
-                        rows,
-                        columns,
-                        position_lps: plane_pos.and_then(|item| {
-                            read_fixed_floats::<3>(item, tags::IMAGE_POSITION_PATIENT)
-                        }),
-                        orientation_lps: plane_ori.and_then(|item| {
-                            read_fixed_floats::<6>(item, tags::IMAGE_ORIENTATION_PATIENT)
-                        }),
-                        pixel_spacing_mm: pixel_measures
-                            .and_then(|item| read_fixed_floats::<2>(item, tags::PIXEL_SPACING)),
-                        slice_thickness_mm: pixel_measures
-                            .and_then(|item| read_f64(item, tags::SLICE_THICKNESS)),
-                        echo_time_ms: mr_echo
-                            .and_then(|item| read_f64(item, tags::EFFECTIVE_ECHO_TIME))
-                            .or_else(|| read_f64(inner, tags::ECHO_TIME)),
-                        repetition_time_ms: mr_timing
-                            .and_then(|item| read_f64(item, tags::REPETITION_TIME)),
-                        flip_angle_deg: mr_timing.and_then(|item| read_f64(item, tags::FLIP_ANGLE)),
-                        trigger_time_ms,
-                        inversion_time_ms,
-                        temporal_position: frame_content
-                            .and_then(|item| read_i64(item, tags::TEMPORAL_POSITION_INDEX)),
-                        in_stack_position_number: frame_content
-                            .and_then(|item| read_i64(item, tags::IN_STACK_POSITION_NUMBER)),
-                        intensity_scaling: scaling,
-                    }
-                })
-                .collect()
+                frames.push(FrameRecord {
+                    path: path.to_path_buf(),
+                    frame_index: frame_idx,
+                    storage_kind,
+                    sop_class_uid: sop_class_uid.clone(),
+                    sop_instance_uid: sop_instance_uid.clone(),
+                    study_instance_uid: study_instance_uid.clone(),
+                    series_instance_uid: series_instance_uid.clone(),
+                    frame_of_reference_uid: frame_of_reference_uid.clone(),
+                    series_number,
+                    series_description: series_description.clone(),
+                    protocol_name: protocol_name.clone(),
+                    image_type: image_type.clone(),
+                    rows,
+                    columns,
+                    position_lps: plane_pos.and_then(|item| {
+                        read_fixed_floats::<3>(item, tags::IMAGE_POSITION_PATIENT)
+                    }),
+                    orientation_lps: plane_ori.and_then(|item| {
+                        read_fixed_floats::<6>(item, tags::IMAGE_ORIENTATION_PATIENT)
+                    }),
+                    pixel_spacing_mm: pixel_measures
+                        .and_then(|item| read_fixed_floats::<2>(item, tags::PIXEL_SPACING)),
+                    slice_thickness_mm: pixel_measures
+                        .and_then(|item| read_f64(item, tags::SLICE_THICKNESS)),
+                    echo_time_ms: mr_echo
+                        .and_then(|item| read_f64(item, tags::EFFECTIVE_ECHO_TIME))
+                        .or_else(|| read_f64(inner, tags::ECHO_TIME)),
+                    repetition_time_ms: mr_timing
+                        .and_then(|item| read_f64(item, tags::REPETITION_TIME)),
+                    flip_angle_deg: mr_timing.and_then(|item| read_f64(item, tags::FLIP_ANGLE)),
+                    trigger_time_ms,
+                    inversion_time_ms,
+                    temporal_position: frame_content
+                        .and_then(|item| read_i64(item, tags::TEMPORAL_POSITION_INDEX)),
+                    in_stack_position_number: frame_content
+                        .and_then(|item| read_i64(item, tags::IN_STACK_POSITION_NUMBER)),
+                    intensity_scaling: scaling,
+                });
+            }
+            ExtractedFile::MrFrames(frames)
         }
     }
 }

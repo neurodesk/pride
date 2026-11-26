@@ -1,5 +1,6 @@
 use strict;
 use warnings;
+use File::Path qw(make_path);
 use File::Spec;
 use FindBin qw($Bin);
 
@@ -7,12 +8,39 @@ use FindBin qw($Bin);
 # Keeps Perl strictly to PRIDE process handoff and early loader-error logging; all job
 # validation, DICOM I/O, processing, and publication live in pride-runner.exe.
 
-sub log_filename_for_args {
+my $DEFAULT_PRIDE_INPUT_ROOT = 'g:\pride\PrideInternalInputseries';
+
+sub safe_guid_from_args {
     my (@args) = @_;
     if (@args >= 1 && defined $args[0] && $args[0] =~ /\A([A-Za-z0-9_-]{1,64})\z/) {
-        return "perl_out_$1.log";
+        return $1;
     }
-    return 'perl_out.log';
+    return undef;
+}
+
+sub resolve_log_path {
+    my (@args) = @_;
+    my $guid = safe_guid_from_args(@args);
+
+    # Keep logs out of the (potentially read-only) installation directory:
+    # prefer PRIDE_LOG_DIR (tests/overrides), then the GUID workspace, then system temp.
+    if (defined $ENV{PRIDE_LOG_DIR} && length $ENV{PRIDE_LOG_DIR}) {
+        make_path($ENV{PRIDE_LOG_DIR});
+        my $name = defined $guid ? "pride-launch-$guid.log" : 'pride-launch.log';
+        return File::Spec->catfile($ENV{PRIDE_LOG_DIR}, $name);
+    }
+
+    if (defined $guid && $^O eq 'MSWin32') {
+        my $guid_dir = File::Spec->catdir($DEFAULT_PRIDE_INPUT_ROOT, $guid);
+        eval { make_path($guid_dir); };
+        if (-d $guid_dir && -w $guid_dir) {
+            return File::Spec->catfile($guid_dir, 'pride-launch.log');
+        }
+    }
+
+    my $tmp = File::Spec->tmpdir();
+    my $name = defined $guid ? "pride-launch-$guid.log" : 'pride-launch.log';
+    return File::Spec->catfile($tmp, $name);
 }
 
 sub run_trampoline {
@@ -37,7 +65,7 @@ sub run_trampoline {
 }
 
 sub main {
-    my $log_path = File::Spec->catfile($Bin, log_filename_for_args(@ARGV));
+    my $log_path = resolve_log_path(@ARGV);
     open my $log, '>>', $log_path
         or die "Cannot open PRIDE log $log_path: $!\n";
     open STDOUT, '>&', $log or die "Cannot redirect stdout: $!\n";
