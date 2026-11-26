@@ -1,4 +1,9 @@
 //! Output pixel encoding strategies for discrete label maps and continuous quantitative maps.
+//!
+//! Quantitative maps reserve `SV = 0` (`PixelPaddingValue = 0`) for missing/invalid/outside-ROI
+//! voxels, map finite values onto `1..=65535`, and snap `slope` and `intercept` to exact 16-char
+//! DICOM `DS` strings so public `RescaleSlope`/`RescaleIntercept` (`DS`) and `RWVM` (`FD`) match
+//! identically.
 
 use dicom::core::value::DataSetSequence;
 use dicom::core::{DataElement, PrimitiveValue, VR};
@@ -7,38 +12,53 @@ use dicom::object::InMemDicomObject;
 
 use crate::{DicomError, Result};
 
-/// Linear `u16` rescaling parameters (`physical = stored * slope + intercept`).
+const DICOM_DS_MAX_LEN: usize = 16;
+const QUANTITATIVE_MIN_STORED: u16 = 1;
+const QUANTITATIVE_STORED_SPAN: f64 = (u16::MAX - QUANTITATIVE_MIN_STORED) as f64;
+
+/// Linear `u16` rescaling parameters (`physical = stored * slope + intercept`) with `SV = 0`
+/// reserved for invalid/background pixels.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct QuantitativeRescale {
-    /// Positive linear slope (`RescaleSlope` and `RealWorldValueSlope`).
+    /// Positive DS-exact linear slope (`RescaleSlope` and `RealWorldValueSlope`).
     pub slope: f64,
-    /// Linear intercept (`RescaleIntercept` and `RealWorldValueIntercept`).
+    /// DS-exact linear intercept (`RescaleIntercept` and `RealWorldValueIntercept`).
     pub intercept: f64,
-    /// Reserved stored value for invalid / background / outside-ROI pixels when `Some`.
-    pub invalid_stored_value: Option<u16>,
 }
 
 impl QuantitativeRescale {
     /// Fixed linear scaling (recommended for bounded clinical relaxation maps such as T1rho/T2 ms:
-    /// e.g. `slope = 0.01`, `intercept = 0.0`, `SV = 0` reserved for background/invalid, range
-    /// `0.01..=655.35 ms`).
+    /// e.g. `slope = 0.01`, `intercept = 0.0`, `SV = 0` invalid, `1..=65535` -> `0.01..=655.35 ms`).
+    ///
+    /// Both `slope` and `intercept` are snapped to their exact DICOM `DS` representations so public
+    /// `DS` tags and `RWVM` `FD` tags agree bit-for-bit.
     ///
     /// # Errors
-    /// Returns [`DicomError::Scaling`] if `slope` is non-finite or `<= 0.0`.
-    pub fn fixed(slope: f64, intercept: f64, reserve_zero_for_invalid: bool) -> Result<Self> {
+    /// Returns [`DicomError::Scaling`] if `slope` is non-finite or `<= 0.0`, or cannot be
+    /// represented as a positive DICOM `DS`.
+    pub fn fixed(slope: f64, intercept: f64) -> Result<Self> {
         if !slope.is_finite() || slope <= 0.0 || !intercept.is_finite() {
             return Err(DicomError::Scaling {
                 reason: format!("invalid fixed scale slope={slope}, intercept={intercept}"),
             });
         }
+        let ds_slope = parse_ds(&format_ds(slope))?;
+        let ds_intercept = parse_ds(&format_ds(intercept))?;
+        if !ds_slope.is_finite() || ds_slope <= 0.0 || !ds_intercept.is_finite() {
+            return Err(DicomError::Scaling {
+                reason: format!("fixed scale slope={slope} underflowed DS representation"),
+            });
+        }
         Ok(Self {
-            slope,
-            intercept,
-            invalid_stored_value: reserve_zero_for_invalid.then_some(0),
+            slope: ds_slope,
+            intercept: ds_intercept,
         })
     }
 
-    /// Dynamic full-range `u16` scaling across all finite values (used for signed maps like QSM ppm).
+    /// Dynamic full-range `u16` scaling across all finite values mapped onto `1..=65535` (with
+    /// `SV = 0` reserved for missing/invalid pixels).
+    ///
+    /// Snaps `intercept` and `slope` to exact DICOM `DS` values covering `[min, max]`.
     ///
     /// # Errors
     /// Returns [`DicomError::Scaling`] when no finite values exist.
@@ -48,33 +68,42 @@ impl QuantitativeRescale {
             reason: "quantitative volume contains no finite voxel values".to_string(),
         })?;
         let (min, max) = iter.fold((first, first), |(lo, hi), v| (lo.min(v), hi.max(v)));
-        let slope = if max == min {
+        let min_f64 = f64::from(min);
+        let max_f64 = f64::from(max);
+
+        let raw_slope = if max_f64 == min_f64 {
             1.0
         } else {
-            (f64::from(max) - f64::from(min)) / f64::from(u16::MAX)
+            (max_f64 - min_f64) / QUANTITATIVE_STORED_SPAN
         };
+        let ds_slope = ds_at_or_above(raw_slope)?;
+        // Shift intercept so stored value 1 maps to <= min_f64 and stored value 65535 maps to >= max_f64.
+        let target_intercept = min_f64 - ds_slope;
+        let ds_intercept = ds_at_or_below(target_intercept)?;
+        let final_slope = if f64::from(u16::MAX) * ds_slope + ds_intercept < max_f64 {
+            ds_at_or_above((max_f64 - ds_intercept) / f64::from(u16::MAX))?
+        } else {
+            ds_slope
+        };
+
         Ok(Self {
-            slope,
-            intercept: f64::from(min),
-            invalid_stored_value: None,
+            slope: final_slope,
+            intercept: ds_intercept,
         })
     }
 
-    /// Encode one optional physical float value into a stored `u16` pixel.
+    /// Encode one optional physical float value into a stored `u16` pixel (`0` = invalid/missing,
+    /// `1..=65535` = valid quantitative value).
     pub fn encode(self, value: Option<f32>) -> u16 {
         let Some(v) = value.filter(|v| v.is_finite()) else {
-            return self.invalid_stored_value.unwrap_or(0);
-        };
-        let min_stored = if self.invalid_stored_value == Some(0) {
-            1.0
-        } else {
-            0.0
+            return 0;
         };
         let raw = ((f64::from(v) - self.intercept) / self.slope).round();
-        raw.clamp(min_stored, f64::from(u16::MAX)) as u16
+        raw.clamp(f64::from(QUANTITATIVE_MIN_STORED), f64::from(u16::MAX)) as u16
     }
 
-    /// Build a DICOM `RealWorldValueMappingSequence` item for this rescale and UCUM unit.
+    /// Build a DICOM `RealWorldValueMappingSequence` item for this rescale and UCUM unit,
+    /// mapping stored values `1..=65535` (leaving `0` as `PixelPaddingValue`).
     pub fn build_rwvm_item(
         self,
         lut_label: &str,
@@ -87,11 +116,6 @@ impl QuantitativeRescale {
             DataElement::new(tags::CODING_SCHEME_DESIGNATOR, VR::SH, "UCUM"),
             DataElement::new(tags::CODE_MEANING, VR::LO, ucum_meaning),
         ]);
-        let first_mapped = if self.invalid_stored_value == Some(0) {
-            1_u16
-        } else {
-            0_u16
-        };
         let mut item = InMemDicomObject::new_empty();
         item.put_element(DataElement::new(tags::LUT_LABEL, VR::SH, lut_label));
         item.put_element(DataElement::new(
@@ -102,7 +126,7 @@ impl QuantitativeRescale {
         item.put_element(DataElement::new(
             tags::REAL_WORLD_VALUE_FIRST_VALUE_MAPPED,
             VR::US,
-            PrimitiveValue::from(first_mapped),
+            PrimitiveValue::from(QUANTITATIVE_MIN_STORED),
         ));
         item.put_element(DataElement::new(
             tags::REAL_WORLD_VALUE_LAST_VALUE_MAPPED,
@@ -134,14 +158,58 @@ pub fn label_window(max_label: u16) -> (String, String) {
     (format!("{}", hi / 2.0), format!("{}", hi + 1.0))
 }
 
-/// Format a floating-point number within DICOM's 16-character `DS` limit.
+/// Format a floating-point number with full precision within DICOM's 16-character `DS` limit.
+///
+/// Uses scientific notation for small/large magnitudes so values like `1/65535` or `4e-7`
+/// never silently truncate or underflow to zero.
 pub fn format_ds(value: f64) -> String {
-    let fixed = format!("{value:.6}");
-    let trimmed = fixed.trim_end_matches('0').trim_end_matches('.');
-    if !trimmed.is_empty() && trimmed.len() <= 16 && trimmed != "-0" {
-        return trimmed.to_string();
+    if value == 0.0 {
+        return "0".to_string();
     }
-    format!("{value:.8e}")
+    // Try compact full-precision Display first (Rust's Ryū shortest exact round-trip string).
+    let exact = format!("{value}");
+    if exact.len() <= DICOM_DS_MAX_LEN {
+        return exact;
+    }
+    // Fall back to highest-precision scientific notation that fits in 16 bytes.
+    for precision in (1..=10).rev() {
+        let candidate = format!("{value:.precision$e}");
+        if candidate.len() <= DICOM_DS_MAX_LEN {
+            return candidate;
+        }
+    }
+    format!("{value:.1e}")
+}
+
+fn parse_ds(text: &str) -> Result<f64> {
+    text.parse::<f64>().map_err(|err| DicomError::Scaling {
+        reason: format!("failed to parse DS string '{text}': {err}"),
+    })
+}
+
+fn ds_at_or_above(target: f64) -> Result<f64> {
+    if !target.is_finite() || target <= 0.0 {
+        return Err(DicomError::Scaling {
+            reason: format!("non-positive slope target {target}"),
+        });
+    }
+    let mut candidate = parse_ds(&format_ds(target))?;
+    let mut factor = 1.0 + 1e-8;
+    while candidate < target {
+        candidate = parse_ds(&format_ds(target * factor))?;
+        factor = 1.0 + (factor - 1.0) * 10.0;
+    }
+    Ok(candidate)
+}
+
+fn ds_at_or_below(target: f64) -> Result<f64> {
+    let mut candidate = parse_ds(&format_ds(target))?;
+    let mut step = target.abs().max(1.0) * 1e-8;
+    while candidate > target {
+        candidate = parse_ds(&format_ds(target - step))?;
+        step *= 10.0;
+    }
+    Ok(candidate)
 }
 
 #[cfg(test)]
@@ -149,8 +217,20 @@ mod tests {
     use super::*;
 
     #[test]
+    fn format_ds_preserves_small_slopes_without_truncating_to_zero() {
+        let s1 = format_ds(1.0 / 65535.0);
+        assert!(s1.len() <= 16);
+        let p1: f64 = s1.parse().unwrap();
+        assert!((p1 * 65535.0 - 1.0).abs() < 1e-6);
+
+        let s2 = format_ds(4e-7);
+        assert!(s2.len() <= 16);
+        assert_eq!(s2.parse::<f64>().unwrap(), 4e-7);
+    }
+
+    #[test]
     fn fixed_ms_scaling_reserves_zero_for_invalid_and_decodes_accurately() {
-        let scale = QuantitativeRescale::fixed(0.01, 0.0, true).unwrap();
+        let scale = QuantitativeRescale::fixed(0.01, 0.0).unwrap();
         assert_eq!(scale.encode(None), 0);
         assert_eq!(scale.encode(Some(f32::NAN)), 0);
         assert_eq!(scale.encode(Some(45.23)), 4523);
@@ -159,9 +239,20 @@ mod tests {
     }
 
     #[test]
-    fn dynamic_ppm_scaling_covers_signed_range() {
-        let scale = QuantitativeRescale::dynamic_from_finite([-0.25_f32, 0.0, 0.5]).unwrap();
-        assert_eq!(scale.encode(Some(-0.25)), 0);
-        assert_eq!(scale.encode(Some(0.5)), u16::MAX);
+    fn dynamic_scaling_reserves_zero_for_missing_and_matches_ds_exactly() {
+        let scale = QuantitativeRescale::dynamic_from_finite([0.0_f32, 0.5, 1.0]).unwrap();
+        assert_eq!(scale.encode(None), 0);
+        assert_eq!(scale.encode(Some(f32::NAN)), 0);
+        let encoded_min = scale.encode(Some(0.0));
+        let encoded_max = scale.encode(Some(1.0));
+        assert!(encoded_min >= 1);
+        assert!(encoded_max > encoded_min);
+        // Serialized DS string must parse back to the exact slope/intercept used in RWVM.
+        let ds_slope: f64 = format_ds(scale.slope).parse().unwrap();
+        let ds_intercept: f64 = format_ds(scale.intercept).parse().unwrap();
+        assert_eq!(ds_slope, scale.slope);
+        assert_eq!(ds_intercept, scale.intercept);
+        let decoded_max = f64::from(encoded_max) * ds_slope + ds_intercept;
+        assert!((decoded_max - 1.0).abs() <= ds_slope);
     }
 }

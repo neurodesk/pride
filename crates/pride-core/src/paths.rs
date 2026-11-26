@@ -1,6 +1,7 @@
 //! PRIDE workspace directory discipline and `DICOM_<id>` export discovery.
 
 use std::fs;
+use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 
 use crate::{
@@ -42,32 +43,65 @@ pub struct JobWorkspace {
 }
 
 impl JobWorkspace {
-    /// Prepare a fresh job workspace, refusing any pre-existing work directory or non-empty output directory.
+    /// Prepare a fresh job workspace with atomic exclusive reservation of `work_dir`, rejecting
+    /// symlinked roots, pre-existing `DICOM_*` exports, pre-existing work directories, and
+    /// non-empty output directories before mutating work state.
     ///
     /// # Errors
-    /// Returns [`PrideError::DirectoryNotClean`] or [`PrideError::Io`].
+    /// Returns [`PrideError::DirectoryNotClean`], [`PrideError::SymlinkRefused`], or [`PrideError::Io`].
     pub fn prepare(env: &PrideEnvironment, guid: &str, work_dir_name: &str) -> Result<Self> {
         let input_dir = env.input_root.join(guid);
         let output_dir = env.output_root.join(guid);
         let work_dir = input_dir.join(work_dir_name);
         let derived_dir = work_dir.join("derived-dicom");
 
-        if work_dir.exists() {
-            return Err(PrideError::DirectoryNotClean {
-                kind: "work directory",
-                path: work_dir,
-            });
+        // Reject symbolic links at the roots or GUID directories before creating anything.
+        for path in [&env.input_root, &env.output_root, &input_dir, &output_dir] {
+            reject_if_symlink(path)?;
         }
 
-        for dir in [&input_dir, &output_dir, &work_dir, &derived_dir] {
+        // Check existing output directory BEFORE creating work directories.
+        if output_dir.exists() {
+            ensure_empty_dir(&output_dir)?;
+        }
+        // Reject any pre-existing DICOM_<id> export directory so stale data is never reused.
+        if input_dir.exists() {
+            ensure_no_prior_exports(&input_dir)?;
+        }
+
+        for dir in [&input_dir, &output_dir] {
             fs::create_dir_all(dir).map_err(|source| PrideError::Io {
-                action: "creating directory",
+                action: "creating GUID directory",
                 path: dir.clone(),
                 source,
             })?;
+            reject_if_symlink(dir)?;
+        }
+        ensure_empty_dir(&output_dir)?;
+
+        // Atomically reserve work_dir so concurrent runs on the same GUID cannot race.
+        match fs::create_dir(&work_dir) {
+            Ok(()) => {}
+            Err(err) if err.kind() == ErrorKind::AlreadyExists => {
+                return Err(PrideError::DirectoryNotClean {
+                    kind: "work directory",
+                    path: work_dir,
+                });
+            }
+            Err(source) => {
+                return Err(PrideError::Io {
+                    action: "reserving work directory",
+                    path: work_dir,
+                    source,
+                });
+            }
         }
 
-        ensure_empty_dir(&output_dir)?;
+        fs::create_dir(&derived_dir).map_err(|source| PrideError::Io {
+            action: "creating derived staging directory",
+            path: derived_dir.clone(),
+            source,
+        })?;
 
         Ok(Self {
             input_dir,
@@ -75,6 +109,29 @@ impl JobWorkspace {
             work_dir,
             derived_dir,
         })
+    }
+}
+
+/// Refuse `path` if it exists and is a symbolic link.
+///
+/// # Errors
+/// Returns [`PrideError::SymlinkRefused`] or [`PrideError::Io`].
+pub fn reject_if_symlink(path: &Path) -> Result<()> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() {
+                return Err(PrideError::SymlinkRefused {
+                    path: path.to_path_buf(),
+                });
+            }
+            Ok(())
+        }
+        Err(err) if err.kind() == ErrorKind::NotFound => Ok(()),
+        Err(source) => Err(PrideError::Io {
+            action: "inspecting path metadata",
+            path: path.to_path_buf(),
+            source,
+        }),
     }
 }
 
@@ -106,11 +163,37 @@ pub fn ensure_empty_dir(dir: &Path) -> Result<()> {
     Ok(())
 }
 
+/// Fail if `input_dir` already contains any `DICOM_<id>` export subdirectory.
+///
+/// # Errors
+/// Returns [`PrideError::DirectoryNotClean`], [`PrideError::SymlinkRefused`], or [`PrideError::Io`].
+pub fn ensure_no_prior_exports(input_dir: &Path) -> Result<()> {
+    let exports = list_export_dirs(input_dir)?;
+    if let Some(first) = exports.into_iter().next() {
+        return Err(PrideError::DirectoryNotClean {
+            kind: "prior DICOM export directory",
+            path: first,
+        });
+    }
+    Ok(())
+}
+
 /// Locate the single `DICOM_<id>` directory created by `PrideImportExport_win_cs.exe`.
 ///
 /// # Errors
 /// Returns [`PrideError::UnexpectedExportCount`], [`PrideError::SymlinkRefused`], or [`PrideError::Io`].
 pub fn discover_export_dir(input_dir: &Path) -> Result<PathBuf> {
+    let mut matches = list_export_dirs(input_dir)?;
+    if matches.len() != 1 {
+        return Err(PrideError::UnexpectedExportCount {
+            root: input_dir.to_path_buf(),
+            found: matches.len(),
+        });
+    }
+    Ok(matches.remove(0))
+}
+
+fn list_export_dirs(input_dir: &Path) -> Result<Vec<PathBuf>> {
     let entries = fs::read_dir(input_dir).map_err(|source| PrideError::Io {
         action: "inspecting input directory",
         path: input_dir.to_path_buf(),
@@ -140,14 +223,8 @@ pub fn discover_export_dir(input_dir: &Path) -> Result<PathBuf> {
             }
         }
     }
-
-    if matches.len() != 1 {
-        return Err(PrideError::UnexpectedExportCount {
-            root: input_dir.to_path_buf(),
-            found: matches.len(),
-        });
-    }
-    Ok(matches.remove(0))
+    matches.sort();
+    Ok(matches)
 }
 
 fn is_valid_dicom_export_dir_name(name: &str) -> bool {
@@ -165,7 +242,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn refuses_existing_work_dir_and_non_empty_output() {
+    fn refuses_existing_work_dir_prior_exports_and_non_empty_output() {
         let temp = tempfile::tempdir().unwrap();
         let env = PrideEnvironment {
             input_root: temp.path().join("in"),
@@ -177,9 +254,16 @@ mod tests {
         assert!(ws.work_dir.is_dir());
         assert!(JobWorkspace::prepare(&env, "job1", "app-work").is_err());
 
+        // Non-empty output directory must fail BEFORE creating work directory.
         fs::create_dir_all(env.output_root.join("job2")).unwrap();
         fs::write(env.output_root.join("job2").join("stale.dcm"), b"x").unwrap();
         assert!(JobWorkspace::prepare(&env, "job2", "app-work").is_err());
+        assert!(!env.input_root.join("job2").join("app-work").exists());
+
+        // Pre-existing DICOM_<id> export must fail before creating work directory.
+        fs::create_dir_all(env.input_root.join("job3").join("DICOM_99")).unwrap();
+        assert!(JobWorkspace::prepare(&env, "job3", "app-work").is_err());
+        assert!(!env.input_root.join("job3").join("app-work").exists());
     }
 
     #[test]

@@ -9,7 +9,7 @@ use dicom::dictionary_std::tags;
 use dicom::object::{open_file, DefaultDicomObject, InMemDicomObject};
 use serde::Serialize;
 
-use crate::philips::PhilipsIntensityScaling;
+use crate::philips::{decode_private_f64, PhilipsIntensityScaling};
 use crate::{DicomError, Result, CLASSIC_MR_IMAGE_STORAGE, ENHANCED_MR_IMAGE_STORAGE};
 
 /// Storage representation of an ingested MR frame.
@@ -66,12 +66,14 @@ pub struct FrameRecord {
     pub repetition_time_ms: Option<f64>,
     /// `FlipAngle` (degrees).
     pub flip_angle_deg: Option<f64>,
-    /// `TriggerTime` (ms) — candidate carrier for spin-lock / preparation timing on some patches.
+    /// Trigger delay / `TriggerTime` (ms) — candidate carrier for spin-lock / preparation timing.
     pub trigger_time_ms: Option<f64>,
-    /// `InversionTime` (ms) — candidate carrier for preparation timing on some patches.
+    /// `InversionTime` / `InversionTimes[0]` (ms) — candidate carrier for preparation timing.
     pub inversion_time_ms: Option<f64>,
-    /// `TemporalPositionIdentifier` or `InStackPositionNumber`.
+    /// Temporal index (`TemporalPositionIdentifier` or Enhanced `TemporalPositionIndex`).
     pub temporal_position: Option<i64>,
+    /// Spatial in-stack slice index (`InStackPositionNumber`), kept separate from temporal index.
+    pub in_stack_position_number: Option<i64>,
     /// Per-frame public and Philips private intensity scaling.
     pub intensity_scaling: PhilipsIntensityScaling,
 }
@@ -81,20 +83,23 @@ pub struct FrameRecord {
 pub struct DicomCatalog {
     /// Root directory that was scanned.
     pub root: PathBuf,
-    /// Count of non-MR or non-DICOM files skipped (e.g., `DICOMDIR`, spectroscopy, presentation states).
+    /// Valid DICOM objects that are intentionally skipped non-MR classes (`DICOMDIR`, spectroscopy, etc.).
     pub skipped_non_mr_files: usize,
+    /// Files that could not be opened or parsed as valid DICOM (distinct from intentional skips).
+    pub unreadable_files: Vec<PathBuf>,
     /// MR frames grouped by `SeriesInstanceUID`.
     pub series: BTreeMap<String, Vec<FrameRecord>>,
 }
 
 impl DicomCatalog {
-    /// Recursively scan `root` (refusing symlinks), filter non-MR objects, and normalize both
-    /// Classic and Enhanced MR instances into [`FrameRecord`] entries.
+    /// Recursively scan `root` (refusing symlinks), separate readable non-MR DICOM objects from
+    /// unreadable files, and normalize both Classic and Enhanced MR instances into [`FrameRecord`] entries.
     ///
     /// # Errors
     /// Returns [`DicomError::SymlinkRefused`] or [`DicomError::Io`].
     pub fn scan(root: &Path) -> Result<Self> {
         let mut skipped_non_mr_files = 0usize;
+        let mut unreadable_files = Vec::new();
         let mut series: BTreeMap<String, Vec<FrameRecord>> = BTreeMap::new();
         let mut pending = vec![root.to_path_buf()];
 
@@ -141,7 +146,7 @@ impl DicomCatalog {
                             }
                         }
                         Err(_) => {
-                            skipped_non_mr_files += 1;
+                            unreadable_files.push(path);
                         }
                     }
                 }
@@ -151,6 +156,7 @@ impl DicomCatalog {
         Ok(Self {
             root: root.to_path_buf(),
             skipped_non_mr_files,
+            unreadable_files,
             series,
         })
     }
@@ -211,6 +217,7 @@ fn extract_mr_frames(path: &Path, object: &DefaultDicomObject) -> Vec<FrameRecor
             trigger_time_ms: read_f64(inner, tags::TRIGGER_TIME),
             inversion_time_ms: read_f64(inner, tags::INVERSION_TIME),
             temporal_position: read_i64(inner, tags::TEMPORAL_POSITION_IDENTIFIER),
+            in_stack_position_number: read_i64(inner, tags::IN_STACK_POSITION_NUMBER),
             intensity_scaling: PhilipsIntensityScaling::from_object(inner),
         }],
         MrStorageKind::EnhancedMr => {
@@ -237,18 +244,39 @@ fn extract_mr_frames(path: &Path, object: &DefaultDicomObject) -> Vec<FrameRecor
                     let pixel_measures = fg(tags::PIXEL_MEASURES_SEQUENCE);
                     let mr_echo = fg(tags::MR_ECHO_SEQUENCE);
                     let mr_timing = fg(tags::MR_TIMING_AND_RELATED_PARAMETERS_SEQUENCE);
+                    let mr_modifier = fg(tags::MR_MODIFIER_SEQUENCE);
+                    let cardiac_sync = fg(tags::CARDIAC_SYNCHRONIZATION_SEQUENCE);
                     let pixel_xform = fg(tags::PIXEL_VALUE_TRANSFORMATION_SEQUENCE);
                     let frame_content = fg(tags::FRAME_CONTENT_SEQUENCE);
 
-                    let mut scaling = pixel_xform
-                        .map(PhilipsIntensityScaling::from_object)
-                        .unwrap_or_else(|| PhilipsIntensityScaling::from_object(inner));
-                    // Philips Enhanced MR may store ScaleSlope inside top-level or private frame FG.
-                    if scaling.scale_slope.is_none() {
-                        let top = PhilipsIntensityScaling::from_object(inner);
-                        scaling.scale_slope = top.scale_slope;
-                        scaling.scale_intercept = top.scale_intercept;
+                    // Priority: per-frame item (incl. Philips 2005,xx0F) -> per-frame PixelValueTransformation
+                    // -> shared FG (incl. Philips 2005,xx0F) -> top-level dataset.
+                    let mut scopes: Vec<&InMemDicomObject> = Vec::with_capacity(4);
+                    if let Some(pf) = per_frame {
+                        scopes.push(pf);
                     }
+                    if let Some(px) = pixel_xform {
+                        scopes.push(px);
+                    }
+                    if let Some(sf) = shared_fg {
+                        scopes.push(sf);
+                    }
+                    scopes.push(inner);
+                    let scaling = PhilipsIntensityScaling::from_scopes(scopes);
+
+                    let trigger_time_ms = cardiac_sync
+                        .and_then(|item| {
+                            read_f64(item, tags::NOMINAL_CARDIAC_TRIGGER_DELAY_TIME)
+                                .or_else(|| read_f64(item, tags::TRIGGER_TIME))
+                        })
+                        .or_else(|| read_f64(inner, tags::TRIGGER_TIME));
+
+                    let inversion_time_ms = mr_modifier
+                        .and_then(|item| {
+                            read_first_multi_f64(item, tags::INVERSION_TIMES)
+                                .or_else(|| read_f64(item, tags::INVERSION_TIME))
+                        })
+                        .or_else(|| read_f64(inner, tags::INVERSION_TIME));
 
                     FrameRecord {
                         path: path.to_path_buf(),
@@ -281,14 +309,12 @@ fn extract_mr_frames(path: &Path, object: &DefaultDicomObject) -> Vec<FrameRecor
                         repetition_time_ms: mr_timing
                             .and_then(|item| read_f64(item, tags::REPETITION_TIME)),
                         flip_angle_deg: mr_timing.and_then(|item| read_f64(item, tags::FLIP_ANGLE)),
-                        trigger_time_ms: read_f64(inner, tags::TRIGGER_TIME),
-                        inversion_time_ms: read_f64(inner, tags::INVERSION_TIME),
+                        trigger_time_ms,
+                        inversion_time_ms,
                         temporal_position: frame_content
-                            .and_then(|item| read_i64(item, tags::TEMPORAL_POSITION_INDEX))
-                            .or_else(|| {
-                                frame_content
-                                    .and_then(|item| read_i64(item, tags::IN_STACK_POSITION_NUMBER))
-                            }),
+                            .and_then(|item| read_i64(item, tags::TEMPORAL_POSITION_INDEX)),
+                        in_stack_position_number: frame_content
+                            .and_then(|item| read_i64(item, tags::IN_STACK_POSITION_NUMBER)),
                         intensity_scaling: scaling,
                     }
                 })
@@ -335,14 +361,17 @@ fn read_i64(object: &InMemDicomObject, tag: Tag) -> Option<i64> {
 
 fn read_f64(object: &InMemDicomObject, tag: Tag) -> Option<f64> {
     let element = object.element(tag).ok()?;
-    if let Ok(v) = element.to_float64() {
-        return v.is_finite().then_some(v);
-    }
-    element
-        .to_str()
-        .ok()
-        .and_then(|s| s.trim().parse::<f64>().ok())
-        .filter(|v| v.is_finite())
+    decode_private_f64(element)
+}
+
+fn read_first_multi_f64(object: &InMemDicomObject, tag: Tag) -> Option<f64> {
+    object
+        .element(tag)
+        .ok()?
+        .to_multi_float64()
+        .ok()?
+        .into_iter()
+        .find(|v| v.is_finite())
 }
 
 pub(crate) fn read_fixed_floats<const N: usize>(

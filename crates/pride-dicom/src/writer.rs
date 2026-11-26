@@ -1,7 +1,7 @@
 //! Per-slice source-cloning Classic MR derived DICOM writer.
 
-use std::fs::{self, File};
-use std::io::{BufReader, Read, Seek, SeekFrom};
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, BufReader, BufWriter, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 
 use dicom::core::value::DataSetSequence;
@@ -12,9 +12,13 @@ use pride_core::publish::derived_filename;
 
 use crate::catalog::{read_fixed_floats, read_trimmed_str};
 use crate::encode::{format_ds, label_window, QuantitativeRescale};
-use crate::grid::{dot, NiftiVolume, PlaneGeometry};
+use crate::grid::{dot, norm, NiftiVolume, PlaneGeometry};
 use crate::philips::update_philips_derived_metadata;
 use crate::{DicomError, Result, CLASSIC_MR_IMAGE_STORAGE, DICOM_UID_ROOT};
+
+const ORIENTATION_TOLERANCE: f64 = 1e-4;
+const PIXEL_SPACING_TOLERANCE_MM: f64 = 1e-3;
+const SLICE_SPACING_TOLERANCE_MM: f64 = 0.02;
 
 /// Metadata describing one derived output series to write onto a reference Classic MR stack.
 #[derive(Debug, Clone)]
@@ -25,7 +29,8 @@ pub enum DerivedOutputMode {
         image_type: String,
         derivation_description: String,
     },
-    /// Continuous quantitative map (`trilinear` LPS sampling, RWVM + UCUM + Philips scaling).
+    /// Continuous quantitative map (`trilinear` LPS sampling, RWVM + UCUM + Philips scaling,
+    /// `PixelPaddingValue = 0` reserved for missing/outside-ROI pixels).
     QuantitativeMap {
         series_description: String,
         image_type: String,
@@ -35,8 +40,8 @@ pub enum DerivedOutputMode {
         lut_explanation: String,
         ucum_code: String,
         ucum_meaning: String,
-        /// Optional fixed `(slope, intercept, reserve_zero_for_invalid)`; `None` uses dynamic min/max.
-        fixed_rescale: Option<(f64, f64, bool)>,
+        /// Optional fixed `(slope, intercept)`; `None` uses dynamic min/max mapped to `1..=65535`.
+        fixed_rescale: Option<(f64, f64)>,
         /// Optional `(window_center, window_width)` in rescaled units.
         window: Option<(String, String)>,
     },
@@ -61,6 +66,8 @@ const STALE_STANDARD_TAGS: &[Tag] = &[
     tags::VOILUT_SEQUENCE,
     tags::MODALITY_LUT_SEQUENCE,
     tags::REAL_WORLD_VALUE_MAPPING_SEQUENCE,
+    tags::SMALLEST_IMAGE_PIXEL_VALUE,
+    tags::LARGEST_IMAGE_PIXEL_VALUE,
     tags::ICON_IMAGE_SEQUENCE,
     tags::LOSSY_IMAGE_COMPRESSION,
     tags::LOSSY_IMAGE_COMPRESSION_RATIO,
@@ -71,12 +78,13 @@ const STALE_STANDARD_TAGS: &[Tag] = &[
 /// Write a 3D NIfTI volume as a derived Classic MR series by cloning every validated slice in
 /// `reference_slice_paths` and sampling `volume` at each pixel's exact physical LPS coordinate.
 ///
-/// Output files use non-colliding `S{series_index:02}_IM_{slice:04}.dcm` names so multiple
-/// derived series can safely coexist in one PRIDE output directory.
+/// Output files are created exclusively (`create_new`) with non-colliding
+/// `S{series_index:02}_IM_{slice:04}.dcm` names so multiple derived series can safely coexist
+/// without overwriting earlier outputs.
 ///
 /// # Errors
 /// Returns [`DicomError`] if any source slice fails upfront validation, geometry is inconsistent,
-/// or files cannot be written.
+/// output files already exist, or writing fails.
 pub fn write_derived_classic_series(
     volume: &NiftiVolume,
     reference_slice_paths: &[PathBuf],
@@ -92,8 +100,8 @@ pub fn write_derived_classic_series(
 
     let (plane, slices) = load_and_validate_stack(reference_slice_paths)?;
 
-    // Sample all slices before writing anything to disk.
-    let (pixel_slices, slope, intercept, rescale_type, rwvm, window) = match mode {
+    // Sample all slices before creating output directory or writing anything to disk.
+    let (pixel_slices, slope, intercept, rescale_type, rwvm, window, is_quantitative) = match mode {
         DerivedOutputMode::LabelMap { .. } => {
             let mut max_label = 0_u16;
             let mut sampled = Vec::with_capacity(slices.len());
@@ -114,7 +122,7 @@ pub fn write_derived_classic_series(
                 sampled.push(buf);
             }
             let win = label_window(max_label);
-            (sampled, 1.0, 0.0, "US".to_string(), None, Some(win))
+            (sampled, 1.0, 0.0, "US".to_string(), None, Some(win), false)
         }
         DerivedOutputMode::QuantitativeMap {
             rescale_type,
@@ -139,7 +147,7 @@ pub fn write_derived_classic_series(
             }
 
             let rescale = match fixed_rescale {
-                Some((s, i, reserve_zero)) => QuantitativeRescale::fixed(*s, *i, *reserve_zero)?,
+                Some((s, i)) => QuantitativeRescale::fixed(*s, *i)?,
                 None => QuantitativeRescale::dynamic_from_finite(
                     raw_slices.iter().flatten().copied().flatten(),
                 )?,
@@ -156,6 +164,7 @@ pub fn write_derived_classic_series(
                 rescale_type.clone(),
                 Some(rwvm),
                 window.clone(),
+                true,
             )
         }
     };
@@ -248,6 +257,9 @@ pub fn write_derived_classic_series(
                 DataSetSequence::from(vec![rwvm_item.clone()]),
             ));
         }
+        if is_quantitative {
+            put_u16(&mut object, tags::PIXEL_PADDING_VALUE, 0);
+        }
 
         put_u16(&mut object, tags::BITS_ALLOCATED, 16);
         put_u16(&mut object, tags::BITS_STORED, 16);
@@ -303,11 +315,33 @@ pub fn write_derived_classic_series(
             })?;
 
         let out_path = output_dir.join(derived_filename(series_index, idx + 1));
-        file.write_to_file(&out_path)
-            .map_err(|err| DicomError::DicomWrite {
-                path: out_path.clone(),
-                detail: err.to_string(),
+        let out_file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&out_path)
+            .map_err(|err| {
+                if err.kind() == io::ErrorKind::AlreadyExists {
+                    DicomError::OutputNotEmpty {
+                        path: out_path.clone(),
+                    }
+                } else {
+                    DicomError::Io {
+                        action: "creating derived DICOM file",
+                        path: out_path.clone(),
+                        source: err,
+                    }
+                }
             })?;
+        if let Err(err) = file.write_all(BufWriter::new(out_file)) {
+            let _ = fs::remove_file(&out_path);
+            for prev in &written {
+                let _ = fs::remove_file(prev);
+            }
+            return Err(DicomError::DicomWrite {
+                path: out_path,
+                detail: err.to_string(),
+            });
+        }
         written.push(out_path);
     }
 
@@ -320,8 +354,15 @@ fn load_and_validate_stack(
     let mut loaded = Vec::with_capacity(paths.len());
     let mut expected_plane: Option<PlaneGeometry> = None;
     let mut expected_series: Option<String> = None;
+    let mut expected_study: Option<String> = None;
+    let mut expected_for: Option<Option<String>> = None;
 
     for path in paths {
+        let raw_meta = read_raw_part10_meta(path)?.ok_or_else(|| DicomError::InvalidAttribute {
+            path: path.clone(),
+            attribute: "FileMetaInformation",
+            detail: "source DICOM is missing a valid Part 10 DICM file meta header".to_string(),
+        })?;
         let obj = open_file(path).map_err(|err| DicomError::DicomRead {
             path: path.clone(),
             detail: err.to_string(),
@@ -340,9 +381,7 @@ fn load_and_validate_stack(
                 sop_class,
             });
         }
-        let raw_meta = read_raw_part10_meta(path)?;
-        let meta = raw_meta.as_ref().unwrap_or_else(|| obj.meta());
-        let meta_class = meta
+        let meta_class = raw_meta
             .media_storage_sop_class_uid()
             .trim_end_matches(['\0', ' ']);
         if meta_class != sop_class {
@@ -359,7 +398,7 @@ fn load_and_validate_stack(
                 detail: "missing or empty".to_string(),
             }
         })?;
-        let meta_sop = meta
+        let meta_sop = raw_meta
             .media_storage_sop_instance_uid()
             .trim_end_matches(['\0', ' ']);
         if meta_sop != sop_uid {
@@ -376,6 +415,15 @@ fn load_and_validate_stack(
                 detail: "missing or empty".to_string(),
             }
         })?;
+        let study_uid = read_trimmed_str(inner, tags::STUDY_INSTANCE_UID).ok_or_else(|| {
+            DicomError::InvalidAttribute {
+                path: path.clone(),
+                attribute: "StudyInstanceUID",
+                detail: "missing or empty".to_string(),
+            }
+        })?;
+        let for_uid = read_trimmed_str(inner, tags::FRAME_OF_REFERENCE_UID);
+
         match &expected_series {
             Some(prev) if prev != &series_uid => {
                 return Err(DicomError::InvalidGeometry {
@@ -387,26 +435,48 @@ fn load_and_validate_stack(
             None => expected_series = Some(series_uid),
             _ => {}
         }
+        match &expected_study {
+            Some(prev) if prev != &study_uid => {
+                return Err(DicomError::InvalidGeometry {
+                    reason: format!(
+                        "multiple StudyInstanceUIDs in reference stack: {prev} vs {study_uid}"
+                    ),
+                });
+            }
+            None => expected_study = Some(study_uid),
+            _ => {}
+        }
+        match &expected_for {
+            Some(prev) if prev != &for_uid => {
+                return Err(DicomError::InvalidGeometry {
+                    reason: "mixed FrameOfReferenceUID values within reference stack".to_string(),
+                });
+            }
+            None => expected_for = Some(for_uid),
+            _ => {}
+        }
 
         let rows = inner
             .element(tags::ROWS)
             .ok()
             .and_then(|el| el.to_int::<u16>().ok())
             .map(usize::from)
+            .filter(|&v| v > 0)
             .ok_or_else(|| DicomError::InvalidAttribute {
                 path: path.clone(),
                 attribute: "Rows",
-                detail: "missing".to_string(),
+                detail: "missing or zero".to_string(),
             })?;
         let columns = inner
             .element(tags::COLUMNS)
             .ok()
             .and_then(|el| el.to_int::<u16>().ok())
             .map(usize::from)
+            .filter(|&v| v > 0)
             .ok_or_else(|| DicomError::InvalidAttribute {
                 path: path.clone(),
                 attribute: "Columns",
-                detail: "missing".to_string(),
+                detail: "missing or zero".to_string(),
             })?;
         let iop =
             read_fixed_floats::<6>(inner, tags::IMAGE_ORIENTATION_PATIENT).ok_or_else(|| {
@@ -416,13 +486,27 @@ fn load_and_validate_stack(
                     detail: "missing or invalid".to_string(),
                 }
             })?;
-        let spacing = read_fixed_floats::<2>(inner, tags::PIXEL_SPACING).ok_or_else(|| {
-            DicomError::InvalidAttribute {
+        let row_dir = [iop[0], iop[1], iop[2]];
+        let col_dir = [iop[3], iop[4], iop[5]];
+        if (norm(row_dir) - 1.0).abs() > ORIENTATION_TOLERANCE
+            || (norm(col_dir) - 1.0).abs() > ORIENTATION_TOLERANCE
+            || dot(row_dir, col_dir).abs() > ORIENTATION_TOLERANCE
+        {
+            return Err(DicomError::InvalidGeometry {
+                reason: format!(
+                    "non-orthonormal ImageOrientationPatient in '{}'",
+                    path.display()
+                ),
+            });
+        }
+
+        let spacing = read_fixed_floats::<2>(inner, tags::PIXEL_SPACING)
+            .filter(|s| s[0] > 0.0 && s[1] > 0.0)
+            .ok_or_else(|| DicomError::InvalidAttribute {
                 path: path.clone(),
                 attribute: "PixelSpacing",
-                detail: "missing or invalid".to_string(),
-            }
-        })?;
+                detail: "missing or non-positive".to_string(),
+            })?;
         let pos = read_fixed_floats::<3>(inner, tags::IMAGE_POSITION_PATIENT).ok_or_else(|| {
             DicomError::InvalidAttribute {
                 path: path.clone(),
@@ -434,8 +518,8 @@ fn load_and_validate_stack(
         let plane = PlaneGeometry {
             rows,
             columns,
-            row_direction: [iop[0], iop[1], iop[2]],
-            column_direction: [iop[3], iop[4], iop[5]],
+            row_direction: row_dir,
+            column_direction: col_dir,
             row_spacing_mm: spacing[0],
             column_spacing_mm: spacing[1],
         };
@@ -449,9 +533,10 @@ fn load_and_validate_stack(
                 .fold(0.0_f64, f64::max);
             if prev.rows != plane.rows
                 || prev.columns != plane.columns
-                || ori_diff > 1e-4
-                || (prev.row_spacing_mm - plane.row_spacing_mm).abs() > 1e-3
-                || (prev.column_spacing_mm - plane.column_spacing_mm).abs() > 1e-3
+                || ori_diff > ORIENTATION_TOLERANCE
+                || (prev.row_spacing_mm - plane.row_spacing_mm).abs() > PIXEL_SPACING_TOLERANCE_MM
+                || (prev.column_spacing_mm - plane.column_spacing_mm).abs()
+                    > PIXEL_SPACING_TOLERANCE_MM
             {
                 return Err(DicomError::InvalidGeometry {
                     reason: format!(
@@ -465,8 +550,10 @@ fn load_and_validate_stack(
         }
 
         let projection = dot(pos, plane.slice_normal());
+        let mut template = obj.into_inner();
+        template.remove_element(tags::PIXEL_DATA);
         loaded.push(ValidatedSourceSlice {
-            object: obj.into_inner(),
+            object: template,
             sop_instance_uid: sop_uid,
             position_lps: pos,
             projection,
@@ -474,6 +561,28 @@ fn load_and_validate_stack(
     }
 
     loaded.sort_by(|a, b| a.projection.total_cmp(&b.projection));
+
+    // Verify distinct, evenly spaced slices along the slice normal.
+    if loaded.len() >= 2 {
+        let first_step = loaded[1].projection - loaded[0].projection;
+        if !first_step.is_finite() || first_step <= SLICE_SPACING_TOLERANCE_MM {
+            return Err(DicomError::InvalidGeometry {
+                reason: "reference stack contains duplicate or zero-spaced slice positions"
+                    .to_string(),
+            });
+        }
+        for pair in loaded.windows(2) {
+            let step = pair[1].projection - pair[0].projection;
+            if (step - first_step).abs() > SLICE_SPACING_TOLERANCE_MM {
+                return Err(DicomError::InvalidGeometry {
+                    reason: format!(
+                        "uneven slice spacing in reference stack: {step:.4} mm vs {first_step:.4} mm"
+                    ),
+                });
+            }
+        }
+    }
+
     let plane = expected_plane.ok_or_else(|| DicomError::InvalidGeometry {
         reason: "no valid slices".to_string(),
     })?;
@@ -487,10 +596,28 @@ fn read_raw_part10_meta(path: &Path) -> Result<Option<FileMetaTable>> {
         source,
     })?;
     let mut header = [0_u8; 132];
-    if file.read_exact(&mut header).is_err() || &header[128..132] != b"DICM" {
-        return Ok(None);
+    let mut total = 0usize;
+    while total < header.len() {
+        let n = file
+            .read(&mut header[total..])
+            .map_err(|source| DicomError::Io {
+                action: "reading DICOM header",
+                path: path.to_path_buf(),
+                source,
+            })?;
+        if n == 0 {
+            break;
+        }
+        total += n;
     }
-    file.seek(SeekFrom::Start(128))
+    let dicm_offset = if total == 132 && &header[128..132] == b"DICM" {
+        128_u64
+    } else if total >= 4 && &header[0..4] == b"DICM" {
+        0_u64
+    } else {
+        return Ok(None);
+    };
+    file.seek(SeekFrom::Start(dicm_offset))
         .map_err(|source| DicomError::Io {
             action: "seeking Part 10 meta",
             path: path.to_path_buf(),
@@ -526,10 +653,11 @@ mod tests {
     use ndarray::Array3;
 
     #[test]
-    fn writes_quantitative_ms_series_with_per_slice_provenance_and_rwvm() {
+    fn writes_quantitative_ms_series_and_roundtrips_metadata_and_pixels() {
         let temp = tempfile::tempdir().unwrap();
         let series_uid = new_uid();
         let study_uid = new_uid();
+        let for_uid = new_uid();
         let mut src_paths = Vec::new();
         let mut src_sops = Vec::new();
 
@@ -546,8 +674,11 @@ mod tests {
             put_str(&mut obj, tags::SOP_INSTANCE_UID, VR::UI, &sop);
             put_str(&mut obj, tags::SERIES_INSTANCE_UID, VR::UI, &series_uid);
             put_str(&mut obj, tags::STUDY_INSTANCE_UID, VR::UI, &study_uid);
+            put_str(&mut obj, tags::FRAME_OF_REFERENCE_UID, VR::UI, &for_uid);
             put_u16(&mut obj, tags::ROWS, 2);
             put_u16(&mut obj, tags::COLUMNS, 2);
+            put_u16(&mut obj, tags::SMALLEST_IMAGE_PIXEL_VALUE, 10);
+            put_u16(&mut obj, tags::LARGEST_IMAGE_PIXEL_VALUE, 999);
             put_str(&mut obj, tags::PIXEL_SPACING, VR::DS, "1\\1");
             put_str(
                 &mut obj,
@@ -579,12 +710,15 @@ mod tests {
             src_paths.push(path);
         }
 
-        // T1rho map in ms (LPS x=i, y=j, z=3*k).
-        let data = Array3::from_shape_vec(
-            (2, 2, 2),
-            vec![40.0, 42.0, 44.0, 46.0, 50.0, 52.0, 54.0, 56.0],
-        )
-        .unwrap();
+        let mut data = Array3::from_elem((2, 2, 2), 50.0_f32);
+        data[[0, 0, 0]] = 40.0;
+        data[[1, 0, 0]] = 42.0;
+        data[[0, 1, 0]] = f32::NAN;
+        data[[1, 1, 0]] = 46.0;
+        data[[0, 0, 1]] = 50.0;
+        data[[1, 0, 1]] = 52.0;
+        data[[0, 1, 1]] = 54.0;
+        data[[1, 1, 1]] = 56.0;
         let affine = [
             [-1.0, 0.0, 0.0, 0.0],
             [0.0, -1.0, 0.0, 0.0],
@@ -593,37 +727,50 @@ mod tests {
         ];
         let vol = NiftiVolume::from_array(data, affine).unwrap();
         let out_dir = temp.path().join("derived");
-        let written = write_derived_classic_series(
-            &vol,
-            &src_paths,
-            &out_dir,
-            2,
-            &DerivedOutputMode::QuantitativeMap {
-                series_description: "MAPSS T1rho (ms)".to_string(),
-                image_type: "DERIVED\\PRIMARY\\OTHER\\QUANTITATIVE".to_string(),
-                derivation_description: "QIBA MSK MAPSS T1rho map".to_string(),
-                rescale_type: "MS".to_string(),
-                lut_label: "T1RHO_MS".to_string(),
-                lut_explanation: "Cartilage T1rho relaxation time in milliseconds".to_string(),
-                ucum_code: "ms".to_string(),
-                ucum_meaning: "millisecond".to_string(),
-                fixed_rescale: Some((0.01, 0.0, true)),
-                window: Some(("45".to_string(), "90".to_string())),
-            },
-        )
-        .unwrap();
+        let mode = DerivedOutputMode::QuantitativeMap {
+            series_description: "MAPSS T1rho (ms)".to_string(),
+            image_type: "DERIVED\\PRIMARY\\OTHER\\QUANTITATIVE".to_string(),
+            derivation_description: "QIBA MSK MAPSS T1rho map".to_string(),
+            rescale_type: "MS".to_string(),
+            lut_label: "T1RHO_MS".to_string(),
+            lut_explanation: "Cartilage T1rho relaxation time in milliseconds".to_string(),
+            ucum_code: "ms".to_string(),
+            ucum_meaning: "millisecond".to_string(),
+            fixed_rescale: Some((0.01, 0.0)),
+            window: Some(("45".to_string(), "90".to_string())),
+        };
+        let written = write_derived_classic_series(&vol, &src_paths, &out_dir, 2, &mode).unwrap();
 
         assert_eq!(written.len(), 2);
-        assert!(written[0].ends_with("S02_IM_0001.dcm"));
-        assert!(written[1].ends_with("S02_IM_0002.dcm"));
+        // Repeated series_index must refuse to overwrite existing files.
+        assert!(write_derived_classic_series(&vol, &src_paths, &out_dir, 2, &mode).is_err());
 
         let first = open_file(&written[0]).unwrap();
+        let raw_meta = read_raw_part10_meta(&written[0]).unwrap().unwrap();
+        let first_sop = read_trimmed_str(&first, tags::SOP_INSTANCE_UID).unwrap();
+        assert_eq!(raw_meta.media_storage_sop_instance_uid(), first_sop);
+        assert_eq!(
+            raw_meta.media_storage_sop_class_uid(),
+            CLASSIC_MR_IMAGE_STORAGE
+        );
+        assert_eq!(
+            first
+                .element(tags::PIXEL_PADDING_VALUE)
+                .unwrap()
+                .to_int::<u16>()
+                .unwrap(),
+            0
+        );
+        assert!(first.element(tags::SMALLEST_IMAGE_PIXEL_VALUE).is_err());
+        assert!(first.element(tags::LARGEST_IMAGE_PIXEL_VALUE).is_err());
+
         let pixels = first
             .element(tags::PIXEL_DATA)
             .unwrap()
             .to_multi_int::<u16>()
             .unwrap();
-        assert_eq!(pixels[0], 4000); // 40.00 ms at 0.01 ms/step
+        assert_eq!(pixels[0], 4000); // 40.00 ms
+        assert_eq!(pixels[2], 0); // NaN at voxel (0, 1, 0) -> row=1, col=0 -> reserved padding 0
         let src_seq = first
             .element(tags::SOURCE_IMAGE_SEQUENCE)
             .unwrap()

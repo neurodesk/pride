@@ -1,10 +1,12 @@
 //! Declarative per-app manifest (`app.toml`) and PRIDE XML configuration generator.
 
-use std::collections::BTreeMap;
-use std::fs;
-use std::path::Path;
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs::{self, File};
+use std::io::Read;
+use std::path::{Component, Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 
 use crate::args::JobInvocation;
 use crate::{PrideError, Result};
@@ -42,7 +44,7 @@ pub struct PridePackageSpec {
     pub package_name: String,
     /// Deployment folder name under `G:\pride\<install_dir>\`.
     pub install_dir: String,
-    /// Entry-point script or executable inside `install_dir` (default `pride-launch.pl`).
+    /// Entry-point script inside `install_dir` (default `pride-launch.pl`).
     #[serde(default = "default_entrypoint")]
     pub entrypoint: String,
     /// Subdirectory under `<PrideInternalInputseries>\<guid>` holding intermediates & logs.
@@ -138,10 +140,14 @@ pub struct OutputSeriesSpec {
 pub struct PinnedAsset {
     /// Logical asset identifier.
     pub id: String,
-    /// Relative path inside the deployed PRIDE package folder.
+    /// Bundle-confined relative path inside the deployed PRIDE package folder.
     pub relative_path: String,
-    /// Expected lowercase hex SHA-256 checksum (or `"TBD_PIN_BEFORE_RELEASE"` in draft manifests).
-    pub sha256: String,
+    /// Expected lowercase hex SHA-256 checksum of the **installed file** verified by `self-check`.
+    #[serde(default)]
+    pub file_sha256: Option<String>,
+    /// Expected lowercase hex SHA-256 checksum of the upstream download archive for `build-bundle.ps1`.
+    #[serde(default)]
+    pub archive_sha256: Option<String>,
     /// Upstream download URL for `build-bundle.ps1`.
     #[serde(default)]
     pub source_url: Option<String>,
@@ -153,25 +159,29 @@ pub struct PinnedAsset {
 /// Preflight self-check command executed before `PrideImportExport_win_cs.exe`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SelfCheckSpec {
-    /// Relative path inside the deployed bundle to invoke (optional for pure Rust built-ins).
+    /// Bundle-confined relative path inside the deployed bundle to invoke.
     #[serde(default)]
     pub command: Option<String>,
+    /// Expected lowercase hex SHA-256 of `command` (or matching an asset entry).
+    #[serde(default)]
+    pub command_sha256: Option<String>,
     /// Arguments passed to `command` during preflight.
     #[serde(default)]
     pub args: Vec<String>,
-    /// Minimum free RAM (MiB) logged as a warning/guardrail before running.
+    /// Minimum free RAM (MiB) required before running.
     #[serde(default = "default_min_ram_mib")]
     pub min_free_ram_mib: u64,
 }
 
 const fn default_min_ram_mib() -> u64 {
-    2048
+    512
 }
 
 impl Default for SelfCheckSpec {
     fn default() -> Self {
         Self {
             command: None,
+            command_sha256: None,
             args: Vec::new(),
             min_free_ram_mib: default_min_ram_mib(),
         }
@@ -224,7 +234,7 @@ impl AppManifest {
         Ok(manifest)
     }
 
-    /// Perform semantic checks on the manifest fields.
+    /// Perform semantic and path-confinement checks on the manifest fields.
     ///
     /// # Errors
     /// Returns [`PrideError::InvalidManifest`] if any invariant is violated.
@@ -244,11 +254,61 @@ impl AppManifest {
         if self.inputs.min_series == 0 || self.inputs.min_series > self.inputs.max_series {
             return Err(fail("inputs.min_series must be >= 1 and <= max_series"));
         }
-        if self.pride.install_dir.is_empty() || self.pride.work_dir_name.is_empty() {
+        if !is_safe_single_component(&self.pride.install_dir)
+            || !is_safe_single_component(&self.pride.work_dir_name)
+        {
             return Err(fail(
-                "pride.install_dir and pride.work_dir_name must be non-empty",
+                "pride.install_dir and pride.work_dir_name must be safe single path components",
             ));
         }
+        if self.pride.entrypoint != "pride-launch.pl" {
+            return Err(fail(
+                "pride.entrypoint must be 'pride-launch.pl' to match the packaged trampoline",
+            ));
+        }
+
+        if let Some(ref cmd) = self.self_check.command {
+            if !is_bundle_confined_relative_path(cmd) {
+                return Err(fail(&format!(
+                    "self_check.command '{cmd}' must be a bundle-confined relative path"
+                )));
+            }
+            if let Some(ref hash) = self.self_check.command_sha256 {
+                if !is_valid_sha256_hex(hash) {
+                    return Err(fail("self_check.command_sha256 must be 64 hex characters"));
+                }
+            }
+        }
+
+        let mut asset_ids = BTreeSet::new();
+        for asset in &self.assets {
+            if !asset_ids.insert(asset.id.as_str()) {
+                return Err(fail(&format!("duplicate asset id '{}'", asset.id)));
+            }
+            if !is_bundle_confined_relative_path(&asset.relative_path) {
+                return Err(fail(&format!(
+                    "asset '{}' relative_path '{}' must be a bundle-confined relative path",
+                    asset.id, asset.relative_path
+                )));
+            }
+            if let Some(ref hash) = asset.file_sha256 {
+                if !is_valid_sha256_hex(hash) {
+                    return Err(fail(&format!(
+                        "asset '{}' file_sha256 must be 64 hex characters",
+                        asset.id
+                    )));
+                }
+            }
+            if let Some(ref hash) = asset.archive_sha256 {
+                if !is_valid_sha256_hex(hash) {
+                    return Err(fail(&format!(
+                        "asset '{}' archive_sha256 must be 64 hex characters",
+                        asset.id
+                    )));
+                }
+            }
+        }
+
         for output in &self.outputs {
             if output.encoding == OutputEncodingKind::QuantitativeMap
                 && output.ucum_unit.as_deref().unwrap_or("").is_empty()
@@ -259,7 +319,41 @@ impl AppManifest {
                 )));
             }
         }
+
+        let mut option_names = BTreeSet::new();
         for option in &self.options {
+            if !is_valid_option_token(&option.name) {
+                return Err(fail(&format!(
+                    "option name '{}' must be non-empty ASCII alphanumeric, '_' or '-'",
+                    option.name
+                )));
+            }
+            if !option_names.insert(option.name.as_str()) {
+                return Err(fail(&format!("duplicate option name '{}'", option.name)));
+            }
+            if option.default.is_empty()
+                || option
+                    .default
+                    .chars()
+                    .any(|c| c.is_whitespace() || c == '=' || c == '"' || c == '\'')
+            {
+                return Err(fail(&format!(
+                    "option '{}' default '{}' must be a non-empty unquoted token without whitespace or '='",
+                    option.name, option.default
+                )));
+            }
+            for val in &option.allowed_values {
+                if val.is_empty()
+                    || val
+                        .chars()
+                        .any(|c| c.is_whitespace() || c == '=' || c == '"' || c == '\'')
+                {
+                    return Err(fail(&format!(
+                        "option '{}' allowed value '{}' contains disallowed whitespace/quotes",
+                        option.name, val
+                    )));
+                }
+            }
             if !option.allowed_values.is_empty()
                 && !option.allowed_values.iter().any(|v| v == &option.default)
             {
@@ -270,6 +364,50 @@ impl AppManifest {
             }
         }
         Ok(())
+    }
+
+    /// Resolve a bundle-confined relative path inside `bundle_dir`, refusing symlinks and path escape.
+    ///
+    /// # Errors
+    /// Returns [`PrideError::InvalidManifest`], [`PrideError::SymlinkRefused`],
+    /// [`PrideError::MissingAsset`], or [`PrideError::Io`].
+    pub fn resolve_confined_file(&self, bundle_dir: &Path, relative_path: &str) -> Result<PathBuf> {
+        if !is_bundle_confined_relative_path(relative_path) {
+            return Err(PrideError::InvalidManifest {
+                path: bundle_dir.join("app.toml"),
+                reason: format!("unconfined bundle path '{relative_path}'"),
+            });
+        }
+        let mut current = bundle_dir.to_path_buf();
+        for comp in Path::new(relative_path).components() {
+            let Component::Normal(seg) = comp else {
+                return Err(PrideError::InvalidManifest {
+                    path: bundle_dir.join("app.toml"),
+                    reason: format!("unconfined bundle path '{relative_path}'"),
+                });
+            };
+            current.push(seg);
+            let meta = fs::symlink_metadata(&current).map_err(|err| {
+                if err.kind() == std::io::ErrorKind::NotFound {
+                    PrideError::MissingAsset {
+                        path: current.clone(),
+                    }
+                } else {
+                    PrideError::Io {
+                        action: "inspecting bundle asset",
+                        path: current.clone(),
+                        source: err,
+                    }
+                }
+            })?;
+            if meta.file_type().is_symlink() {
+                return Err(PrideError::SymlinkRefused { path: current });
+            }
+        }
+        if !current.is_file() {
+            return Err(PrideError::MissingAsset { path: current });
+        }
+        Ok(current)
     }
 
     /// Validate a parsed [`JobInvocation`] against this manifest and return effective option values.
@@ -361,6 +499,70 @@ impl AppManifest {
     }
 }
 
+/// Compute lowercase hex SHA-256 of a file on disk.
+///
+/// # Errors
+/// Returns [`PrideError::Io`] on read failure.
+pub fn sha256_file(path: &Path) -> Result<String> {
+    let mut file = File::open(path).map_err(|source| PrideError::Io {
+        action: "opening file for SHA-256",
+        path: path.to_path_buf(),
+        source,
+    })?;
+    let mut hasher = Sha256::new();
+    let mut buf = [0_u8; 64 * 1024];
+    loop {
+        let n = file.read(&mut buf).map_err(|source| PrideError::Io {
+            action: "reading file for SHA-256",
+            path: path.to_path_buf(),
+            source,
+        })?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    let digest = hasher.finalize();
+    Ok(digest.iter().map(|b| format!("{b:02x}")).collect())
+}
+
+/// Return `true` when `raw` is a safe relative path with only normal components (no `..`, root, or drive prefix).
+pub fn is_bundle_confined_relative_path(raw: &str) -> bool {
+    if raw.is_empty() || raw.contains('\\') || raw.contains(':') {
+        return false;
+    }
+    let path = Path::new(raw);
+    if path.is_absolute() {
+        return false;
+    }
+    let mut count = 0usize;
+    for comp in path.components() {
+        match comp {
+            Component::Normal(_) => count += 1,
+            _ => return false,
+        }
+    }
+    count > 0
+}
+
+fn is_safe_single_component(raw: &str) -> bool {
+    !raw.is_empty()
+        && raw
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+}
+
+fn is_valid_option_token(raw: &str) -> bool {
+    !raw.is_empty()
+        && raw
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+}
+
+fn is_valid_sha256_hex(raw: &str) -> bool {
+    raw.len() == 64 && raw.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
 fn xml_escape(input: &str) -> String {
     input
         .replace('&', "&amp;")
@@ -430,5 +632,27 @@ fixed_slope = "0.01"
         let unknown_opt =
             JobInvocation::parse("job1", "1.2.3,1.2.4", &["bogus=1".to_string()]).unwrap();
         assert!(manifest.resolve_options(&unknown_opt).is_err());
+    }
+
+    #[test]
+    fn rejects_unconfined_paths_duplicate_options_and_whitespace_defaults() {
+        assert!(!is_bundle_confined_relative_path("../escape.exe"));
+        assert!(!is_bundle_confined_relative_path("/abs/path"));
+        assert!(!is_bundle_confined_relative_path("C:/win/path"));
+        assert!(is_bundle_confined_relative_path(
+            "models/goyal_sagittal.onnx"
+        ));
+
+        let mut bad = sample_manifest();
+        bad.options[0].default = "has space".to_string();
+        assert!(bad.validate(Path::new("app.toml")).is_err());
+
+        let mut dup = sample_manifest();
+        dup.options.push(dup.options[0].clone());
+        assert!(dup.validate(Path::new("app.toml")).is_err());
+
+        let mut bad_entry = sample_manifest();
+        bad_entry.pride.entrypoint = "other.pl".to_string();
+        assert!(bad_entry.validate(Path::new("app.toml")).is_err());
     }
 }

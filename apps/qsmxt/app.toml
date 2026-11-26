@@ -32,13 +32,13 @@ ucum_unit = "10*-6"
 [[assets]]
 id = "qsmxt"
 relative_path = "qsmxt.exe"
-sha256 = "e96453c89c70fc5404394c6d3967b660cd539793ffcdb5993bb446d4d3a64da8"
+archive_sha256 = "e96453c89c70fc5404394c6d3967b660cd539793ffcdb5993bb446d4d3a64da8"
 source_url = "https://github.com/QSMxT/QSMxT/releases/download/v9.22.0/qsmxt-v9.22.0-x86_64-pc-windows-msvc.zip"
 license = "GPL-3.0-only (see qsmxt.LICENSE)"
 
 [[assets]]
 id = "dcm2niix"
 relative_path = "dcm2niix.exe"
-sha256 = "e96453c89c70fc5404394c6d3967b660cd539793ffcdb5993bb446d4d3a64da8"
+archive_sha256 = "e96453c89c70fc5404394c6d3967b660cd539793ffcdb5993bb446d4d3a64da8"
 source_url = "https://github.com/QSMxT/QSMxT/releases/download/v9.22.0/qsmxt-v9.22.0-x86_64-pc-windows-msvc.zip"
 license = "BSD-2-Clause (see dcm2niix.LICENSE)"

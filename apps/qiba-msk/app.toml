@@ -75,5 +75,4 @@ encoding = "burned-in-report"
 [[assets]]
 id = "dosma-goyal-sagittal-onnx"
 relative_path = "models/goyal_sagittal.onnx"
-sha256 = "TBD_PIN_AFTER_ONNX_EXPORT_AND_PARITY_VERIFICATION"
-license = "See docs/architecture.md and upstream DOSMA / OpenMSK provenance"
+license = "See docs/architecture.md and upstream DOSMA / OpenMSK provenance (pin file_sha256 after Phase 2 ONNX export)"

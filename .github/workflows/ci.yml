@@ -36,11 +36,15 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - run: cargo build --release --locked
       - run: cargo test --workspace --all-features --locked
-      - name: Assemble and verify Phase 0 scanner probe bundle
+      - name: Assemble, extract, and verify Phase 0 scanner probe bundle
         shell: pwsh
         run: |
-          ./scripts/build-bundle.ps1 -App probe -OutDir dist\probe -Zip dist\neurodesk-pride-probe-windows-x64.zip
+          ./scripts/build-bundle.ps1 -App probe -OutDir dist\probe -Zip dist\neurodesk-pride-probe-windows-x64.zip -Force
           ./scripts/verify-bundle.ps1 -Bundle dist\probe
+          Expand-Archive -LiteralPath dist\neurodesk-pride-probe-windows-x64.zip -DestinationPath dist\extracted -Force
+          ./scripts/verify-bundle.ps1 -Bundle dist\extracted
+          & dist\extracted\inlineNeurodeskProbe\pride-runner.exe self-check --manifest dist\extracted\inlineNeurodeskProbe\app.toml
+          if ($LASTEXITCODE -ne 0) { throw 'Extracted bundle self-check failed' }
       - uses: actions/upload-artifact@v4
         with:
           name: neurodesk-pride-probe-windows-x64

@@ -43,13 +43,13 @@ for dir in apps/*; do
 done
 ```
 
-Run the Phase 0 DICOM probe offline against any exported Philips `DICOM_<id>` directory:
+Run the Phase 0 DICOM probe offline against any exported Philips `DICOM_<id>` directory (strictly de-identified by default; pass `--include-free-text` only when safe):
 
 ```bash
 cargo run -p pride-runner -- probe /path/to/DICOM_1234 --output dicom-probe.json
 ```
 
-Build and verify an offline Windows bundle (Windows / PowerShell):
+Build and verify an offline Windows bundle (Windows / PowerShell; pass `-Force` to overwrite a non-empty `-OutDir`):
 
 ```powershell
 cargo build --release --locked

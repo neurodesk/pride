@@ -8,16 +8,20 @@ use Test::More;
 my $script = File::Spec->catfile($Bin, '..', 'perl', 'pride-launch.pl');
 require $script;
 
-# 1. Rejects missing positional arguments.
+# 1. Per-GUID log naming prevents concurrent job log clobbering.
+is(log_filename_for_args('job_42', '1.2.3'), 'perl_out_job_42.log', 'uses GUID-scoped log filename');
+is(log_filename_for_args('../bad'), 'perl_out.log', 'falls back to default log for invalid GUID');
+
+# 2. Rejects missing positional arguments.
 eval { run_trampoline(tempdir(CLEANUP => 1), 'only-guid'); };
 like($@, qr/Usage:/, 'rejects invocation with fewer than 2 arguments');
 
-# 2. Rejects missing runner/manifest files cleanly.
+# 3. Rejects missing runner/manifest files cleanly.
 my $empty_dir = tempdir(CLEANUP => 1);
 eval { run_trampoline($empty_dir, 'job_1', '1.2.3'); };
 like($@, qr/Required runner not found/, 'fails fast when pride-runner is absent');
 
-# 3. Forwards exact argument vector (including comma-separated UIDs and key=value options).
+# 4. Forwards exact argument vector with '--' flag terminator.
 my $bundle_dir = tempdir(CLEANUP => 1);
 my $manifest = File::Spec->catfile($bundle_dir, 'app.toml');
 open my $mf, '>', $manifest or die "Cannot write $manifest: $!";
@@ -46,8 +50,8 @@ SKIP: {
     close $cf;
     is_deeply(
         \@received,
-        ['run', '--manifest', $manifest, 'guid-42', '1.2.3,1.2.4', 'mode=fast'],
-        'trampoline forwards manifest, GUID, UID list, and options verbatim'
+        ['run', '--manifest', $manifest, '--', 'guid-42', '1.2.3,1.2.4', 'mode=fast'],
+        'trampoline forwards manifest, -- terminator, GUID, UID list, and options verbatim'
     );
 }
 

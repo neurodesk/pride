@@ -1,5 +1,5 @@
-//! Philips private DICOM creator resolution, floating-point intensity decoding, and write-side
-//! scaling/window normalization.
+//! Philips private DICOM creator resolution, Implicit/Explicit VR private decoding,
+//! floating-point intensity decoding, and write-side scaling/window normalization.
 
 use dicom::core::{DataElement, PrimitiveValue, Tag, VR};
 use dicom::dictionary_std::tags;
@@ -43,8 +43,8 @@ pub const PHILIPS_MR_WINDOW_CENTER: u8 = 0x0f;
 /// Offset for private `Window Width` (`2005,xx10`) in `Philips MR Imaging DD 001`.
 pub const PHILIPS_MR_WINDOW_WIDTH: u8 = 0x10;
 
-/// Offsets in `Philips MR Imaging DD 005` (`2005,xx09` / `2005,xx0A` duplicate rescale,
-/// `2005,xx0F` nested MR Image Attributes Sequence).
+/// Offsets in `Philips MR Imaging DD 005`: duplicate rescale (`0x09`/`0x0A`) and
+/// per-frame `MR Image Attributes Sequence` (`0x0F`).
 pub const PHILIPS_MR_DD005_RESCALE_INTERCEPT: u8 = 0x09;
 pub const PHILIPS_MR_DD005_RESCALE_SLOPE: u8 = 0x0a;
 pub const PHILIPS_MR_DD005_IMAGE_ATTRS_SEQ: u8 = 0x0f;
@@ -64,14 +64,77 @@ pub const fn private_tag(group: u16, block: u8, offset: u8) -> Tag {
     Tag(group, ((block as u16) << 8) | (offset as u16))
 }
 
-/// Decode a private element string value, handling both Explicit VR strings and Implicit VR bytes.
+/// Decode a private element string value, handling both Explicit VR strings and Implicit VR (`UN`) bytes.
 pub fn decode_private_ascii(element: &InMemElement) -> Option<String> {
+    if matches!(element.vr(), VR::UN | VR::OB | VR::OW) {
+        let bytes = element.to_bytes().ok()?;
+        let text = std::str::from_utf8(&bytes).ok()?;
+        return Some(text.trim_end_matches(['\0', ' ']).trim().to_string());
+    }
     if let Ok(text) = element.to_str() {
         return Some(text.trim_end_matches(['\0', ' ']).trim().to_string());
     }
     let bytes = element.to_bytes().ok()?;
     let text = std::str::from_utf8(&bytes).ok()?;
     Some(text.trim_end_matches(['\0', ' ']).trim().to_string())
+}
+
+/// Decode a Philips private `FL` floating-point element (`2005,xx0D` / `2005,xx0E`),
+/// handling Explicit VR (`FL`/`FD`/`DS`) and Implicit VR (`UN` 4-byte little-endian `f32`
+/// or 8-byte `f64`) without falling back to `dicom-rs`'s first-byte integer coercion.
+pub fn decode_private_f64(element: &InMemElement) -> Option<f64> {
+    match element.vr() {
+        VR::FL => element
+            .to_float32()
+            .ok()
+            .map(f64::from)
+            .filter(|v| v.is_finite()),
+        VR::FD => element.to_float64().ok().filter(|v| v.is_finite()),
+        VR::DS | VR::IS | VR::LO | VR::SH | VR::LT | VR::ST | VR::CS => element
+            .to_str()
+            .ok()
+            .and_then(|s| s.trim_end_matches(['\0', ' ']).trim().parse::<f64>().ok())
+            .filter(|v| v.is_finite()),
+        VR::UN | VR::OB | VR::OW => {
+            let bytes = element.to_bytes().ok()?;
+            if bytes.len() == 4 {
+                let arr: [u8; 4] = bytes.as_ref().try_into().ok()?;
+                let val = f64::from(f32::from_le_bytes(arr));
+                if val.is_finite() {
+                    return Some(val);
+                }
+            }
+            if bytes.len() == 8 {
+                let arr: [u8; 8] = bytes.as_ref().try_into().ok()?;
+                let val = f64::from_le_bytes(arr);
+                if val.is_finite() {
+                    return Some(val);
+                }
+            }
+            std::str::from_utf8(&bytes)
+                .ok()
+                .and_then(|s| s.trim_end_matches(['\0', ' ']).trim().parse::<f64>().ok())
+                .filter(|v| v.is_finite())
+        }
+        _ => element.to_float64().ok().filter(|v| v.is_finite()),
+    }
+}
+
+/// Decode a Philips private `DS` decimal-string element (`2005,xx09` / `2005,xx0A`),
+/// preferring UTF-8 ASCII decimal parsing for Implicit VR `UN` bytes so 4/8-byte strings
+/// like `"0.25"` are not misread as binary floats.
+pub fn decode_private_ds(element: &InMemElement) -> Option<f64> {
+    if matches!(element.vr(), VR::UN | VR::OB | VR::OW) {
+        let bytes = element.to_bytes().ok()?;
+        if let Some(val) = std::str::from_utf8(&bytes)
+            .ok()
+            .and_then(|s| s.trim_end_matches(['\0', ' ']).trim().parse::<f64>().ok())
+            .filter(|v| v.is_finite())
+        {
+            return Some(val);
+        }
+    }
+    decode_private_f64(element)
 }
 
 /// Locate the allocated block (`0x10..=0xFF`) for a Philips private creator inside `object`.
@@ -90,6 +153,13 @@ pub fn find_private_creator_block(
     None
 }
 
+/// Return the first item inside Philips `MR Image Attributes Sequence (2005,xx0F)` if present.
+pub fn find_philips_private_frame_attrs(object: &InMemDicomObject) -> Option<&InMemDicomObject> {
+    let block = find_private_creator_block(object, PHILIPS_MR_GROUP, PHILIPS_MR_IMAGING_DD_005)?;
+    let seq_tag = private_tag(PHILIPS_MR_GROUP, block, PHILIPS_MR_DD005_IMAGE_ATTRS_SEQ);
+    object.element(seq_tag).ok()?.items()?.first()
+}
+
 /// Resolved per-frame intensity scaling parameters (public + Philips private).
 #[derive(Debug, Clone, Copy, PartialEq, Serialize)]
 pub struct PhilipsIntensityScaling {
@@ -105,32 +175,67 @@ pub struct PhilipsIntensityScaling {
 
 impl PhilipsIntensityScaling {
     /// Extract public and Philips private intensity scaling from a Classic MR object or
-    /// Enhanced MR functional-group item.
+    /// Enhanced MR functional-group item (including `Philips MR Imaging DD 005` nested
+    /// `MR Image Attributes Sequence` when present).
     pub fn from_object(object: &InMemDicomObject) -> Self {
-        let rescale_slope = read_f64(object, tags::RESCALE_SLOPE).unwrap_or(1.0);
-        let rescale_intercept = read_f64(object, tags::RESCALE_INTERCEPT).unwrap_or(0.0);
-        let (scale_intercept, scale_slope) = if let Some(block) =
-            find_private_creator_block(object, PHILIPS_MR_GROUP, PHILIPS_MR_IMAGING_DD_001)
-        {
-            (
-                read_f64(
-                    object,
-                    private_tag(PHILIPS_MR_GROUP, block, PHILIPS_MR_SCALE_INTERCEPT),
-                ),
-                read_f64(
-                    object,
-                    private_tag(PHILIPS_MR_GROUP, block, PHILIPS_MR_SCALE_SLOPE),
-                ),
-            )
-        } else {
-            (None, None)
-        };
+        let (mut rs, mut ri, mut ss, mut si) = extract_direct_scaling(object);
+        if let Some(priv_attrs) = find_philips_private_frame_attrs(object) {
+            let (p_rs, p_ri, p_ss, p_si) = extract_direct_scaling(priv_attrs);
+            if rs.is_none() {
+                rs = p_rs;
+            }
+            if ri.is_none() {
+                ri = p_ri;
+            }
+            if ss.is_none() {
+                ss = p_ss;
+            }
+            if si.is_none() {
+                si = p_si;
+            }
+        }
+        Self {
+            rescale_slope: rs.unwrap_or(1.0),
+            rescale_intercept: ri.unwrap_or(0.0),
+            scale_slope: ss,
+            scale_intercept: si,
+        }
+    }
+
+    /// Resolve per-frame scaling across a prioritized sequence of DICOM scopes
+    /// (e.g. Enhanced per-frame private attrs -> per-frame pixel transform -> shared FG -> top-level).
+    pub fn from_scopes<'a>(scopes: impl IntoIterator<Item = &'a InMemDicomObject>) -> Self {
+        let mut rs = None;
+        let mut ri = None;
+        let mut ss = None;
+        let mut si = None;
+
+        for scope in scopes {
+            for candidate in [find_philips_private_frame_attrs(scope), Some(scope)]
+                .into_iter()
+                .flatten()
+            {
+                let (c_rs, c_ri, c_ss, c_si) = extract_direct_scaling(candidate);
+                if rs.is_none() {
+                    rs = c_rs;
+                }
+                if ri.is_none() {
+                    ri = c_ri;
+                }
+                if ss.is_none() {
+                    ss = c_ss;
+                }
+                if si.is_none() {
+                    si = c_si;
+                }
+            }
+        }
 
         Self {
-            rescale_slope,
-            rescale_intercept,
-            scale_slope,
-            scale_intercept,
+            rescale_slope: rs.unwrap_or(1.0),
+            rescale_intercept: ri.unwrap_or(0.0),
+            scale_slope: ss,
+            scale_intercept: si,
         }
     }
 
@@ -163,6 +268,65 @@ impl PhilipsIntensityScaling {
             None => Ok(display_value),
         }
     }
+}
+
+fn extract_direct_scaling(
+    object: &InMemDicomObject,
+) -> (Option<f64>, Option<f64>, Option<f64>, Option<f64>) {
+    let mut rs = read_public_f64(object, tags::RESCALE_SLOPE);
+    let mut ri = read_public_f64(object, tags::RESCALE_INTERCEPT);
+    let (si, ss) = if let Some(block) =
+        find_private_creator_block(object, PHILIPS_MR_GROUP, PHILIPS_MR_IMAGING_DD_001)
+    {
+        (
+            object
+                .element(private_tag(
+                    PHILIPS_MR_GROUP,
+                    block,
+                    PHILIPS_MR_SCALE_INTERCEPT,
+                ))
+                .ok()
+                .and_then(decode_private_f64),
+            object
+                .element(private_tag(PHILIPS_MR_GROUP, block, PHILIPS_MR_SCALE_SLOPE))
+                .ok()
+                .and_then(decode_private_f64),
+        )
+    } else {
+        (None, None)
+    };
+
+    // Fallback to Philips DD 005 duplicate rescale tags (2005,xx09/xx0A) if standard RS/RI absent.
+    if (rs.is_none() || ri.is_none())
+        && find_private_creator_block(object, PHILIPS_MR_GROUP, PHILIPS_MR_IMAGING_DD_005).is_some()
+    {
+        if let Some(block) =
+            find_private_creator_block(object, PHILIPS_MR_GROUP, PHILIPS_MR_IMAGING_DD_005)
+        {
+            if ri.is_none() {
+                ri = object
+                    .element(private_tag(
+                        PHILIPS_MR_GROUP,
+                        block,
+                        PHILIPS_MR_DD005_RESCALE_INTERCEPT,
+                    ))
+                    .ok()
+                    .and_then(decode_private_ds);
+            }
+            if rs.is_none() {
+                rs = object
+                    .element(private_tag(
+                        PHILIPS_MR_GROUP,
+                        block,
+                        PHILIPS_MR_DD005_RESCALE_SLOPE,
+                    ))
+                    .ok()
+                    .and_then(decode_private_ds);
+            }
+        }
+    }
+
+    (rs, ri, ss, si)
 }
 
 /// Update Philips private slice indexing and scaling metadata on a derived Classic MR instance.
@@ -289,30 +453,21 @@ pub fn update_philips_derived_metadata(
     Ok(())
 }
 
-fn read_f64(object: &InMemDicomObject, tag: Tag) -> Option<f64> {
+fn read_public_f64(object: &InMemDicomObject, tag: Tag) -> Option<f64> {
     let element = object.element(tag).ok()?;
-    if let Ok(value) = element.to_float64() {
-        return value.is_finite().then_some(value);
-    }
-    if let Ok(value) = element.to_float32() {
-        let wide = f64::from(value);
-        return wide.is_finite().then_some(wide);
-    }
-    element
-        .to_str()
-        .ok()
-        .and_then(|s| s.trim().parse::<f64>().ok())
-        .filter(|v| v.is_finite())
+    decode_private_ds(element)
 }
 
 #[cfg(test)]
 mod tests {
+    use dicom::dictionary_std::uids;
+    use dicom::object::{open_file, FileMetaTableBuilder};
+    use tempfile::tempdir;
+
     use super::*;
 
     #[test]
     fn decodes_philips_fp_across_different_per_echo_scale_slopes() {
-        // Two echoes with the same true physical signal FP = 1000.0, stored differently
-        // because Philips chose different per-echo RS and SS.
         let echo1 = PhilipsIntensityScaling {
             rescale_slope: 2.0,
             rescale_intercept: 0.0,
@@ -325,9 +480,78 @@ mod tests {
             scale_slope: Some(0.25),
             scale_intercept: Some(0.0),
         };
-        // Echo 1: DV = 500 * 2 = 1000, FP = 1000 / (2 * 0.5) = 1000.
-        // Echo 2: DV = 250 * 5 = 1250, FP = 1250 / (5 * 0.25) = 1000.
         assert!((echo1.decode_floating_point(500.0).unwrap() - 1000.0).abs() < 1e-9);
         assert!((echo2.decode_floating_point(250.0).unwrap() - 1000.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn decodes_implicit_vr_un_private_fl_scale_slope_and_roundtrips_from_disk() {
+        let mut obj = InMemDicomObject::new_empty();
+        obj.put_element(DataElement::new(
+            Tag(PHILIPS_MR_GROUP, 0x0010),
+            VR::UN,
+            PrimitiveValue::from(PHILIPS_MR_IMAGING_DD_001.as_bytes().to_vec()),
+        ));
+        obj.put_element(DataElement::new(
+            private_tag(PHILIPS_MR_GROUP, 0x10, PHILIPS_MR_SCALE_SLOPE),
+            VR::UN,
+            PrimitiveValue::from(0.25_f32.to_le_bytes().to_vec()),
+        ));
+        obj.put_element(DataElement::new(
+            private_tag(PHILIPS_MR_GROUP, 0x10, PHILIPS_MR_SCALE_INTERCEPT),
+            VR::UN,
+            PrimitiveValue::from(1.5_f32.to_le_bytes().to_vec()),
+        ));
+        let scaling = PhilipsIntensityScaling::from_object(&obj);
+        assert_eq!(scaling.scale_slope, Some(0.25));
+        assert_eq!(scaling.scale_intercept, Some(1.5));
+
+        // Round-trip two Implicit VR Little Endian files with distinct FL ScaleSlopes (0.5 vs 0.25).
+        let temp = tempdir().unwrap();
+        for (idx, expected_ss) in [0.5_f32, 0.25_f32].into_iter().enumerate() {
+            let mut file_obj = InMemDicomObject::new_empty();
+            file_obj.put_element(DataElement::new(
+                tags::SOP_CLASS_UID,
+                VR::UI,
+                PrimitiveValue::from("1.2.840.10008.5.1.4.1.1.4"),
+            ));
+            file_obj.put_element(DataElement::new(
+                tags::SOP_INSTANCE_UID,
+                VR::UI,
+                PrimitiveValue::from(format!("1.2.826.0.1.3680043.10.511.90.{idx}")),
+            ));
+            file_obj.put_element(DataElement::new(
+                Tag(PHILIPS_MR_GROUP, 0x0010),
+                VR::LO,
+                PrimitiveValue::from(PHILIPS_MR_IMAGING_DD_001),
+            ));
+            file_obj.put_element(DataElement::new(
+                private_tag(PHILIPS_MR_GROUP, 0x10, PHILIPS_MR_SCALE_SLOPE),
+                VR::FL,
+                PrimitiveValue::from(expected_ss),
+            ));
+            file_obj.put_element(DataElement::new(
+                private_tag(PHILIPS_MR_GROUP, 0x10, PHILIPS_MR_SCALE_INTERCEPT),
+                VR::FL,
+                PrimitiveValue::from(0.0_f32),
+            ));
+            let path = temp.path().join(format!("implicit_{idx}.dcm"));
+            file_obj
+                .with_meta(
+                    FileMetaTableBuilder::new()
+                        .transfer_syntax(uids::IMPLICIT_VR_LITTLE_ENDIAN)
+                        .media_storage_sop_class_uid("1.2.840.10008.5.1.4.1.1.4")
+                        .media_storage_sop_instance_uid(format!(
+                            "1.2.826.0.1.3680043.10.511.90.{idx}"
+                        )),
+                )
+                .unwrap()
+                .write_to_file(&path)
+                .unwrap();
+
+            let loaded = open_file(&path).unwrap();
+            let decoded = PhilipsIntensityScaling::from_object(&loaded);
+            assert_eq!(decoded.scale_slope, Some(f64::from(expected_ss)));
+        }
     }
 }

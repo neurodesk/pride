@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use anyhow::{bail, Context, Result};
 use clap::{Parser, Subcommand};
 use pride_core::args::JobInvocation;
-use pride_core::manifest::AppManifest;
+use pride_core::manifest::{sha256_file, AppManifest};
 use pride_core::paths::{discover_export_dir, JobWorkspace, PrideEnvironment};
 use pride_core::process::run_captured;
 use pride_dicom::probe::probe_directory;
@@ -50,7 +50,8 @@ enum Command {
         xml: PathBuf,
     },
 
-    /// Run preflight checks (assets, runtime self-check command) before touching the PRIDE exporter.
+    /// Run preflight checks (bundle-confined assets, SHA-256 verification, RAM budget, runtime self-check)
+    /// before touching the PRIDE exporter.
     SelfCheck {
         /// Path to app.toml.
         #[arg(long)]
@@ -64,13 +65,16 @@ enum Command {
     },
 
     /// Phase 0 scanner probe: inspect an exported DICOM directory (Classic & Enhanced MR)
-    /// and write a de-identified JSON summary of series, timing tags, and Philips private scaling.
+    /// and write a de-identified JSON summary of series, timing-to-scaling groups, and Philips private scaling.
     Probe {
         /// Exported DICOM_<id> directory to inspect.
         dicom_dir: PathBuf,
         /// Optional path to write the JSON report (prints to stdout when omitted).
         #[arg(long)]
         output: Option<PathBuf>,
+        /// Include verbatim SeriesDescription and ProtocolName free text (OFF by default to prevent PHI leakage).
+        #[arg(long, default_value_t = false)]
+        include_free_text: bool,
     },
 
     /// Execute one Philips PRIDE job using the shared export/work/publish contract.
@@ -142,9 +146,27 @@ fn main() -> Result<()> {
             run_self_check(&loaded, &root, log.as_deref())?;
             println!("Self-check passed for {} {}", loaded.id, loaded.version);
         }
-        Command::Probe { dicom_dir, output } => {
-            let report = probe_directory(&dicom_dir)
+        Command::Probe {
+            dicom_dir,
+            output,
+            include_free_text,
+        } => {
+            let (catalog, report) = probe_directory(&dicom_dir, include_free_text)
                 .with_context(|| format!("probing DICOM directory {}", dicom_dir.display()))?;
+            if !catalog.unreadable_files.is_empty() {
+                bail!(
+                    "probe encountered {} unreadable file(s) under {} (first: {})",
+                    catalog.unreadable_files.len(),
+                    dicom_dir.display(),
+                    catalog.unreadable_files[0].display()
+                );
+            }
+            if catalog.series.is_empty() {
+                bail!(
+                    "no readable MR DICOM series found under {}",
+                    dicom_dir.display()
+                );
+            }
             let json = serde_json::to_string_pretty(&report)
                 .context("serializing probe report to JSON")?;
             match output {
@@ -152,7 +174,7 @@ fn main() -> Result<()> {
                     fs::write(&path, format!("{json}\n"))
                         .with_context(|| format!("writing probe report to {}", path.display()))?;
                     println!(
-                        "Probed {} MR series ({} non-MR files skipped) -> {}",
+                        "Probed {} MR series ({} non-MR DICOM files skipped) -> {}",
                         report.series.len(),
                         report.skipped_non_mr_files,
                         path.display()
@@ -171,6 +193,16 @@ fn main() -> Result<()> {
             options,
         } => {
             let loaded = AppManifest::load(&manifest)?;
+            // Fail fast BEFORE exporting if the requested app adapter is not yet implemented.
+            if loaded.id != "probe" {
+                bail!(
+                    "app engine '{}' declared in {} is not yet implemented in pride-runner; \
+                     aborting before PRIDE export",
+                    loaded.id,
+                    manifest.display()
+                );
+            }
+
             let invocation = JobInvocation::parse(&guid, &series_uids, &options)?;
             let resolved_options = loaded.resolve_options(&invocation)?;
             let bundle_dir = resolve_bundle_dir(&manifest, None);
@@ -209,30 +241,43 @@ fn main() -> Result<()> {
             .context("exporting source DICOM via PrideImportExport")?;
 
             let export_dir = discover_export_dir(&workspace.input_dir)?;
-            let probe_report = probe_directory(&export_dir)?;
+            let (catalog, probe_report) = probe_directory(&export_dir, false)?;
+            if !catalog.unreadable_files.is_empty() {
+                bail!(
+                    "exported directory {} contains {} unreadable file(s) (first: {})",
+                    export_dir.display(),
+                    catalog.unreadable_files.len(),
+                    catalog.unreadable_files[0].display()
+                );
+            }
+            if catalog.series.is_empty() {
+                bail!(
+                    "PRIDE export {} produced zero readable MR series",
+                    export_dir.display()
+                );
+            }
+            for requested_uid in &invocation.series_uids {
+                if !catalog.series.contains_key(requested_uid) {
+                    bail!(
+                        "requested SeriesInstanceUID '{}' was not found among exported MR series in {}",
+                        requested_uid,
+                        export_dir.display()
+                    );
+                }
+            }
+
             let probe_path = workspace.work_dir.join("dicom-probe.json");
             let probe_json = serde_json::to_string_pretty(&probe_report)?;
             fs::write(&probe_path, format!("{probe_json}\n"))
                 .with_context(|| format!("writing {}", probe_path.display()))?;
 
             println!(
-                "Exported {} MR series (options: {:?}); probe written to {}",
+                "Verified {} requested MR series (options: {:?}); de-identified probe written to {}",
                 probe_report.series.len(),
                 resolved_options,
                 probe_path.display()
             );
-
-            if loaded.id == "probe" {
-                println!("Probe-only package completed; no derived DICOM published.");
-                return Ok(());
-            }
-
-            bail!(
-                "app engine '{}' is declared in {} but not yet wired into pride-runner; \
-                 complete Phase 1/2 app adapter integration before scanner deployment",
-                loaded.id,
-                manifest.display()
-            );
+            println!("Probe-only package completed; no derived DICOM published.");
         }
     }
     Ok(())
@@ -254,27 +299,89 @@ fn run_self_check(
     bundle_dir: &Path,
     log_path: Option<&Path>,
 ) -> Result<()> {
+    check_available_memory(manifest.self_check.min_free_ram_mib)?;
+
     for asset in &manifest.assets {
-        let asset_path = bundle_dir.join(&asset.relative_path);
-        if !asset_path.is_file() {
+        let asset_path = manifest
+            .resolve_confined_file(bundle_dir, &asset.relative_path)
+            .with_context(|| format!("resolving pinned asset '{}'", asset.id))?;
+        let Some(expected_sha) = asset.file_sha256.as_deref() else {
             bail!(
-                "missing pinned asset '{}' at {} (expected sha256={})",
+                "pinned asset '{}' has no file_sha256 configured; cannot verify deployed file {}",
+                asset.id,
+                asset_path.display()
+            );
+        };
+        let actual_sha = sha256_file(&asset_path)?;
+        if !actual_sha.eq_ignore_ascii_case(expected_sha) {
+            bail!(
+                "SHA-256 mismatch for asset '{}' ({}): expected {}, got {}",
                 asset.id,
                 asset_path.display(),
-                asset.sha256
+                expected_sha,
+                actual_sha
             );
         }
     }
 
     if let Some(ref cmd_rel) = manifest.self_check.command {
-        let cmd_path = bundle_dir.join(cmd_rel);
-        if !cmd_path.is_file() {
-            bail!("self-check command not found: {}", cmd_path.display());
+        let cmd_path = manifest
+            .resolve_confined_file(bundle_dir, cmd_rel)
+            .context("resolving preflight self-check command")?;
+        let expected_cmd_sha = manifest
+            .self_check
+            .command_sha256
+            .as_deref()
+            .or_else(|| {
+                manifest
+                    .assets
+                    .iter()
+                    .find(|a| a.relative_path == *cmd_rel)
+                    .and_then(|a| a.file_sha256.as_deref())
+            })
+            .ok_or_else(|| {
+                anyhow::anyhow!(
+                    "refusing to execute self-check command '{}' without a pinned file_sha256 or command_sha256",
+                    cmd_rel
+                )
+            })?;
+        let actual_cmd_sha = sha256_file(&cmd_path)?;
+        if !actual_cmd_sha.eq_ignore_ascii_case(expected_cmd_sha) {
+            bail!(
+                "SHA-256 mismatch for self-check command {}: expected {}, got {}",
+                cmd_path.display(),
+                expected_cmd_sha,
+                actual_cmd_sha
+            );
         }
         let fallback_log = bundle_dir.join("self-check.log");
         let target_log = log_path.unwrap_or(&fallback_log);
         run_captured(&cmd_path, &manifest.self_check.args, target_log)
             .with_context(|| format!("running preflight self-check {}", cmd_path.display()))?;
+    }
+    Ok(())
+}
+
+fn check_available_memory(min_free_ram_mib: u64) -> Result<()> {
+    if min_free_ram_mib == 0 {
+        return Ok(());
+    }
+    #[cfg(target_os = "linux")]
+    {
+        if let Ok(meminfo) = fs::read_to_string("/proc/meminfo") {
+            if let Some(avail_kib) = meminfo.lines().find_map(|line| {
+                line.strip_prefix("MemAvailable:")
+                    .and_then(|rest| rest.split_whitespace().next())
+                    .and_then(|num| num.parse::<u64>().ok())
+            }) {
+                let avail_mib = avail_kib / 1024;
+                if avail_mib < min_free_ram_mib {
+                    bail!(
+                        "insufficient available memory: {avail_mib} MiB available, manifest requires at least {min_free_ram_mib} MiB"
+                    );
+                }
+            }
+        }
     }
     Ok(())
 }

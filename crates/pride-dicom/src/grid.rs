@@ -1,11 +1,17 @@
-//! Physical LPS plane geometry and NIfTI volume sampling (`LPS -> RAS`).
+//! Physical LPS plane geometry and safe, panic-free NIfTI volume sampling (`LPS -> RAS`).
 
 use std::path::Path;
 
 use ndarray::Array3;
-use nifti::{IntoNdArray, NiftiObject, ReaderOptions};
+use nifti::{IntoNdArray, NiftiHeader, NiftiObject, ReaderOptions};
 
 use crate::{DicomError, Result};
+
+const NIFTI_UNITS_UNKNOWN: u8 = 0;
+const NIFTI_UNITS_METER: u8 = 1;
+const NIFTI_UNITS_MM: u8 = 2;
+const NIFTI_UNITS_MICRON: u8 = 3;
+const QUATERNION_NORM_TOLERANCE: f64 = 1e-5;
 
 /// Shared in-plane geometry of a Classic MR slice stack (DICOM LPS coordinates).
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -42,7 +48,7 @@ impl PlaneGeometry {
     }
 }
 
-/// 3D NIfTI volume with its inverse RAS affine for physical-coordinate sampling.
+/// 3D NIfTI volume with its inverse RAS affine (in millimeters) for physical-coordinate sampling.
 #[derive(Debug, Clone)]
 pub struct NiftiVolume {
     data: Array3<f32>,
@@ -50,10 +56,12 @@ pub struct NiftiVolume {
 }
 
 impl NiftiVolume {
-    /// Read a 3D NIfTI volume (`.nii` or `.nii.gz`) as `f32` and invert its voxel-to-RAS affine.
+    /// Read a 3D NIfTI volume (`.nii` or `.nii.gz`) as `f32`, validating spatial units and
+    /// extracting its sform/qform voxel-to-RAS affine safely without calling panicking library paths.
     ///
     /// # Errors
-    /// Returns [`DicomError::Nifti`] if the file cannot be read, is not 3D, or has a singular affine.
+    /// Returns [`DicomError::Nifti`] if the file cannot be read, lacks a coded sform/qform,
+    /// has unsupported spatial units, invalid quaternion/spacings, or a singular affine.
     pub fn read(path: &Path) -> Result<Self> {
         let object = ReaderOptions::new()
             .read_file(path)
@@ -61,12 +69,11 @@ impl NiftiVolume {
                 path: path.to_path_buf(),
                 detail: err.to_string(),
             })?;
-        let affine_mat = object.header().affine::<f64>();
-        let inv = affine_mat.try_inverse().ok_or_else(|| DicomError::Nifti {
+        let affine = extract_validated_nifti_affine_mm(object.header(), path)?;
+        let inv_affine = invert_4x4(affine).ok_or_else(|| DicomError::Nifti {
             path: path.to_path_buf(),
             detail: "NIfTI affine matrix is singular".to_string(),
         })?;
-        let inv_affine = std::array::from_fn(|r| std::array::from_fn(|c| inv[(r, c)]));
         let dyn_vol =
             object
                 .into_volume()
@@ -84,7 +91,7 @@ impl NiftiVolume {
         Ok(Self { data, inv_affine })
     }
 
-    /// Construct from an in-memory 3D array and a 4x4 voxel-to-RAS affine (useful for tests).
+    /// Construct from an in-memory 3D array and a 4x4 voxel-to-RAS affine in millimeters.
     ///
     /// # Errors
     /// Returns [`DicomError::Nifti`] if `affine` is singular.
@@ -96,7 +103,7 @@ impl NiftiVolume {
         Ok(Self { data, inv_affine })
     }
 
-    /// Convert a DICOM LPS coordinate to continuous NIfTI voxel indices `(i, j, k)`.
+    /// Convert a DICOM LPS coordinate (mm) to continuous NIfTI voxel indices `(i, j, k)`.
     pub fn lps_to_voxel(&self, lps: [f64; 3]) -> [f64; 3] {
         let ras = [-lps[0], -lps[1], lps[2], 1.0];
         std::array::from_fn(|row| (0..4).map(|col| self.inv_affine[row][col] * ras[col]).sum())
@@ -127,7 +134,6 @@ impl NiftiVolume {
         if nx == 0 || ny == 0 || nz == 0 {
             return None;
         }
-        // Reject points more than half a voxel outside the grid boundaries.
         if voxel[0] < -0.5
             || voxel[1] < -0.5
             || voxel[2] < -0.5
@@ -172,6 +178,119 @@ impl NiftiVolume {
     }
 }
 
+/// Extract a validated voxel-to-RAS affine in millimeters from a NIfTI header without invoking
+/// `nifti::NiftiHeader::affine()` (which panics on `qfac == 0` and ignores spatial units).
+pub fn extract_validated_nifti_affine_mm(
+    header: &NiftiHeader,
+    path: &Path,
+) -> Result<[[f64; 4]; 4]> {
+    let spatial_code = header.xyzt_units & 0x07;
+    let unit_scale = match spatial_code {
+        NIFTI_UNITS_UNKNOWN | NIFTI_UNITS_MM => 1.0,
+        NIFTI_UNITS_METER => 1000.0,
+        NIFTI_UNITS_MICRON => 0.001,
+        other => {
+            return Err(DicomError::Nifti {
+                path: path.to_path_buf(),
+                detail: format!("unsupported NIfTI spatial unit code {other}"),
+            });
+        }
+    };
+
+    let raw = if header.sform_code > 0 {
+        let m = [
+            header.srow_x.map(f64::from),
+            header.srow_y.map(f64::from),
+            header.srow_z.map(f64::from),
+            [0.0, 0.0, 0.0, 1.0],
+        ];
+        if m.iter().flatten().any(|v| !v.is_finite()) {
+            return Err(DicomError::Nifti {
+                path: path.to_path_buf(),
+                detail: "NIfTI sform contains non-finite values".to_string(),
+            });
+        }
+        m
+    } else if header.qform_code > 0 {
+        let sx = f64::from(header.pixdim[1]);
+        let sy = f64::from(header.pixdim[2]);
+        let sz = f64::from(header.pixdim[3]);
+        if ![sx, sy, sz].iter().all(|s| s.is_finite() && *s > 0.0) {
+            return Err(DicomError::Nifti {
+                path: path.to_path_buf(),
+                detail: format!("NIfTI qform has non-positive pixdim [{sx}, {sy}, {sz}]"),
+            });
+        }
+        let qfac = match f64::from(header.pixdim[0]) {
+            q if q == 0.0 || (q - 1.0).abs() < 1e-6 => 1.0,
+            q if (q + 1.0).abs() < 1e-6 => -1.0,
+            other => {
+                return Err(DicomError::Nifti {
+                    path: path.to_path_buf(),
+                    detail: format!("invalid NIfTI qfac pixdim[0] = {other}"),
+                });
+            }
+        };
+        let b = f64::from(header.quatern_b);
+        let c = f64::from(header.quatern_c);
+        let d = f64::from(header.quatern_d);
+        let norm_sq = b * b + c * c + d * d;
+        if !norm_sq.is_finite() || norm_sq > 1.0 + QUATERNION_NORM_TOLERANCE {
+            return Err(DicomError::Nifti {
+                path: path.to_path_buf(),
+                detail: format!("invalid NIfTI quaternion norm squared {norm_sq}"),
+            });
+        }
+        let a = (1.0 - norm_sq).max(0.0).sqrt();
+        let r = [
+            [
+                a * a + b * b - c * c - d * d,
+                2.0 * (b * c - a * d),
+                2.0 * (b * d + a * c),
+            ],
+            [
+                2.0 * (b * c + a * d),
+                a * a + c * c - b * b - d * d,
+                2.0 * (c * d - a * b),
+            ],
+            [
+                2.0 * (b * d - a * c),
+                2.0 * (c * d + a * b),
+                a * a + d * d - b * b - c * c,
+            ],
+        ];
+        let ox = f64::from(header.quatern_x);
+        let oy = f64::from(header.quatern_y);
+        let oz = f64::from(header.quatern_z);
+        if ![ox, oy, oz].iter().all(|v| v.is_finite()) {
+            return Err(DicomError::Nifti {
+                path: path.to_path_buf(),
+                detail: "NIfTI qform offset contains non-finite values".to_string(),
+            });
+        }
+        let sz_signed = sz * qfac;
+        [
+            [r[0][0] * sx, r[0][1] * sy, r[0][2] * sz_signed, ox],
+            [r[1][0] * sx, r[1][1] * sy, r[1][2] * sz_signed, oy],
+            [r[2][0] * sx, r[2][1] * sy, r[2][2] * sz_signed, oz],
+            [0.0, 0.0, 0.0, 1.0],
+        ]
+    } else {
+        return Err(DicomError::Nifti {
+            path: path.to_path_buf(),
+            detail: "NIfTI header has neither sform_code > 0 nor qform_code > 0".to_string(),
+        });
+    };
+
+    let mut scaled = raw;
+    for row in scaled.iter_mut().take(3) {
+        for cell in row.iter_mut() {
+            *cell *= unit_scale;
+        }
+    }
+    Ok(scaled)
+}
+
 /// 3D cross product.
 pub fn cross(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
     [
@@ -184,6 +303,11 @@ pub fn cross(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
 /// 3D dot product.
 pub fn dot(a: [f64; 3], b: [f64; 3]) -> f64 {
     a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+}
+
+/// Euclidean norm of a 3D vector.
+pub fn norm(v: [f64; 3]) -> f64 {
+    dot(v, v).sqrt()
 }
 
 fn invert_4x4(m: [[f64; 4]; 4]) -> Option<[[f64; 4]; 4]> {
@@ -236,7 +360,6 @@ mod tests {
 
     #[test]
     fn lps_to_ras_sampling_preserves_left_right_and_trilinear_interpolation() {
-        // Voxel (i,j,k) -> RAS = (-i, -j, k) so LPS = (+i, +j, +k).
         let data = Array3::from_shape_fn((3, 3, 2), |(i, j, k)| (i * 10 + j + k * 100) as f32);
         let affine = [
             [-1.0, 0.0, 0.0, 0.0],
@@ -248,5 +371,27 @@ mod tests {
         assert_eq!(vol.sample_nearest_lps([2.0, 1.0, 1.0]), Some(121.0));
         assert_eq!(vol.sample_trilinear_lps([0.5, 0.0, 0.0]), Some(5.0));
         assert_eq!(vol.sample_nearest_lps([5.0, 0.0, 0.0]), None);
+    }
+
+    #[test]
+    fn qform_with_qfac_zero_and_meter_units_does_not_panic_and_uncoded_fails() {
+        let uncoded = NiftiHeader {
+            sform_code: 0,
+            qform_code: 0,
+            ..Default::default()
+        };
+        assert!(extract_validated_nifti_affine_mm(&uncoded, Path::new("u.nii")).is_err());
+
+        let qform_zero_qfac = NiftiHeader {
+            sform_code: 0,
+            qform_code: 1,
+            xyzt_units: NIFTI_UNITS_METER,
+            pixdim: [0.0, 0.001, 0.002, 0.003, 0.0, 0.0, 0.0, 0.0],
+            ..Default::default()
+        };
+        let aff = extract_validated_nifti_affine_mm(&qform_zero_qfac, Path::new("q.nii")).unwrap();
+        assert!((aff[0][0] - 1.0).abs() < 1e-6);
+        assert!((aff[1][1] - 2.0).abs() < 1e-6);
+        assert!((aff[2][2] - 3.0).abs() < 1e-6);
     }
 }
