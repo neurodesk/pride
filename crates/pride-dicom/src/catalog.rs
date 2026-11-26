@@ -1,6 +1,6 @@
 //! Classic and Enhanced MR DICOM catalog, non-image filtering, and series grouping.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -112,6 +112,11 @@ impl DicomCatalog {
         let mut unreadable_files = Vec::new();
         let mut malformed_mr_files = Vec::new();
         let mut series: BTreeMap<String, Vec<FrameRecord>> = BTreeMap::new();
+        // Track SOPInstanceUID occurrence counts across ALL readable DICOM files so duplicate
+        // SOPInstanceUIDs across multiple files are caught before counting frames, while multiple
+        // frames inside a single Enhanced MR file share one file count (= 1) and are preserved.
+        let mut sop_file_counts: BTreeMap<String, usize> = BTreeMap::new();
+        let mut extracted_mr_files: Vec<(PathBuf, String, Vec<FrameRecord>)> = Vec::new();
         let mut pending = vec![root.to_path_buf()];
 
         while let Some(dir) = pending.pop() {
@@ -143,27 +148,58 @@ impl DicomCatalog {
                     pending.push(path);
                 } else if file_type.is_file() {
                     match open_dicom_file(&path) {
-                        Ok(object) => match extract_mr_frames(&path, &object) {
-                            ExtractedFile::NonMr => {
-                                skipped_non_mr_files += 1;
+                        Ok(object) => {
+                            let mut file_sops: BTreeSet<String> = BTreeSet::new();
+                            if let Some(ds_sop) = read_trimmed_str(&object, tags::SOP_INSTANCE_UID)
+                            {
+                                file_sops.insert(ds_sop);
                             }
-                            ExtractedFile::Malformed(reason) => {
-                                malformed_mr_files.push((path, reason));
+                            let meta_sop = object
+                                .meta()
+                                .media_storage_sop_instance_uid()
+                                .trim_end_matches(['\0', ' ']);
+                            if !meta_sop.is_empty() {
+                                file_sops.insert(meta_sop.to_string());
                             }
-                            ExtractedFile::MrFrames(frames) => {
-                                for frame in frames {
-                                    series
-                                        .entry(frame.series_instance_uid.clone())
-                                        .or_default()
-                                        .push(frame);
+                            for sop in file_sops {
+                                *sop_file_counts.entry(sop).or_insert(0) += 1;
+                            }
+                            match extract_mr_frames(&path, &object) {
+                                ExtractedFile::NonMr => {
+                                    skipped_non_mr_files += 1;
+                                }
+                                ExtractedFile::Malformed(reason) => {
+                                    malformed_mr_files.push((path, reason));
+                                }
+                                ExtractedFile::MrFrames(frames) => {
+                                    if let Some(first) = frames.first() {
+                                        let sop_uid = first.sop_instance_uid.clone();
+                                        extracted_mr_files.push((path, sop_uid, frames));
+                                    }
                                 }
                             }
-                        },
+                        }
                         Err(_) => {
                             unreadable_files.push(path);
                         }
                     }
                 }
+            }
+        }
+
+        for (path, sop_uid, frames) in extracted_mr_files {
+            if sop_file_counts.get(&sop_uid).copied().unwrap_or(0) > 1 {
+                malformed_mr_files.push((
+                    path,
+                    format!("duplicate SOPInstanceUID '{sop_uid}' across multiple source files"),
+                ));
+                continue;
+            }
+            for frame in frames {
+                series
+                    .entry(frame.series_instance_uid.clone())
+                    .or_default()
+                    .push(frame);
             }
         }
 
@@ -212,6 +248,15 @@ fn extract_mr_frames(path: &Path, object: &DefaultDicomObject) -> ExtractedFile 
     let Some(sop_instance_uid) = read_trimmed_str(inner, tags::SOP_INSTANCE_UID) else {
         return ExtractedFile::Malformed("MR image is missing SOPInstanceUID".to_string());
     };
+    let meta_sop = object
+        .meta()
+        .media_storage_sop_instance_uid()
+        .trim_end_matches(['\0', ' ']);
+    if !meta_sop.is_empty() && meta_sop != sop_instance_uid {
+        return ExtractedFile::Malformed(format!(
+            "MediaStorageSOPInstanceUID '{meta_sop}' disagrees with dataset SOPInstanceUID '{sop_instance_uid}'"
+        ));
+    }
     let Some(series_instance_uid) = read_trimmed_str(inner, tags::SERIES_INSTANCE_UID) else {
         return ExtractedFile::Malformed("MR image is missing SeriesInstanceUID".to_string());
     };

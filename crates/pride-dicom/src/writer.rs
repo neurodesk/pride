@@ -15,7 +15,7 @@ use pride_core::publish::derived_filename;
 
 use crate::catalog::{read_fixed_floats, read_trimmed_str};
 use crate::encode::{format_ds, label_window, QuantitativeRescale};
-use crate::grid::{dot, norm, NiftiVolume, PlaneGeometry};
+use crate::grid::{cross, dot, norm, NiftiVolume, PlaneGeometry};
 use crate::philips::{
     find_private_creator_block, update_philips_derived_metadata, PHILIPS_MR_GROUP,
     PHILIPS_MR_IMAGING_DD_001,
@@ -652,7 +652,6 @@ fn load_and_validate_stack(paths: &[PathBuf]) -> Result<Vec<ValidatedSourceSlice
             });
         }
 
-        let projection = dot(pos, plane.slice_normal());
         let mut template = obj.into_inner();
         template.remove_element(tags::PIXEL_DATA);
         loaded.push(ValidatedSourceSlice {
@@ -660,13 +659,55 @@ fn load_and_validate_stack(paths: &[PathBuf]) -> Result<Vec<ValidatedSourceSlice
             sop_instance_uid: sop_uid,
             plane,
             position_lps: pos,
-            projection,
+            projection: 0.0,
         });
+    }
+
+    if loaded.is_empty() {
+        return Err(DicomError::InvalidGeometry {
+            reason: "no valid slices".to_string(),
+        });
+    }
+
+    // Compute one deterministic, input-order-independent normalized stack normal from the
+    // bounding-box midpoints of the validated row and column directions so sorting and slice
+    // spacing validation never distort origins by projecting onto per-slice differing normals.
+    let (Some(lo_r), Some(hi_r), Some(lo_c), Some(hi_c)) =
+        (min_row_dir, max_row_dir, min_col_dir, max_col_dir)
+    else {
+        return Err(DicomError::InvalidGeometry {
+            reason: "no valid slice orientation".to_string(),
+        });
+    };
+    let mean_row = [
+        0.5 * (lo_r[0] + hi_r[0]),
+        0.5 * (lo_r[1] + hi_r[1]),
+        0.5 * (lo_r[2] + hi_r[2]),
+    ];
+    let mean_col = [
+        0.5 * (lo_c[0] + hi_c[0]),
+        0.5 * (lo_c[1] + hi_c[1]),
+        0.5 * (lo_c[2] + hi_c[2]),
+    ];
+    let raw_normal = cross(mean_row, mean_col);
+    let normal_len = norm(raw_normal);
+    if !normal_len.is_finite() || normal_len <= 1e-6 {
+        return Err(DicomError::InvalidGeometry {
+            reason: "degenerate stack slice normal".to_string(),
+        });
+    }
+    let stack_normal = [
+        raw_normal[0] / normal_len,
+        raw_normal[1] / normal_len,
+        raw_normal[2] / normal_len,
+    ];
+    for slice in &mut loaded {
+        slice.projection = dot(slice.position_lps, stack_normal);
     }
 
     loaded.sort_by(|a, b| a.projection.total_cmp(&b.projection));
 
-    // Verify distinct, evenly spaced slices along the slice normal.
+    // Verify distinct, evenly spaced slices along the shared stack normal.
     if loaded.len() >= 2 {
         let first_step = loaded[1].projection - loaded[0].projection;
         if !first_step.is_finite() || first_step <= SLICE_SPACING_TOLERANCE_MM {
@@ -687,11 +728,6 @@ fn load_and_validate_stack(paths: &[PathBuf]) -> Result<Vec<ValidatedSourceSlice
         }
     }
 
-    if loaded.is_empty() {
-        return Err(DicomError::InvalidGeometry {
-            reason: "no valid slices".to_string(),
-        });
-    }
     Ok(loaded)
 }
 
@@ -1707,5 +1743,56 @@ mod tests {
             Err(DicomError::InvalidGeometry { .. })
         ));
         assert!(!out_dup.exists());
+
+        // Stack-wide pixel spacing spread [1.0009, 1.0000, 1.0018] exceeds PIXEL_SPACING_TOLERANCE_MM
+        // (0.0018 > 0.001) even though both extremes are within 0.001 of the first slice (1.0009).
+        let sp_mid = make_slice("spread_mid.dcm", &new_uid(), 0.0, "1.0009");
+        let sp_lo = make_slice("spread_lo.dcm", &new_uid(), 3.0, "1.0000");
+        let sp_hi = make_slice("spread_hi.dcm", &new_uid(), 6.0, "1.0018");
+        let out_spread = temp.path().join("out_spacing_spread");
+        assert!(matches!(
+            write_derived_classic_series(&vol, &[sp_mid, sp_lo, sp_hi], &out_spread, 1, &mode),
+            Err(DicomError::InvalidGeometry { .. })
+        ));
+        assert!(!out_spread.exists());
+
+        // Shared stack normal: 3 slices at large offset (x=300) with exact 3 mm z-steps and an
+        // in-tolerance orientation jitter (~9e-5 rad) must be accepted (not distorted by per-slice
+        // normals), whereas 2 slices at the EXACT SAME origin (x=300, z=0) with distinct SOP UIDs
+        // and the same orientation jitter must be rejected as zero-spaced.
+        let make_jittered = |name: &str, sop: &str, x: f64, z: f64, theta: f64| {
+            let p = make_slice(name, sop, z, "1.0000");
+            let mut obj = open_file(&p).unwrap();
+            put_str(
+                &mut obj,
+                tags::IMAGE_POSITION_PATIENT,
+                VR::DS,
+                format!("{x}\\0\\{z}"),
+            );
+            put_str(
+                &mut obj,
+                tags::IMAGE_ORIENTATION_PATIENT,
+                VR::DS,
+                format!("{:.10}\\0\\{:.10}\\0\\1\\0", theta.cos(), theta.sin()),
+            );
+            obj.write_to_file(&p).unwrap();
+            p
+        };
+        let j0 = make_jittered("jit_0.dcm", &new_uid(), 300.0, 0.0, 0.0);
+        let j1 = make_jittered("jit_1.dcm", &new_uid(), 300.0, 3.0, 9.0e-5);
+        let j2 = make_jittered("jit_2.dcm", &new_uid(), 300.0, 6.0, 0.0);
+        let out_jit_ok = temp.path().join("out_jit_ok");
+        let jit_written =
+            write_derived_classic_series(&vol, &[j0, j1, j2], &out_jit_ok, 1, &mode).unwrap();
+        assert_eq!(jit_written.len(), 3);
+
+        let dup_pos_a = make_jittered("same_orig_a.dcm", &new_uid(), 300.0, 0.0, 0.0);
+        let dup_pos_b = make_jittered("same_orig_b.dcm", &new_uid(), 300.0, 0.0, 9.0e-5);
+        let out_same_orig = temp.path().join("out_same_orig");
+        assert!(matches!(
+            write_derived_classic_series(&vol, &[dup_pos_a, dup_pos_b], &out_same_orig, 1, &mode),
+            Err(DicomError::InvalidGeometry { .. })
+        ));
+        assert!(!out_same_orig.exists());
     }
 }

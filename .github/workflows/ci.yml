@@ -41,16 +41,20 @@ jobs:
                   if any(k["kind"] is None for k in d["dep_kinds"]):
                       stack.append(d["pkg"])
           notices = open("THIRD_PARTY_NOTICES.txt", encoding="utf-8").read()
-          missing = []
+          applies_lines = "\n".join(line for line in notices.splitlines() if line.startswith("Applies to: "))
+          missing_summary = []
+          missing_notice = []
           for pkg_id in seen:
               if pkg_id in ws:
                   continue
               label = "{} {}".format(pkgs[pkg_id]["name"], pkgs[pkg_id]["version"])
               if f"- {label} " not in notices:
-                  missing.append(label)
-          if missing:
-              sys.exit(f"Missing crates in THIRD_PARTY_NOTICES.txt: {missing}")
-          print(f"Verified all {sum(1 for i in seen if i not in ws)} Windows runtime crates in THIRD_PARTY_NOTICES.txt")
+                  missing_summary.append(label)
+              if f"{label} (" not in applies_lines:
+                  missing_notice.append(label)
+          if missing_summary or missing_notice:
+              sys.exit(f"Missing in THIRD_PARTY_NOTICES.txt — summary: {missing_summary}, notice records: {missing_notice}")
+          print(f"Verified all {sum(1 for i in seen if i not in ws)} Windows runtime crates and notice records in THIRD_PARTY_NOTICES.txt")
           PY
       - name: Check Perl trampoline syntax and tests
         run: |

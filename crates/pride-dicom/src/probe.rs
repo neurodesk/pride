@@ -663,5 +663,51 @@ mod tests {
             .unwrap();
         let (bad_cat, _) = probe_directory(empty_shared_dir.path(), false).unwrap();
         assert_eq!(bad_cat.malformed_mr_files.len(), 1);
+
+        // 3. Two Classic MR files sharing one SOPInstanceUID (with different positions and echo
+        // times) must be flagged as duplicate/malformed and excluded from series frame counts.
+        let dup_sop_dir = tempfile::tempdir().unwrap();
+        for (name, z, te) in [("a.dcm", "0", "10.0"), ("b.dcm", "3", "20.0")] {
+            let mut obj = InMemDicomObject::new_empty();
+            obj.put_element(DataElement::new(
+                tags::SOP_CLASS_UID,
+                VR::UI,
+                CLASSIC_MR_IMAGE_STORAGE,
+            ));
+            obj.put_element(DataElement::new(
+                tags::SOP_INSTANCE_UID,
+                VR::UI,
+                "1.2.840.10008.88.9.1",
+            ));
+            obj.put_element(DataElement::new(
+                tags::SERIES_INSTANCE_UID,
+                VR::UI,
+                "1.2.840.10008.88.9",
+            ));
+            obj.put_element(DataElement::new(
+                tags::IMAGE_POSITION_PATIENT,
+                VR::DS,
+                format!("0\\0\\{z}"),
+            ));
+            obj.put_element(DataElement::new(tags::ECHO_TIME, VR::DS, te));
+            obj.put_element(DataElement::new(
+                tags::PIXEL_DATA,
+                VR::OW,
+                PrimitiveValue::U16(vec![1_u16].into()),
+            ));
+            obj.with_meta(
+                FileMetaTableBuilder::new()
+                    .transfer_syntax(uids::EXPLICIT_VR_LITTLE_ENDIAN)
+                    .media_storage_sop_class_uid(CLASSIC_MR_IMAGE_STORAGE)
+                    .media_storage_sop_instance_uid("1.2.840.10008.88.9.1"),
+            )
+            .unwrap()
+            .write_to_file(dup_sop_dir.path().join(name))
+            .unwrap();
+        }
+        let (dup_cat, dup_report) = probe_directory(dup_sop_dir.path(), false).unwrap();
+        assert_eq!(dup_cat.malformed_mr_files.len(), 2);
+        assert_eq!(dup_report.malformed_mr_file_count, 2);
+        assert!(dup_report.series.is_empty());
     }
 }
