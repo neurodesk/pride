@@ -26,17 +26,13 @@ function Assert-NotReparsePoint([string]$PathToCheck) {
     }
 }
 
-function Normalize-RelKey([string]$RelPath) {
-    return ($RelPath -replace '/', '\').ToLowerInvariant()
-}
-
 function Resolve-ConfinedPath([string]$RelPath) {
     if ([string]::IsNullOrWhiteSpace($RelPath) -or [IO.Path]::IsPathRooted($RelPath)) {
         throw "Manifest path must be relative: $RelPath"
     }
     $Current = $Root
     foreach ($seg in ($RelPath -split '[\\/]')) {
-        if ($seg -eq '' -or $seg -eq '.' -or $seg -eq '..' -or $seg.Contains(':')) {
+        if ($seg -eq '' -or $seg -eq '.' -or $seg -eq '..' -or $seg.Contains(':') -or $seg.EndsWith('.') -or $seg.EndsWith(' ')) {
             throw "Unsafe path segment in manifest entry: $RelPath"
         }
         $Current = Join-Path $Current $seg
@@ -50,6 +46,7 @@ function Resolve-ConfinedPath([string]$RelPath) {
 }
 
 $Entries = @{}
+$EntryFullPaths = @{}
 $EntryRelPaths = @{}
 $InTable = $false
 foreach ($Line in Get-Content -LiteralPath $ManifestFile) {
@@ -60,12 +57,13 @@ foreach ($Line in Get-Content -LiteralPath $ManifestFile) {
     }
     $Hash = $Matches[1].ToUpperInvariant()
     $Rel  = $Matches[2]
-    $null = Resolve-ConfinedPath $Rel
-    $Key  = Normalize-RelKey $Rel
+    $Full = Resolve-ConfinedPath $Rel
+    $Key  = $Full.ToLowerInvariant()
     if ($Entries.ContainsKey($Key)) {
-        throw "Duplicate manifest entry (normalized): $Rel"
+        throw "Duplicate manifest entry resolving to same file: $Rel"
     }
     $Entries[$Key] = $Hash
+    $EntryFullPaths[$Key] = $Full
     $EntryRelPaths[$Key] = $Rel
 }
 
@@ -81,12 +79,11 @@ foreach ($Item in $AllItems) {
 }
 
 $ActualFiles = $AllItems |
-    Where-Object { -not $_.PSIsContainer -and $_.FullName -ne $ManifestFile } |
-    ForEach-Object { $_.FullName.Substring($RootWithSep.Length) }
+    Where-Object { -not $_.PSIsContainer -and $_.FullName -ne $ManifestFile }
 
 foreach ($Key in $Entries.Keys) {
     $Rel  = $EntryRelPaths[$Key]
-    $Full = Resolve-ConfinedPath $Rel
+    $Full = $EntryFullPaths[$Key]
     if (-not (Test-Path -LiteralPath $Full -PathType Leaf)) { throw "Missing bundled file: $Rel" }
     $Actual = (Get-FileHash -LiteralPath $Full -Algorithm SHA256).Hash.ToUpperInvariant()
     if ($Actual -ne $Entries[$Key]) {
@@ -94,10 +91,10 @@ foreach ($Key in $Entries.Keys) {
     }
 }
 
-foreach ($Rel in $ActualFiles) {
-    $Key = Normalize-RelKey $Rel
+foreach ($FileItem in $ActualFiles) {
+    $Key = ([IO.Path]::GetFullPath($FileItem.FullName)).ToLowerInvariant()
     if (-not $Entries.ContainsKey($Key)) {
-        throw "Unexpected file not listed in BUNDLE-MANIFEST.txt: $Rel"
+        throw "Unexpected file not listed in BUNDLE-MANIFEST.txt: $($FileItem.FullName.Substring($RootWithSep.Length))"
     }
 }
 

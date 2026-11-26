@@ -149,11 +149,8 @@ fn expose_staged_file(staged: &Path, destination: &Path) -> Result<()> {
                 path: destination.to_path_buf(),
             })
         }
-        Err(err) if err.kind() == io::ErrorKind::Unsupported => {
-            copy_exclusive_verified(staged, destination)
-        }
         Err(source) => Err(PrideError::Io {
-            action: "publishing staged DICOM",
+            action: "atomically linking staged DICOM (filesystem must support hard links so partial copies are never exposed)",
             path: destination.to_path_buf(),
             source,
         }),

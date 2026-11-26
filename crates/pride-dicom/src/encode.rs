@@ -97,7 +97,8 @@ impl QuantitativeRescale {
     ///
     /// # Errors
     /// Returns [`DicomError::Scaling`] if a finite value falls outside the representable range
-    /// `[intercept + 0.5 * slope, intercept + 65535.5 * slope]` rather than silently clamping.
+    /// `[intercept + 1 * slope, intercept + 65535 * slope]` (beyond `f32` rounding tolerance of
+    /// `1e-4` quantization steps) rather than silently clamping.
     pub fn encode(self, value: Option<f32>) -> Result<u16> {
         let Some(v) = value.filter(|v| v.is_finite()) else {
             return Ok(0);
@@ -105,7 +106,11 @@ impl QuantitativeRescale {
         let raw = (f64::from(v) - self.intercept) / self.slope;
         let min_stored = f64::from(QUANTITATIVE_MIN_STORED);
         let max_stored = f64::from(u16::MAX);
-        if !raw.is_finite() || raw < min_stored - 0.5 || raw > max_stored + 0.5 {
+        const BOUNDARY_TOLERANCE_STEPS: f64 = 1e-4;
+        if !raw.is_finite()
+            || raw < min_stored - BOUNDARY_TOLERANCE_STEPS
+            || raw > max_stored + BOUNDARY_TOLERANCE_STEPS
+        {
             let min_phys = min_stored * self.slope + self.intercept;
             let max_phys = max_stored * self.slope + self.intercept;
             return Err(DicomError::Scaling {
@@ -268,8 +273,12 @@ mod tests {
         assert_eq!(scale.encode(Some(45.23)).unwrap(), 4523);
         let decoded = f64::from(scale.encode(Some(45.23)).unwrap()) * scale.slope + scale.intercept;
         assert!((decoded - 45.23).abs() < 1e-6);
-        // Out-of-range values must fail rather than silently clamping 0 ms -> 0.01 ms or 1000 ms -> 655.35 ms.
+        // Out-of-range values (including within half a step beyond the declared endpoints) must fail.
+        assert_eq!(scale.encode(Some(0.01)).unwrap(), 1);
+        assert_eq!(scale.encode(Some(655.35)).unwrap(), u16::MAX);
         assert!(scale.encode(Some(0.0)).is_err());
+        assert!(scale.encode(Some(0.006)).is_err());
+        assert!(scale.encode(Some(655.354)).is_err());
         assert!(scale.encode(Some(1000.0)).is_err());
 
         // Shifting intercept by -0.01 allows exact 0.00 ms at SV = 1 while keeping SV = 0 reserved.

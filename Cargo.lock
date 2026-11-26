@@ -1518,6 +1518,7 @@ dependencies = [
  "pride-dicom",
  "serde_json",
  "sysinfo",
+ "tempfile",
 ]
 
 [[package]]

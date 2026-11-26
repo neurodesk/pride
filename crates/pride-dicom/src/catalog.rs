@@ -179,8 +179,24 @@ impl DicomCatalog {
 
 fn extract_mr_frames(path: &Path, object: &DefaultDicomObject) -> ExtractedFile {
     let inner: &InMemDicomObject = object;
-    let Some(sop_class_uid) = read_trimmed_str(inner, tags::SOP_CLASS_UID) else {
-        return ExtractedFile::Malformed("missing SOPClassUID".to_string());
+    let meta_class = object
+        .meta()
+        .media_storage_sop_class_uid()
+        .trim_end_matches(['\0', ' ']);
+    let dataset_class = read_trimmed_str(inner, tags::SOP_CLASS_UID);
+    let sop_class_uid = match dataset_class {
+        Some(uid) => uid,
+        None => {
+            // Non-image Part 10 files such as DICOMDIR (1.2.840.10008.1.3.10) carry their SOP Class
+            // UID only in File Meta Information. Skip valid non-MR Part 10 classes intentionally.
+            if !meta_class.is_empty()
+                && meta_class != CLASSIC_MR_IMAGE_STORAGE
+                && meta_class != ENHANCED_MR_IMAGE_STORAGE
+            {
+                return ExtractedFile::NonMr;
+            }
+            return ExtractedFile::Malformed("missing SOPClassUID".to_string());
+        }
     };
     let storage_kind = if sop_class_uid == CLASSIC_MR_IMAGE_STORAGE {
         MrStorageKind::ClassicMr
@@ -250,17 +266,27 @@ fn extract_mr_frames(path: &Path, object: &DefaultDicomObject) -> ExtractedFile 
                     "Enhanced MR image is missing positive NumberOfFrames".to_string(),
                 );
             };
-            let shared_fg = first_sequence_item(inner, tags::SHARED_FUNCTIONAL_GROUPS_SEQUENCE);
+            let Ok(shared_el) = inner.element(tags::SHARED_FUNCTIONAL_GROUPS_SEQUENCE) else {
+                return ExtractedFile::Malformed(
+                    "Enhanced MR image is missing SharedFunctionalGroupsSequence".to_string(),
+                );
+            };
+            let Some(shared_items) = shared_el.items().filter(|items| items.len() <= 1) else {
+                return ExtractedFile::Malformed(
+                    "Enhanced MR SharedFunctionalGroupsSequence must contain at most one item"
+                        .to_string(),
+                );
+            };
+            let shared_fg = shared_items.first();
             let Some(per_frame_fgs) = inner
                 .element(tags::PER_FRAME_FUNCTIONAL_GROUPS_SEQUENCE)
                 .ok()
                 .and_then(|el| el.items())
-                .filter(|items| items.len() >= num_frames)
+                .filter(|items| items.len() == num_frames)
             else {
-                return ExtractedFile::Malformed(
-                    "Enhanced MR image is missing PerFrameFunctionalGroupsSequence items"
-                        .to_string(),
-                );
+                return ExtractedFile::Malformed(format!(
+                    "Enhanced MR PerFrameFunctionalGroupsSequence item count must equal NumberOfFrames ({num_frames})"
+                ));
             };
 
             let mut frames = Vec::with_capacity(num_frames);

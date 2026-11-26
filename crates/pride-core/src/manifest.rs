@@ -366,9 +366,45 @@ impl AppManifest {
         Ok(())
     }
 
+    /// Validate that `bundle_dir` is an existing real directory (not a symbolic link) and return
+    /// its canonical path.
+    ///
+    /// # Errors
+    /// Returns [`PrideError::SymlinkRefused`] or [`PrideError::Io`].
+    pub fn validate_bundle_root(bundle_dir: &Path) -> Result<PathBuf> {
+        let root_meta = fs::symlink_metadata(bundle_dir).map_err(|source| PrideError::Io {
+            action: "inspecting bundle root",
+            path: bundle_dir.to_path_buf(),
+            source,
+        })?;
+        if root_meta.file_type().is_symlink() {
+            return Err(PrideError::SymlinkRefused {
+                path: bundle_dir.to_path_buf(),
+            });
+        }
+        if !root_meta.file_type().is_dir() {
+            return Err(PrideError::Io {
+                action: "validating bundle root directory",
+                path: bundle_dir.to_path_buf(),
+                source: std::io::Error::new(
+                    std::io::ErrorKind::NotFound,
+                    "bundle root is not a directory",
+                ),
+            });
+        }
+        fs::canonicalize(bundle_dir).map_err(|source| PrideError::Io {
+            action: "canonicalizing bundle root",
+            path: bundle_dir.to_path_buf(),
+            source,
+        })
+    }
+
     /// Open a bundle-confined regular file inside `bundle_dir`, refusing symlinks at `bundle_dir`
     /// or any relative path segment, verifying canonical confinement, and returning both the
     /// canonical path and the already-opened [`fs::File`] handle so callers hash the verified descriptor.
+    ///
+    /// On Windows, opens with `FILE_SHARE_READ` only (denying concurrent write/delete/rename) so
+    /// the verified file cannot be substituted while the handle remains open.
     ///
     /// # Errors
     /// Returns [`PrideError::InvalidManifest`], [`PrideError::SymlinkRefused`],
@@ -384,21 +420,7 @@ impl AppManifest {
                 reason: format!("unconfined bundle path '{relative_path}'"),
             });
         }
-        let root_meta = fs::symlink_metadata(bundle_dir).map_err(|source| PrideError::Io {
-            action: "inspecting bundle root",
-            path: bundle_dir.to_path_buf(),
-            source,
-        })?;
-        if root_meta.file_type().is_symlink() {
-            return Err(PrideError::SymlinkRefused {
-                path: bundle_dir.to_path_buf(),
-            });
-        }
-        let canon_root = fs::canonicalize(bundle_dir).map_err(|source| PrideError::Io {
-            action: "canonicalizing bundle root",
-            path: bundle_dir.to_path_buf(),
-            source,
-        })?;
+        let canon_root = Self::validate_bundle_root(bundle_dir)?;
 
         let mut current = canon_root.clone();
         for comp in Path::new(relative_path).components() {
@@ -434,7 +456,7 @@ impl AppManifest {
         if !pre_meta.file_type().is_file() {
             return Err(PrideError::MissingAsset { path: current });
         }
-        let file = fs::File::open(&current).map_err(|source| PrideError::Io {
+        let file = open_read_locked(&current).map_err(|source| PrideError::Io {
             action: "opening bundle asset",
             path: current.clone(),
             source,
@@ -616,6 +638,23 @@ pub fn is_bundle_confined_relative_path(raw: &str) -> bool {
         }
     }
     count > 0
+}
+
+fn open_read_locked(path: &Path) -> std::io::Result<File> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        // FILE_SHARE_READ (0x1) only: blocks concurrent write, rename, and delete while open.
+        const FILE_SHARE_READ: u32 = 0x0000_0001;
+        return fs::OpenOptions::new()
+            .read(true)
+            .share_mode(FILE_SHARE_READ)
+            .open(path);
+    }
+    #[cfg(not(windows))]
+    {
+        File::open(path)
+    }
 }
 
 fn is_safe_single_component(raw: &str) -> bool {

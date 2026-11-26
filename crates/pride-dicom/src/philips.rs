@@ -198,7 +198,6 @@ pub fn find_philips_private_frame_attrs(
 
 fn parse_first_implicit_vr_sequence_item(bytes: &[u8], tag: Tag) -> Result<InMemDicomObject> {
     const ITEM_TAG_LE: [u8; 4] = [0xFE, 0xFF, 0x00, 0xE0];
-    const UNDEFINED_LEN: u32 = 0xFFFF_FFFF;
 
     if bytes.len() < 8 || bytes[0..4] != ITEM_TAG_LE {
         return Err(DicomError::Scaling {
@@ -207,35 +206,35 @@ fn parse_first_implicit_vr_sequence_item(bytes: &[u8], tag: Tag) -> Result<InMem
             ),
         });
     }
-    let item_len = u32::from_le_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]);
-    let payload = if item_len == UNDEFINED_LEN {
-        const ITEM_DELIM_LE: [u8; 8] = [0xFE, 0xFF, 0x0D, 0xE0, 0x00, 0x00, 0x00, 0x00];
-        let rest = &bytes[8..];
-        let end = rest
-            .windows(8)
-            .position(|w| w == ITEM_DELIM_LE)
-            .unwrap_or(rest.len());
-        &rest[..end]
-    } else {
-        let end = 8usize
-            .checked_add(item_len as usize)
-            .filter(|&e| e <= bytes.len())
-            .ok_or_else(|| DicomError::Scaling {
-                reason: format!(
-                    "Philips private sequence {tag} item length {item_len} exceeds payload length {}",
-                    bytes.len()
-                ),
-            })?;
-        &bytes[8..end]
-    };
+    let len_u32 = u32::try_from(bytes.len()).map_err(|_| DicomError::Scaling {
+        reason: format!("Philips private sequence {tag} raw payload exceeds 4 GiB"),
+    })?;
 
-    InMemDicomObject::read_dataset_with_ts(
-        Cursor::new(payload),
+    // Wrap the raw Implicit VR Little Endian sequence bytes under a standard dictionary SQ tag
+    // (ReferencedSeriesSequence 0008,1115) so dicom-rs parses arbitrary nested defined-length
+    // and undefined-length items using its full DICOM sequence state machine.
+    let mut wrapped = Vec::with_capacity(8 + bytes.len());
+    wrapped.extend_from_slice(&[0x08, 0x00, 0x15, 0x11]);
+    wrapped.extend_from_slice(&len_u32.to_le_bytes());
+    wrapped.extend_from_slice(bytes);
+
+    let container = InMemDicomObject::read_dataset_with_ts(
+        Cursor::new(wrapped),
         &IMPLICIT_VR_LITTLE_ENDIAN.erased(),
     )
     .map_err(|err| DicomError::Scaling {
-        reason: format!("failed parsing Implicit VR Philips sequence item {tag}: {err}"),
-    })
+        reason: format!("failed parsing Implicit VR Philips sequence {tag}: {err}"),
+    })?;
+
+    container
+        .element(tags::REFERENCED_SERIES_SEQUENCE)
+        .ok()
+        .and_then(|el| el.items())
+        .and_then(|items| items.first())
+        .cloned()
+        .ok_or_else(|| DicomError::Scaling {
+            reason: format!("Philips private sequence {tag} contained no parseable sequence items"),
+        })
 }
 
 /// Resolved per-frame intensity scaling parameters (public + Philips private).
@@ -416,7 +415,9 @@ fn read_optional_finite(
         return Ok(None);
     };
     if element_is_empty(element) {
-        return Ok(None);
+        return Err(DicomError::Scaling {
+            reason: format!("empty present {label} ({tag})"),
+        });
     }
     let val = decoder(element).ok_or_else(|| DicomError::Scaling {
         reason: format!("invalid or unparseable {label} ({tag})"),
@@ -720,5 +721,61 @@ mod tests {
 
         let scaling = PhilipsIntensityScaling::from_scopes([&per_frame]).unwrap();
         assert_eq!(scaling.scale_slope, Some(0.25));
+
+        // Nested undefined-length sequence inside an undefined-length 2005,xx0F UN item must not
+        // truncate the outer item before ScaleSlope.
+        let mut nested_item_payload = Vec::new();
+        let mut nested = InMemDicomObject::new_empty();
+        nested.put_element(DataElement::new(tags::CODE_VALUE, VR::SH, "NEST"));
+        nested
+            .write_dataset_with_ts(
+                &mut nested_item_payload,
+                &IMPLICIT_VR_LITTLE_ENDIAN.erased(),
+            )
+            .unwrap();
+
+        let mut outer_payload = Vec::new();
+        // Nested sequence tag (0008,1150 -> use standard SQ 0008,1115) with undefined length
+        outer_payload.extend_from_slice(&[0x08, 0x00, 0x15, 0x11, 0xFF, 0xFF, 0xFF, 0xFF]);
+        // Inner item with undefined length + payload + item delim + seq delim
+        outer_payload.extend_from_slice(&[0xFE, 0xFF, 0x00, 0xE0, 0xFF, 0xFF, 0xFF, 0xFF]);
+        outer_payload.extend_from_slice(&nested_item_payload);
+        outer_payload.extend_from_slice(&[0xFE, 0xFF, 0x0D, 0xE0, 0x00, 0x00, 0x00, 0x00]);
+        outer_payload.extend_from_slice(&[0xFE, 0xFF, 0xDD, 0xE0, 0x00, 0x00, 0x00, 0x00]);
+        // Followed by Philips DD 001 creator + ScaleSlope = 0.25
+        outer_payload.extend_from_slice(&item_payload);
+
+        let mut undef_seq = Vec::new();
+        undef_seq.extend_from_slice(&[0xFE, 0xFF, 0x00, 0xE0, 0xFF, 0xFF, 0xFF, 0xFF]);
+        undef_seq.extend_from_slice(&outer_payload);
+        undef_seq.extend_from_slice(&[0xFE, 0xFF, 0x0D, 0xE0, 0x00, 0x00, 0x00, 0x00]);
+
+        let mut pf_nested = InMemDicomObject::new_empty();
+        pf_nested.put_element(DataElement::new(
+            Tag(PHILIPS_MR_GROUP, 0x0014),
+            VR::UN,
+            PrimitiveValue::from(PHILIPS_MR_IMAGING_DD_005.as_bytes().to_vec()),
+        ));
+        pf_nested.put_element(DataElement::new(
+            private_tag(PHILIPS_MR_GROUP, 0x14, PHILIPS_MR_DD005_IMAGE_ATTRS_SEQ),
+            VR::UN,
+            PrimitiveValue::from(undef_seq),
+        ));
+        let nested_scaling = PhilipsIntensityScaling::from_scopes([&pf_nested]).unwrap();
+        assert_eq!(nested_scaling.scale_slope, Some(0.25));
+
+        // Zero-length present ScaleSlope must fail rather than silently fall back to None.
+        let mut empty_ss = InMemDicomObject::new_empty();
+        empty_ss.put_element(DataElement::new(
+            Tag(PHILIPS_MR_GROUP, 0x0010),
+            VR::LO,
+            PHILIPS_MR_IMAGING_DD_001,
+        ));
+        empty_ss.put_element(DataElement::new(
+            private_tag(PHILIPS_MR_GROUP, 0x10, PHILIPS_MR_SCALE_SLOPE),
+            VR::FL,
+            PrimitiveValue::Empty,
+        ));
+        assert!(PhilipsIntensityScaling::from_object(&empty_ss).is_err());
     }
 }

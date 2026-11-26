@@ -350,6 +350,11 @@ mod tests {
         ));
         obj.put_element(DataElement::new(tags::NUMBER_OF_FRAMES, VR::IS, "2"));
         obj.put_element(DataElement::new(
+            tags::SHARED_FUNCTIONAL_GROUPS_SEQUENCE,
+            VR::SQ,
+            DataSetSequence::from(vec![InMemDicomObject::new_empty()]),
+        ));
+        obj.put_element(DataElement::new(
             tags::PER_FRAME_FUNCTIONAL_GROUPS_SEQUENCE,
             VR::SQ,
             DataSetSequence::from(per_frames),
@@ -471,8 +476,23 @@ mod tests {
             .write_to_file(temp.path().join("malformed_no_pix.dcm"))
             .unwrap();
 
+        // Valid DICOMDIR (SOP Class UID only in File Meta) must be counted as skipped_non_mr_files,
+        // never as a malformed MR file.
+        let mut dicomdir = InMemDicomObject::new_empty();
+        dicomdir.put_element(DataElement::new(tags::FILE_SET_ID, VR::CS, "PRIDE"));
+        dicomdir
+            .with_meta(
+                FileMetaTableBuilder::new()
+                    .transfer_syntax(uids::EXPLICIT_VR_LITTLE_ENDIAN)
+                    .media_storage_sop_class_uid("1.2.840.10008.1.3.10")
+                    .media_storage_sop_instance_uid("1.2.840.10008.77.88"),
+            )
+            .unwrap()
+            .write_to_file(temp.path().join("DICOMDIR"))
+            .unwrap();
+
         let (catalog, report) = probe_directory(temp.path(), false).unwrap();
-        assert_eq!(catalog.skipped_non_mr_files, 0);
+        assert_eq!(catalog.skipped_non_mr_files, 1);
         assert_eq!(catalog.malformed_mr_files.len(), 1);
         assert_eq!(report.malformed_mr_file_count, 1);
         assert_eq!(report.series.len(), 1);

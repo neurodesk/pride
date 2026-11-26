@@ -332,11 +332,15 @@ fn run_self_check(
     bundle_dir: &Path,
     log_path: Option<&Path>,
 ) -> Result<()> {
+    // Always validate bundle_dir itself (not a symlink, existing directory), even for manifests
+    // with no external assets or self-check commands such as `probe`.
+    let canon_bundle_dir = AppManifest::validate_bundle_root(bundle_dir)
+        .with_context(|| format!("validating bundle root {}", bundle_dir.display()))?;
     check_available_memory(manifest.self_check.min_free_ram_mib)?;
 
     for asset in &manifest.assets {
         let (asset_path, mut asset_file) = manifest
-            .open_confined_file(bundle_dir, &asset.relative_path)
+            .open_confined_file(&canon_bundle_dir, &asset.relative_path)
             .with_context(|| format!("resolving pinned asset '{}'", asset.id))?;
         let Some(expected_sha) = asset.file_sha256.as_deref() else {
             bail!(
@@ -359,7 +363,7 @@ fn run_self_check(
 
     if let Some(ref cmd_rel) = manifest.self_check.command {
         let (cmd_path, mut cmd_file) = manifest
-            .open_confined_file(bundle_dir, cmd_rel)
+            .open_confined_file(&canon_bundle_dir, cmd_rel)
             .context("resolving preflight self-check command")?;
         let expected_cmd_sha = manifest
             .self_check
@@ -387,28 +391,22 @@ fn run_self_check(
                 actual_cmd_sha
             );
         }
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::MetadataExt;
-            let opened_meta = cmd_file.metadata().with_context(|| {
-                format!("stat opened self-check command {}", cmd_path.display())
-            })?;
-            let path_meta = fs::symlink_metadata(&cmd_path)
-                .with_context(|| format!("lstat self-check command {}", cmd_path.display()))?;
-            if path_meta.file_type().is_symlink()
-                || opened_meta.dev() != path_meta.dev()
-                || opened_meta.ino() != path_meta.ino()
-            {
-                bail!(
-                    "self-check command {} changed on disk after SHA-256 verification",
-                    cmd_path.display()
-                );
-            }
-        }
-        let fallback_log = bundle_dir.join("self-check.log");
+        let fallback_log = canon_bundle_dir.join("self-check.log");
         let target_log = log_path.unwrap_or(&fallback_log);
-        run_captured(&cmd_path, &manifest.self_check.args, target_log)
+        // On Linux, execute the already-verified open file descriptor via /proc/self/fd/<fd> so
+        // path substitution after hashing is impossible. On Windows, open_confined_file opens
+        // cmd_file with FILE_SHARE_READ only, blocking write/rename/delete while held open here.
+        #[cfg(target_os = "linux")]
+        let exec_target = {
+            use std::os::fd::AsRawFd;
+            PathBuf::from(format!("/proc/self/fd/{}", cmd_file.as_raw_fd()))
+        };
+        #[cfg(not(target_os = "linux"))]
+        let exec_target = cmd_path.clone();
+
+        run_captured(&exec_target, &manifest.self_check.args, target_log)
             .with_context(|| format!("running preflight self-check {}", cmd_path.display()))?;
+        drop(cmd_file);
     }
     Ok(())
 }
@@ -427,4 +425,63 @@ fn check_available_memory(min_free_ram_mib: u64) -> Result<()> {
         );
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn self_check_rejects_symlinked_bundle_root_even_without_assets() {
+        let temp = tempfile::tempdir().unwrap();
+        let real_dir = temp.path().join("real_bundle");
+        fs::create_dir_all(&real_dir).unwrap();
+        let link_dir = temp.path().join("link_bundle");
+        std::os::unix::fs::symlink(&real_dir, &link_dir).unwrap();
+
+        let manifest = AppManifest::load(Path::new(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../apps/probe/app.toml"
+        )))
+        .unwrap();
+        assert!(run_self_check(&manifest, &real_dir, None).is_ok());
+        assert!(run_self_check(&manifest, &link_dir, None).is_err());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn self_check_executes_verified_binary_via_open_fd() {
+        let temp = tempfile::tempdir().unwrap();
+        let bundle = temp.path().join("bundle");
+        fs::create_dir_all(&bundle).unwrap();
+        let bin_copy = bundle.join("true_bin");
+        fs::copy("/bin/true", &bin_copy).unwrap();
+        let sha = pride_core::manifest::sha256_file(&bin_copy).unwrap();
+        let manifest_path = bundle.join("app.toml");
+        fs::write(
+            &manifest_path,
+            format!(
+                "id = \"test\"\n\
+                 version = \"0.1.0\"\n\
+                 runtime_tier = \"native-cli\"\n\
+                 [pride]\n\
+                 package_name = \"Test\"\n\
+                 install_dir = \"inlineTest\"\n\
+                 entrypoint = \"pride-launch.pl\"\n\
+                 work_dir_name = \"test-work\"\n\
+                 [inputs]\n\
+                 min_series = 1\n\
+                 max_series = 1\n\
+                 [self_check]\n\
+                 command = \"true_bin\"\n\
+                 command_sha256 = \"{sha}\"\n\
+                 min_free_ram_mib = 1\n"
+            ),
+        )
+        .unwrap();
+        let manifest = AppManifest::load(&manifest_path).unwrap();
+        let log_path = temp.path().join("sc.log");
+        run_self_check(&manifest, &bundle, Some(&log_path)).unwrap();
+    }
 }
