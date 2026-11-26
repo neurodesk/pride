@@ -654,10 +654,10 @@ fn open_read_locked(path: &Path) -> std::io::Result<File> {
         use std::os::windows::fs::OpenOptionsExt;
         // FILE_SHARE_READ (0x1) only: blocks concurrent write, rename, and delete while open.
         const FILE_SHARE_READ: u32 = 0x0000_0001;
-        return fs::OpenOptions::new()
+        fs::OpenOptions::new()
             .read(true)
             .share_mode(FILE_SHARE_READ)
-            .open(path);
+            .open(path)
     }
     #[cfg(not(windows))]
     {

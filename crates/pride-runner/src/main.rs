@@ -471,23 +471,51 @@ fn run_self_check(
     Ok(())
 }
 
+fn push_decoded_snippet(
+    text: &str,
+    max_chars: usize,
+    snippet: &mut String,
+    snippet_chars: &mut usize,
+    found_non_ws: &mut bool,
+) {
+    let slice = if *found_non_ws {
+        text
+    } else {
+        let trimmed_start = text.trim_start();
+        if trimmed_start.is_empty() {
+            return;
+        }
+        *found_non_ws = true;
+        trimmed_start
+    };
+    for ch in slice.chars() {
+        if *snippet_chars >= max_chars {
+            break;
+        }
+        snippet.push(ch);
+        *snippet_chars += 1;
+    }
+}
+
 fn enrich_private_log_error(
     err: pride_core::PrideError,
     private_log_path: &Path,
 ) -> pride_core::PrideError {
     use std::io::Read;
 
-    const MAX_INLINE_LOG_BYTES: usize = 4096;
+    const MAX_INLINE_LOG_CHARS: usize = 1024;
     const MAX_SCAN_LOG_BYTES: usize = 1024 * 1024;
 
     match err {
         pride_core::PrideError::ProcessFailed { program, detail } => {
-            let mut excerpt = Vec::new();
+            let mut snippet = String::new();
+            let mut snippet_chars = 0usize;
             if let Ok(mut file) = fs::File::open(private_log_path) {
                 let mut buf = [0_u8; 4096];
+                let mut pending = Vec::<u8>::new();
                 let mut total_read = 0usize;
                 let mut found_non_ws = false;
-                while total_read < MAX_SCAN_LOG_BYTES && excerpt.len() < MAX_INLINE_LOG_BYTES {
+                while total_read < MAX_SCAN_LOG_BYTES && snippet_chars < MAX_INLINE_LOG_CHARS {
                     let Ok(n) = file.read(&mut buf) else {
                         break;
                     };
@@ -495,26 +523,70 @@ fn enrich_private_log_error(
                         break;
                     }
                     total_read += n;
-                    let chunk = &buf[..n];
-                    let slice = if found_non_ws {
-                        chunk
-                    } else if let Some(pos) = chunk.iter().position(|b| !b.is_ascii_whitespace()) {
-                        found_non_ws = true;
-                        &chunk[pos..]
-                    } else {
-                        continue;
-                    };
-                    let remaining = MAX_INLINE_LOG_BYTES - excerpt.len();
-                    excerpt.extend_from_slice(&slice[..slice.len().min(remaining)]);
+                    pending.extend_from_slice(&buf[..n]);
+                    let mut consumed = 0usize;
+                    while consumed < pending.len() && snippet_chars < MAX_INLINE_LOG_CHARS {
+                        match std::str::from_utf8(&pending[consumed..]) {
+                            Ok(valid) => {
+                                push_decoded_snippet(
+                                    valid,
+                                    MAX_INLINE_LOG_CHARS,
+                                    &mut snippet,
+                                    &mut snippet_chars,
+                                    &mut found_non_ws,
+                                );
+                                consumed = pending.len();
+                            }
+                            Err(err) => {
+                                let valid_len = err.valid_up_to();
+                                if valid_len > 0 {
+                                    if let Ok(valid) = std::str::from_utf8(
+                                        &pending[consumed..consumed + valid_len],
+                                    ) {
+                                        push_decoded_snippet(
+                                            valid,
+                                            MAX_INLINE_LOG_CHARS,
+                                            &mut snippet,
+                                            &mut snippet_chars,
+                                            &mut found_non_ws,
+                                        );
+                                    }
+                                    consumed += valid_len;
+                                }
+                                if let Some(invalid_len) = err.error_len() {
+                                    push_decoded_snippet(
+                                        "\u{FFFD}",
+                                        MAX_INLINE_LOG_CHARS,
+                                        &mut snippet,
+                                        &mut snippet_chars,
+                                        &mut found_non_ws,
+                                    );
+                                    consumed += invalid_len;
+                                } else {
+                                    // Incomplete multi-byte UTF-8 sequence at chunk boundary.
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    pending.drain(..consumed);
+                }
+                if !pending.is_empty() && snippet_chars < MAX_INLINE_LOG_CHARS {
+                    let tail = String::from_utf8_lossy(&pending);
+                    push_decoded_snippet(
+                        &tail,
+                        MAX_INLINE_LOG_CHARS,
+                        &mut snippet,
+                        &mut snippet_chars,
+                        &mut found_non_ws,
+                    );
                 }
             }
-            let decoded = String::from_utf8_lossy(&excerpt);
-            let trimmed = decoded.trim();
+            let trimmed = snippet.trim();
             let full_detail = if trimmed.is_empty() {
                 detail
             } else {
-                let snippet: String = trimmed.chars().take(1024).collect();
-                format!("{detail}; output: {snippet}")
+                format!("{detail}; output: {trimmed}")
             };
             pride_core::PrideError::ProcessFailed {
                 program,
@@ -1101,10 +1173,10 @@ mod tests {
             1000
         ));
 
-        // Non-UTF-8 bytes AND >4096 leading whitespace bytes must still surface a diagnostic excerpt.
+        // Non-UTF-8 bytes AND >4096 leading ASCII or Unicode whitespace bytes must still surface a diagnostic excerpt.
         let log_temp = tempfile::tempdir().unwrap();
         let bad_utf8_log = log_temp.path().join("bad.log");
-        let mut padded = vec![b' '; 5000];
+        let mut padded = "\u{00A0}".repeat(2600).into_bytes(); // 5,200 bytes of UTF-8 NBSP
         padded.extend_from_slice(b"fatal error \xFF\xFE occurred\n");
         fs::write(&bad_utf8_log, padded).unwrap();
         let enriched = enrich_private_log_error(

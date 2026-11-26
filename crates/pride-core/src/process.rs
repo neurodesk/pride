@@ -13,12 +13,14 @@ mod win_no_reparse {
     use std::fs::File;
     use std::os::windows::ffi::OsStrExt;
     use std::os::windows::fs::MetadataExt;
-    use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle, RawHandle};
+    use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
     use std::path::{Component, Path, PathBuf, Prefix};
 
     use crate::{PrideError, Result};
 
     const OBJ_CASE_INSENSITIVE: u32 = 0x0000_0040;
+    const OBJ_DONT_REPARSE: u32 = 0x0000_1000;
+    const STATUS_INVALID_PARAMETER: i32 = 0xC000_000D_u32 as i32;
     const FILE_DIRECTORY_FILE: u32 = 0x0000_0001;
     const FILE_SYNCHRONOUS_IO_NONALERT: u32 = 0x0000_0020;
     const FILE_NON_DIRECTORY_FILE: u32 = 0x0000_0040;
@@ -75,24 +77,54 @@ mod win_no_reparse {
         ) -> i32;
     }
 
-    /// Open one NT object handle via `NtCreateFile` with `FILE_OPEN_REPARSE_POINT` relative to
-    /// `root_directory` (or absolute NT prefix when `root_directory` is null).
-    fn nt_create_single(
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn QueryDosDeviceW(device_name: *const u16, target_path: *mut u16, max_chars: u32) -> u32;
+    }
+
+    /// Query the underlying NT device target for a Windows drive letter (e.g. `"C:"`) so `subst`
+    /// drives (`\??\D:\subdir`) are rejected instead of bypassing per-component reparse checks.
+    fn query_dos_device_target(drive_letter: char, display_path: &Path) -> Result<String> {
+        let device: Vec<u16> = format!("{drive_letter}:\0").encode_utf16().collect();
+        let mut buf = vec![0_u16; 1024];
+        // SAFETY: `device` is NUL-terminated UTF-16 and `buf` has capacity `buf.len()` `u16`s.
+        let written =
+            unsafe { QueryDosDeviceW(device.as_ptr(), buf.as_mut_ptr(), buf.len() as u32) };
+        if written == 0 {
+            return Err(PrideError::Io {
+                action: "querying Windows drive device mapping for child log",
+                path: display_path.to_path_buf(),
+                source: std::io::Error::last_os_error(),
+            });
+        }
+        let len = (written as usize).min(buf.len());
+        let end = buf[..len].iter().position(|&c| c == 0).unwrap_or(len);
+        Ok(String::from_utf16_lossy(&buf[..end]))
+    }
+
+    struct NtOpenParams<'a> {
         root_directory: *mut c_void,
-        name_utf16: &[u16],
+        name_utf16: &'a [u16],
         desired_access: u32,
         create_disposition: u32,
         create_options: u32,
-        display_path: &Path,
+        dont_reparse: bool,
+        display_path: &'a Path,
         action: &'static str,
-    ) -> Result<File> {
-        let byte_len = name_utf16
+    }
+
+    /// Open one NT object handle via `NtCreateFile` with `FILE_OPEN_REPARSE_POINT` (and
+    /// `OBJ_DONT_REPARSE` when `params.dont_reparse` is true, falling back only if pre-1809
+    /// Windows returns `STATUS_INVALID_PARAMETER`).
+    fn nt_create_single(params: &NtOpenParams<'_>) -> Result<File> {
+        let byte_len = params
+            .name_utf16
             .len()
             .checked_mul(2)
             .and_then(|n| u16::try_from(n).ok())
             .ok_or_else(|| PrideError::Io {
-                action,
-                path: display_path.to_path_buf(),
+                action: params.action,
+                path: params.display_path.to_path_buf(),
                 source: std::io::Error::new(
                     std::io::ErrorKind::InvalidInput,
                     "Windows NT path component exceeds u16 UNICODE_STRING limit",
@@ -101,45 +133,57 @@ mod win_no_reparse {
         let unicode_name = UnicodeString {
             length: byte_len,
             maximum_length: byte_len,
-            buffer: name_utf16.as_ptr(),
+            buffer: params.name_utf16.as_ptr(),
         };
-        let obj_attrs = ObjectAttributes {
-            length: std::mem::size_of::<ObjectAttributes>() as u32,
-            root_directory,
-            object_name: &unicode_name,
-            attributes: OBJ_CASE_INSENSITIVE,
-            security_descriptor: std::ptr::null_mut(),
-            security_quality_of_service: std::ptr::null_mut(),
-        };
-        let mut io_status = IoStatusBlock {
-            status_or_pointer: 0,
-            information: 0,
-        };
-        let mut raw_handle: *mut c_void = std::ptr::null_mut();
+        let call_once = |attrs: u32| -> (i32, *mut c_void) {
+            let obj_attrs = ObjectAttributes {
+                length: std::mem::size_of::<ObjectAttributes>() as u32,
+                root_directory: params.root_directory,
+                object_name: &unicode_name,
+                attributes: attrs,
+                security_descriptor: std::ptr::null_mut(),
+                security_quality_of_service: std::ptr::null_mut(),
+            };
+            let mut io_status = IoStatusBlock {
+                status_or_pointer: 0,
+                information: 0,
+            };
+            let mut raw_handle: *mut c_void = std::ptr::null_mut();
 
-        // SAFETY: All pointers (`&mut raw_handle`, `&obj_attrs`, `&unicode_name`, `name_utf16`,
-        // `&mut io_status`) remain valid and aligned for the synchronous `NtCreateFile` syscall.
-        // On NT_SUCCESS (`status >= 0`), `raw_handle` is a newly created kernel handle that we
-        // immediately transfer into RAII `OwnedHandle` -> `File`.
-        let status = unsafe {
-            NtCreateFile(
-                &mut raw_handle,
-                desired_access,
-                &obj_attrs,
-                &mut io_status,
-                std::ptr::null(),
-                FILE_ATTRIBUTE_NORMAL,
-                FILE_SHARE_ALL,
-                create_disposition,
-                create_options,
-                std::ptr::null_mut(),
-                0,
-            )
+            // SAFETY: All pointers remain valid and aligned for the synchronous `NtCreateFile`
+            // syscall. On NT_SUCCESS (`status >= 0`), `raw_handle` is immediately wrapped in RAII
+            // `OwnedHandle` -> `File`.
+            let status = unsafe {
+                NtCreateFile(
+                    &mut raw_handle,
+                    params.desired_access,
+                    &obj_attrs,
+                    &mut io_status,
+                    std::ptr::null(),
+                    FILE_ATTRIBUTE_NORMAL,
+                    FILE_SHARE_ALL,
+                    params.create_disposition,
+                    params.create_options,
+                    std::ptr::null_mut(),
+                    0,
+                )
+            };
+            (status, raw_handle)
         };
+
+        let first_attrs = if params.dont_reparse {
+            OBJ_CASE_INSENSITIVE | OBJ_DONT_REPARSE
+        } else {
+            OBJ_CASE_INSENSITIVE
+        };
+        let (mut status, mut raw_handle) = call_once(first_attrs);
+        if params.dont_reparse && status == STATUS_INVALID_PARAMETER {
+            (status, raw_handle) = call_once(OBJ_CASE_INSENSITIVE);
+        }
         if status < 0 || raw_handle.is_null() {
             return Err(PrideError::Io {
-                action,
-                path: display_path.to_path_buf(),
+                action: params.action,
+                path: params.display_path.to_path_buf(),
                 source: std::io::Error::new(
                     std::io::ErrorKind::PermissionDenied,
                     format!("NtCreateFile failed with NTSTATUS 0x{:08X}", status as u32),
@@ -147,7 +191,7 @@ mod win_no_reparse {
             });
         }
         // SAFETY: `NtCreateFile` succeeded and returned an exclusive valid Windows kernel handle.
-        let owned = unsafe { OwnedHandle::from_raw_handle(raw_handle as RawHandle) };
+        let owned = unsafe { OwnedHandle::from_raw_handle(raw_handle) };
         Ok(File::from(owned))
     }
 
@@ -155,13 +199,36 @@ mod win_no_reparse {
         os.encode_wide().collect()
     }
 
-    /// Open `log_path` on Windows by walking every ancestor directory component one handle at a
-    /// time relative to the previously opened directory handle (`RootDirectory`) with
-    /// `FILE_OPEN_REPARSE_POINT`, verifying via `GetFileInformationByHandle` that NO ancestor or
-    /// leaf is a reparse point (symlink/junction/mount point), and only then truncating via
-    /// `set_len(0)`. This eliminates ancestor-junction and leaf-symlink TOCTOU races on both
-    /// creation and reopening.
+    /// Open `log_path` on Windows by validating the supplied leaf filename before normalizing,
+    /// rejecting substituted (`subst`) drive roots, opening the verified volume root handle, and
+    /// walking every ancestor directory component one live kernel handle at a time (`RootDirectory`
+    /// + `FILE_OPEN_REPARSE_POINT` + `OBJ_DONT_REPARSE`) before opening the leaf and truncating.
     pub fn open_log_no_reparse_windows(log_path: &Path) -> Result<File> {
+        // Validate that the caller-supplied path itself ends in a normal filename BEFORE any `..`
+        // normalization so paths like `dir\existing_file\..`, `dir\existing_file\.`, or
+        // `dir\existing_file\` can never truncate `existing_file`.
+        let raw_wide = encode_wide(log_path.as_os_str());
+        let ends_with_sep_or_dot = raw_wide
+            .last()
+            .is_some_and(|&c| c == u16::from(b'\\') || c == u16::from(b'/'))
+            || raw_wide.ends_with(&[u16::from(b'\\'), u16::from(b'.')])
+            || raw_wide.ends_with(&[u16::from(b'/'), u16::from(b'.')]);
+        if ends_with_sep_or_dot
+            || !matches!(
+                log_path.components().next_back(),
+                Some(Component::Normal(_))
+            )
+        {
+            return Err(PrideError::Io {
+                action: "validating child log filename",
+                path: log_path.to_path_buf(),
+                source: std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "child log path must end in a regular filename, not a directory or '..'",
+                ),
+            });
+        }
+
         let abs = if log_path.is_absolute() {
             log_path.to_path_buf()
         } else {
@@ -181,7 +248,35 @@ mod win_no_reparse {
                 Component::Prefix(prefix) => match prefix.kind() {
                     Prefix::Disk(drive) | Prefix::VerbatimDisk(drive) => {
                         let letter = char::from(drive);
-                        nt_root = Some(format!("\\??\\{letter}:\\"));
+                        let target = query_dos_device_target(letter, &abs)?;
+                        // Reject `subst` (`\??\...`) and directory-subtree DOS devices
+                        // (`\Device\HarddiskVolume3\subdir`), requiring a direct volume device
+                        // object (`\Device\<VolumeName>`) as the traversal anchor.
+                        let Some(device_name) = target.strip_prefix("\\Device\\") else {
+                            return Err(PrideError::Io {
+                                action: "refusing substituted drive root for child log",
+                                path: abs,
+                                source: std::io::Error::new(
+                                    std::io::ErrorKind::PermissionDenied,
+                                    format!(
+                                        "drive {letter}: resolves to non-device target '{target}'"
+                                    ),
+                                ),
+                            });
+                        };
+                        if device_name.is_empty() || device_name.contains('\\') {
+                            return Err(PrideError::Io {
+                                action: "refusing subtree-mapped drive root for child log",
+                                path: abs,
+                                source: std::io::Error::new(
+                                    std::io::ErrorKind::PermissionDenied,
+                                    format!(
+                                        "drive {letter}: resolves to subtree device target '{target}'"
+                                    ),
+                                ),
+                            });
+                        }
+                        nt_root = Some(format!("\\Device\\{device_name}\\"));
                     }
                     Prefix::UNC(server, share) | Prefix::VerbatimUNC(server, share) => {
                         nt_root = Some(format!(
@@ -240,29 +335,52 @@ mod win_no_reparse {
         };
 
         let root_wide: Vec<u16> = root_str.encode_utf16().collect();
-        let mut dir_handle = nt_create_single(
-            std::ptr::null_mut(),
-            &root_wide,
-            DIR_ACCESS,
-            FILE_OPEN,
-            FILE_DIRECTORY_FILE | FILE_OPEN_REPARSE_POINT | FILE_SYNCHRONOUS_IO_NONALERT,
-            &abs,
-            "opening Windows volume root for child log",
-        )?;
+        let root_dont_reparse = root_str.starts_with("\\Device\\");
+        let mut dir_handle = nt_create_single(&NtOpenParams {
+            root_directory: std::ptr::null_mut(),
+            name_utf16: &root_wide,
+            desired_access: DIR_ACCESS,
+            create_disposition: FILE_OPEN,
+            create_options: FILE_DIRECTORY_FILE
+                | FILE_OPEN_REPARSE_POINT
+                | FILE_SYNCHRONOUS_IO_NONALERT,
+            dont_reparse: root_dont_reparse,
+            display_path: &abs,
+            action: "opening Windows volume root for child log",
+        })?;
+        let root_meta = dir_handle.metadata().map_err(|source| PrideError::Io {
+            action: "verifying Windows volume root attributes",
+            path: abs.clone(),
+            source,
+        })?;
+        if (root_meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0 || !root_meta.is_dir()
+        {
+            return Err(PrideError::Io {
+                action: "refusing reparse point volume root for child log",
+                path: abs,
+                source: std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    "volume root is a reparse point or non-directory",
+                ),
+            });
+        }
 
         let mut walked = PathBuf::from(&root_str);
         for &segment in dir_parts {
             walked.push(segment);
             let seg_wide = encode_wide(segment);
-            let next_dir = nt_create_single(
-                dir_handle.as_raw_handle() as *mut c_void,
-                &seg_wide,
-                DIR_ACCESS,
-                FILE_OPEN,
-                FILE_DIRECTORY_FILE | FILE_OPEN_REPARSE_POINT | FILE_SYNCHRONOUS_IO_NONALERT,
-                &walked,
-                "traversing child log ancestor directory without reparse",
-            )?;
+            let next_dir = nt_create_single(&NtOpenParams {
+                root_directory: dir_handle.as_raw_handle(),
+                name_utf16: &seg_wide,
+                desired_access: DIR_ACCESS,
+                create_disposition: FILE_OPEN,
+                create_options: FILE_DIRECTORY_FILE
+                    | FILE_OPEN_REPARSE_POINT
+                    | FILE_SYNCHRONOUS_IO_NONALERT,
+                dont_reparse: true,
+                display_path: &walked,
+                action: "traversing child log ancestor directory without reparse",
+            })?;
             let meta = next_dir.metadata().map_err(|source| PrideError::Io {
                 action: "verifying child log ancestor handle attributes",
                 path: walked.clone(),
@@ -282,15 +400,18 @@ mod win_no_reparse {
         }
 
         let leaf_wide = encode_wide(leaf_name);
-        let file = nt_create_single(
-            dir_handle.as_raw_handle() as *mut c_void,
-            &leaf_wide,
-            LEAF_LOG_ACCESS,
-            FILE_OPEN_IF,
-            FILE_NON_DIRECTORY_FILE | FILE_OPEN_REPARSE_POINT | FILE_SYNCHRONOUS_IO_NONALERT,
-            &abs,
-            "opening child log relative to verified parent handle without reparse",
-        )?;
+        let file = nt_create_single(&NtOpenParams {
+            root_directory: dir_handle.as_raw_handle(),
+            name_utf16: &leaf_wide,
+            desired_access: LEAF_LOG_ACCESS,
+            create_disposition: FILE_OPEN_IF,
+            create_options: FILE_NON_DIRECTORY_FILE
+                | FILE_OPEN_REPARSE_POINT
+                | FILE_SYNCHRONOUS_IO_NONALERT,
+            dont_reparse: true,
+            display_path: &abs,
+            action: "opening child log relative to verified parent handle without reparse",
+        })?;
         let fstat = file.metadata().map_err(|source| PrideError::Io {
             action: "verifying opened child log handle attributes",
             path: abs.clone(),
@@ -468,6 +589,31 @@ mod tests {
         std::os::unix::fs::symlink(&victim, &symlink_log).unwrap();
 
         let err = run_captured("/bin/true", std::iter::empty::<&str>(), &symlink_log).unwrap_err();
+        assert!(matches!(err, PrideError::Io { .. }));
+        assert_eq!(fs::read_to_string(&victim).unwrap(), "keep-me-intact");
+    }
+}
+
+#[cfg(all(test, windows))]
+mod windows_tests {
+    use std::fs;
+
+    use super::*;
+
+    #[test]
+    fn windows_log_opener_creates_log_and_rejects_parent_dir_leaf() {
+        let temp = tempfile::tempdir().unwrap();
+        let ok_log = temp.path().join("child.log");
+        run_captured("cmd.exe", ["/C", "echo", "hello-pride"], &ok_log).unwrap();
+        assert!(fs::read_to_string(&ok_log).unwrap().contains("hello-pride"));
+
+        let victim = temp.path().join("existing.txt");
+        fs::write(&victim, "keep-me-intact").unwrap();
+        let dotdot_path = victim.join("..");
+        let err = open_log_no_symlink(&dotdot_path).unwrap_err();
+        assert!(matches!(err, PrideError::Io { .. }));
+        let dot_path = victim.join(".");
+        let err = open_log_no_symlink(&dot_path).unwrap_err();
         assert!(matches!(err, PrideError::Io { .. }));
         assert_eq!(fs::read_to_string(&victim).unwrap(), "keep-me-intact");
     }

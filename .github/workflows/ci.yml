@@ -34,6 +34,9 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - run: cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
       - run: cargo build --release --locked
       - run: cargo test --workspace --all-features --locked
       - name: Assemble, extract, and verify Phase 0 scanner probe bundle
