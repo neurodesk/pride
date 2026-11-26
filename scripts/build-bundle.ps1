@@ -14,11 +14,14 @@ param(
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
 
-function Assert-NoReparsePointInPath([string]$PathToCheck, [string]$Label) {
-    $FullPath = [IO.Path]::GetFullPath($PathToCheck)
+function Resolve-PSProviderPath([string]$RawPath) {
+    return $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($RawPath)
+}
+
+function Assert-NoReparsePointInPath([string]$FullPath, [string]$Label) {
     $Root = [IO.Path]::GetPathRoot($FullPath)
     if ([string]::IsNullOrEmpty($Root)) {
-        throw "Could not determine root for ${Label}: $PathToCheck"
+        throw "Could not determine root for ${Label}: $FullPath"
     }
     $Remainder = $FullPath.Substring($Root.Length)
     $Segments = @($Remainder -split '[\\/]' | Where-Object { -not [string]::IsNullOrEmpty($_) })
@@ -34,32 +37,39 @@ function Assert-NoReparsePointInPath([string]$PathToCheck, [string]$Label) {
     }
 }
 
-if (-not (Test-Path -LiteralPath $RunnerExe -PathType Leaf)) {
+# Resolve every path once against PowerShell's current filesystem location (never process CWD).
+$OutDirFull = Resolve-PSProviderPath $OutDir
+$RunnerExeFull = Resolve-PSProviderPath $RunnerExe
+$AppDirFull = Resolve-PSProviderPath (Join-Path 'apps' $App)
+$ManifestPathFull = Join-Path $AppDirFull 'app.toml'
+$PerlLaunchFull = Resolve-PSProviderPath (Join-Path 'perl' 'pride-launch.pl')
+$LicenseFull = Resolve-PSProviderPath 'LICENSE'
+$NoticesFull = Resolve-PSProviderPath 'THIRD_PARTY_NOTICES.txt'
+$ZipFull = if ($Zip) { Resolve-PSProviderPath $Zip } else { $null }
+$VcRuntimeDirFull = if ($VcRuntimeDir) { Resolve-PSProviderPath $VcRuntimeDir } else { $null }
+$VcRuntimeChecksumsFull = if ($VcRuntimeChecksums) { Resolve-PSProviderPath $VcRuntimeChecksums } else { $null }
+
+if (-not (Test-Path -LiteralPath $RunnerExeFull -PathType Leaf)) {
     throw "Runner executable not found: $RunnerExe (run: cargo build --release --locked)"
 }
-
-$AppDir = Join-Path 'apps' $App
-$ManifestPath = Join-Path $AppDir 'app.toml'
-if (-not (Test-Path -LiteralPath $ManifestPath -PathType Leaf)) {
-    throw "App manifest not found: $ManifestPath"
+if (-not (Test-Path -LiteralPath $ManifestPathFull -PathType Leaf)) {
+    throw "App manifest not found: $ManifestPathFull"
 }
-
-$XmlFiles = @(Get-ChildItem -LiteralPath $AppDir -Filter '*.xml')
+$XmlFiles = @(Get-ChildItem -LiteralPath $AppDirFull -Filter '*.xml')
 if ($XmlFiles.Count -ne 1) {
-    throw "Expected exactly one PRIDE XML file in $AppDir; found $($XmlFiles.Count)"
+    throw "Expected exactly one PRIDE XML file in $AppDirFull; found $($XmlFiles.Count)"
+}
+if (-not (Test-Path -LiteralPath $NoticesFull -PathType Leaf)) {
+    throw "Required third-party notices file not found: $NoticesFull"
 }
 
-if (-not (Test-Path -LiteralPath 'THIRD_PARTY_NOTICES.txt' -PathType Leaf)) {
-    throw "Required third-party notices file not found: THIRD_PARTY_NOTICES.txt"
-}
-
-if ((Test-Path -LiteralPath $OutDir) -and -not $Force) {
-    $Existing = @(Get-ChildItem -LiteralPath $OutDir -Force)
+if ((Test-Path -LiteralPath $OutDirFull) -and -not $Force) {
+    $Existing = @(Get-ChildItem -LiteralPath $OutDirFull -Force)
     if ($Existing.Count -gt 0) {
         throw "Output directory '$OutDir' is not empty; pass -Force to replace it"
     }
 }
-if ($Zip -and (Test-Path -LiteralPath $Zip) -and -not $Force) {
+if ($ZipFull -and (Test-Path -LiteralPath $ZipFull) -and -not $Force) {
     throw "Zip archive '$Zip' already exists; pass -Force to overwrite it"
 }
 
@@ -74,27 +84,27 @@ $VcNoticeName = 'VC_REDIST_NOTICE.txt'
 $ExpectedVcFiles = @($VcDlls + $VcNoticeName)
 $PinnedVcHashes = @{}
 
-if ($VcRuntimeChecksums -and [string]::IsNullOrWhiteSpace($VcRuntimeDir)) {
+if ($VcRuntimeChecksumsFull -and [string]::IsNullOrWhiteSpace($VcRuntimeDirFull)) {
     throw "-VcRuntimeChecksums requires -VcRuntimeDir"
 }
 
-if ($VcRuntimeDir) {
-    if ([string]::IsNullOrWhiteSpace($VcRuntimeChecksums)) {
+if ($VcRuntimeDirFull) {
+    if ([string]::IsNullOrWhiteSpace($VcRuntimeChecksumsFull)) {
         throw "-VcRuntimeChecksums (pinned SHA-256 manifest covering all 8 VC++ runtime DLLs and VC_REDIST_NOTICE.txt) is required when -VcRuntimeDir is set"
     }
-    if (-not (Test-Path -LiteralPath $VcRuntimeDir -PathType Container)) {
+    if (-not (Test-Path -LiteralPath $VcRuntimeDirFull -PathType Container)) {
         throw "VC++ runtime directory not found: $VcRuntimeDir"
     }
-    if (-not (Test-Path -LiteralPath $VcRuntimeChecksums -PathType Leaf)) {
+    if (-not (Test-Path -LiteralPath $VcRuntimeChecksumsFull -PathType Leaf)) {
         throw "VC++ runtime checksum manifest not found: $VcRuntimeChecksums"
     }
-    Assert-NoReparsePointInPath $VcRuntimeDir 'VC++ runtime directory'
-    Assert-NoReparsePointInPath $VcRuntimeChecksums 'VC++ runtime checksum manifest'
+    Assert-NoReparsePointInPath $VcRuntimeDirFull 'VC++ runtime directory'
+    Assert-NoReparsePointInPath $VcRuntimeChecksumsFull 'VC++ runtime checksum manifest'
 
     $ExpectedSet = @{}
     foreach ($Name in $ExpectedVcFiles) { $ExpectedSet[$Name.ToLowerInvariant()] = $Name }
 
-    foreach ($Line in Get-Content -LiteralPath $VcRuntimeChecksums) {
+    foreach ($Line in Get-Content -LiteralPath $VcRuntimeChecksumsFull) {
         $Trimmed = $Line.Trim()
         if ([string]::IsNullOrWhiteSpace($Trimmed) -or $Trimmed.StartsWith('#')) { continue }
         if ($Trimmed -notmatch '^([0-9A-Fa-f]{64})  ([A-Za-z0-9_.-]+)$') {
@@ -117,7 +127,7 @@ if ($VcRuntimeDir) {
         }
     }
     foreach ($FileName in $ExpectedVcFiles) {
-        $SrcPath = Join-Path $VcRuntimeDir $FileName
+        $SrcPath = Join-Path $VcRuntimeDirFull $FileName
         if (-not (Test-Path -LiteralPath $SrcPath -PathType Leaf)) {
             throw "Required VC++ runtime file not found: $SrcPath"
         }
@@ -125,39 +135,41 @@ if ($VcRuntimeDir) {
     }
 }
 
-& $RunnerExe validate-manifest --manifest $ManifestPath
-if ($LASTEXITCODE -ne 0) { throw "Manifest validation failed for $ManifestPath" }
-& $RunnerExe check-xml --manifest $ManifestPath --xml $XmlFiles[0].FullName
-if ($LASTEXITCODE -ne 0) { throw "PRIDE XML is out of sync with $ManifestPath" }
+& $RunnerExeFull validate-manifest --manifest $ManifestPathFull
+if ($LASTEXITCODE -ne 0) { throw "Manifest validation failed for $ManifestPathFull" }
+& $RunnerExeFull check-xml --manifest $ManifestPathFull --xml $XmlFiles[0].FullName
+if ($LASTEXITCODE -ne 0) { throw "PRIDE XML is out of sync with $ManifestPathFull" }
 
-$InstallDirMatch = Select-String -LiteralPath $ManifestPath -Pattern '^\s*install_dir\s*=\s*"([^"]+)"' | Select-Object -First 1
-if (-not $InstallDirMatch) { throw "Could not find install_dir in $ManifestPath" }
+$InstallDirMatch = Select-String -LiteralPath $ManifestPathFull -Pattern '^\s*install_dir\s*=\s*"([^"]+)"' | Select-Object -First 1
+if (-not $InstallDirMatch) { throw "Could not find install_dir in $ManifestPathFull" }
 $InstallDirName = $InstallDirMatch.Matches[0].Groups[1].Value
 
-# Build and verify everything inside a private staging directory before touching $OutDir.
-$OutDirFull = [IO.Path]::GetFullPath($OutDir)
+# Build and verify everything inside a private staging directory before touching $OutDirFull.
 $OutParent = Split-Path -Parent $OutDirFull
-if ([string]::IsNullOrEmpty($OutParent)) { $OutParent = (Get-Location).Path }
+if ([string]::IsNullOrEmpty($OutParent)) { $OutParent = Resolve-PSProviderPath '.' }
+Assert-NoReparsePointInPath $OutParent 'output parent directory'
+Assert-NoReparsePointInPath $OutDirFull 'output directory'
 New-Item -ItemType Directory -Force $OutParent | Out-Null
 $StageDir = Join-Path $OutParent ('.stage-' + [Guid]::NewGuid().ToString('N'))
+$BackupDir = Join-Path $OutParent ('.backup-' + [Guid]::NewGuid().ToString('N'))
 
 try {
     $PackageDir = Join-Path $StageDir $InstallDirName
     $ConfigDir  = Join-Path $StageDir 'packageconfiguration'
     New-Item -ItemType Directory -Force $PackageDir, $ConfigDir | Out-Null
 
-    Copy-Item -LiteralPath (Join-Path 'perl' 'pride-launch.pl') -Destination $PackageDir
-    Copy-Item -LiteralPath $ManifestPath -Destination (Join-Path $PackageDir 'app.toml')
-    Copy-Item -LiteralPath $RunnerExe -Destination (Join-Path $PackageDir 'pride-runner.exe')
-    Copy-Item -LiteralPath 'LICENSE' -Destination (Join-Path $PackageDir 'neurodesk-pride.LICENSE')
-    Copy-Item -LiteralPath 'THIRD_PARTY_NOTICES.txt' -Destination (Join-Path $PackageDir 'THIRD_PARTY_NOTICES.txt')
+    Copy-Item -LiteralPath $PerlLaunchFull -Destination $PackageDir
+    Copy-Item -LiteralPath $ManifestPathFull -Destination (Join-Path $PackageDir 'app.toml')
+    Copy-Item -LiteralPath $RunnerExeFull -Destination (Join-Path $PackageDir 'pride-runner.exe')
+    Copy-Item -LiteralPath $LicenseFull -Destination (Join-Path $PackageDir 'neurodesk-pride.LICENSE')
+    Copy-Item -LiteralPath $NoticesFull -Destination (Join-Path $PackageDir 'THIRD_PARTY_NOTICES.txt')
     Copy-Item -LiteralPath $XmlFiles[0].FullName -Destination $ConfigDir
 
-    if ($VcRuntimeDir) {
+    if ($VcRuntimeDirFull) {
         # Copy first, then verify the staged bytes (size, version, and SHA-256) against the
         # pinned checksums so a concurrent modification in $VcRuntimeDir cannot enter the bundle.
         foreach ($FileName in $ExpectedVcFiles) {
-            $SrcPath = Join-Path $VcRuntimeDir $FileName
+            $SrcPath = Join-Path $VcRuntimeDirFull $FileName
             $DstPath = Join-Path $PackageDir $FileName
             Copy-Item -LiteralPath $SrcPath -Destination $DstPath
             $StagedItem = Get-Item -LiteralPath $DstPath -Force
@@ -188,30 +200,78 @@ try {
     $Commit = (git rev-parse HEAD 2>$null)
     $Root = (Resolve-Path -LiteralPath $StageDir).Path
     $RootWithSep = $Root.TrimEnd('\', '/') + [IO.Path]::DirectorySeparatorChar
+    $PackageDirResolved = (Resolve-Path -LiteralPath $PackageDir).Path
+
+    $AllStagedItems = @(Get-ChildItem -LiteralPath $Root -Recurse -Force)
+    foreach ($Item in $AllStagedItems) {
+        if (($Item.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0) {
+            throw "Symbolic link or junction refused inside staged bundle: $($Item.FullName)"
+        }
+    }
+
+    $SeenVcHashes = @{}
     $Lines = @(
         "Neurodesk PRIDE bundle: $App"
         "Commit: $Commit"
         ''
         'SHA-256  path'
     )
-    $Lines += Get-ChildItem -LiteralPath $Root -Recurse -File -Force |
+    $Lines += $AllStagedItems |
+        Where-Object { -not $_.PSIsContainer } |
         Sort-Object FullName |
         ForEach-Object {
             $FileHash = (Get-FileHash -LiteralPath $_.FullName -Algorithm SHA256).Hash.ToUpperInvariant()
-            if ($VcRuntimeDir -and $_.DirectoryName -ieq $PackageDir) {
+            if ($VcRuntimeDirFull -and $_.DirectoryName -ieq $PackageDirResolved) {
                 $Key = $_.Name.ToLowerInvariant()
-                if ($PinnedVcHashes.ContainsKey($Key) -and $FileHash -ne $PinnedVcHashes[$Key]) {
-                    throw "Staged VC++ runtime file $($_.Name) changed after verification"
+                if ($PinnedVcHashes.ContainsKey($Key)) {
+                    if ($_.Name -ieq $VcNoticeName -and $_.Length -eq 0) {
+                        throw "Staged VC++ redistributable notice file became empty before publication"
+                    }
+                    if ($FileHash -ne $PinnedVcHashes[$Key]) {
+                        throw "Staged VC++ runtime file $($_.Name) changed after verification"
+                    }
+                    $SeenVcHashes[$Key] = $FileHash
                 }
             }
             '{0}  {1}' -f $FileHash, $_.FullName.Substring($RootWithSep.Length)
         }
+
+    if ($VcRuntimeDirFull) {
+        foreach ($Name in $ExpectedVcFiles) {
+            $Key = $Name.ToLowerInvariant()
+            if (-not $SeenVcHashes.ContainsKey($Key)) {
+                throw "Pinned VC++ runtime file '$Name' is missing from staged bundle before publication"
+            }
+        }
+    }
+
     Set-Content -LiteralPath (Join-Path $StageDir 'BUNDLE-MANIFEST.txt') -Value $Lines -Encoding UTF8
 
+    # Publish atomically with rollback: enforce overwrite authorization at publication time and
+    # preserve any existing output directory if replacing it fails.
+    $BackedUp = $false
     if (Test-Path -LiteralPath $OutDirFull) {
-        Remove-Item -LiteralPath $OutDirFull -Recurse -Force
+        if (-not $Force) {
+            $ExistingAtPublish = @(Get-ChildItem -LiteralPath $OutDirFull -Force)
+            if ($ExistingAtPublish.Count -gt 0) {
+                throw "Output directory '$OutDir' is not empty; pass -Force to replace it"
+            }
+        }
+        Move-Item -LiteralPath $OutDirFull -Destination $BackupDir
+        $BackedUp = $true
     }
-    Move-Item -LiteralPath $StageDir -Destination $OutDirFull
+    try {
+        Move-Item -LiteralPath $StageDir -Destination $OutDirFull
+    }
+    catch {
+        if ($BackedUp -and (Test-Path -LiteralPath $BackupDir) -and -not (Test-Path -LiteralPath $OutDirFull)) {
+            Move-Item -LiteralPath $BackupDir -Destination $OutDirFull
+        }
+        throw
+    }
+    if ($BackedUp -and (Test-Path -LiteralPath $BackupDir)) {
+        Remove-Item -LiteralPath $BackupDir -Recurse -Force
+    }
 }
 finally {
     if (Test-Path -LiteralPath $StageDir) {
@@ -219,11 +279,14 @@ finally {
     }
 }
 
-if ($Zip) {
-    if (Test-Path -LiteralPath $Zip) {
-        Remove-Item -LiteralPath $Zip -Force
+if ($ZipFull) {
+    if (Test-Path -LiteralPath $ZipFull) {
+        if (-not $Force) {
+            throw "Zip archive '$Zip' already exists; pass -Force to overwrite it"
+        }
+        Remove-Item -LiteralPath $ZipFull -Force
     }
     $ZipInputs = @(Get-ChildItem -LiteralPath $OutDirFull -Force | ForEach-Object { $_.FullName })
-    Compress-Archive -LiteralPath $ZipInputs -DestinationPath $Zip
+    Compress-Archive -LiteralPath $ZipInputs -DestinationPath $ZipFull
 }
 Write-Host "Bundle written to $OutDir"

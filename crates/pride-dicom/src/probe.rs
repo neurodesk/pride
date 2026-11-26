@@ -3814,7 +3814,8 @@ mod tests {
             .write_to_file(bad_meta_dir.path().join("rle_eot_nonzero_tail_71.dcm"))
             .unwrap();
         }
-        // Classic MR missing Type 1 BitsStored/HighBit/PixelRepresentation/PhotometricInterpretation.
+        // Classic MR missing ONLY Type 1 BitsStored (HighBit, PixelRepresentation, and
+        // PhotometricInterpretation are all present and valid).
         {
             let mut obj = InMemDicomObject::new_empty();
             obj.put_element(DataElement::new(
@@ -3838,6 +3839,11 @@ mod tests {
                 PrimitiveValue::from(1_u16),
             ));
             obj.put_element(DataElement::new(
+                tags::PHOTOMETRIC_INTERPRETATION,
+                VR::CS,
+                "MONOCHROME2",
+            ));
+            obj.put_element(DataElement::new(
                 tags::ROWS,
                 VR::US,
                 PrimitiveValue::from(2_u16),
@@ -3851,6 +3857,16 @@ mod tests {
                 tags::BITS_ALLOCATED,
                 VR::US,
                 PrimitiveValue::from(16_u16),
+            ));
+            obj.put_element(DataElement::new(
+                tags::HIGH_BIT,
+                VR::US,
+                PrimitiveValue::from(15_u16),
+            ));
+            obj.put_element(DataElement::new(
+                tags::PIXEL_REPRESENTATION,
+                VR::US,
+                PrimitiveValue::from(0_u16),
             ));
             obj.put_element(DataElement::new(
                 tags::PIXEL_DATA,
@@ -3867,7 +3883,8 @@ mod tests {
             .write_to_file(bad_meta_dir.path().join("classic_missing_bits_stored.dcm"))
             .unwrap();
         }
-        // Enhanced MR missing Type 1 BitsStored/HighBit/PixelRepresentation/PhotometricInterpretation.
+        // Enhanced MR missing ONLY Type 1 BitsStored (HighBit, PixelRepresentation, and
+        // PhotometricInterpretation are all present and valid).
         {
             let mut obj = InMemDicomObject::new_empty();
             obj.put_element(DataElement::new(
@@ -3891,6 +3908,11 @@ mod tests {
                 PrimitiveValue::from(1_u16),
             ));
             obj.put_element(DataElement::new(
+                tags::PHOTOMETRIC_INTERPRETATION,
+                VR::CS,
+                "MONOCHROME2",
+            ));
+            obj.put_element(DataElement::new(
                 tags::ROWS,
                 VR::US,
                 PrimitiveValue::from(2_u16),
@@ -3904,6 +3926,16 @@ mod tests {
                 tags::BITS_ALLOCATED,
                 VR::US,
                 PrimitiveValue::from(16_u16),
+            ));
+            obj.put_element(DataElement::new(
+                tags::HIGH_BIT,
+                VR::US,
+                PrimitiveValue::from(15_u16),
+            ));
+            obj.put_element(DataElement::new(
+                tags::PIXEL_REPRESENTATION,
+                VR::US,
+                PrimitiveValue::from(0_u16),
             ));
             obj.put_element(DataElement::new(tags::NUMBER_OF_FRAMES, VR::IS, "1"));
             obj.put_element(DataElement::new(

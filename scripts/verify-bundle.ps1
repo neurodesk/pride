@@ -111,7 +111,14 @@ $VcRuntimeDllNames = @(
     'vcruntime140.dll', 'vcruntime140_1.dll', 'concrt140.dll'
 )
 $BundledVcDlls = @($ActualFiles | Where-Object { $VcRuntimeDllNames -contains $_.Name.ToLowerInvariant() })
-if ($BundledVcDlls.Count -gt 0) {
+$BundledVcNotice = @($ActualFiles | Where-Object { $_.Name -ieq 'VC_REDIST_NOTICE.txt' })
+if ($BundledVcDlls.Count -gt 0 -or $BundledVcNotice.Count -gt 0) {
+    foreach ($RequiredDll in $VcRuntimeDllNames) {
+        $MatchedDll = @($ActualFiles | Where-Object { $_.Name -ieq $RequiredDll -and $_.Length -gt 0 })
+        if ($MatchedDll.Count -eq 0) {
+            throw "Incomplete Visual C++ runtime bundle: missing or empty $RequiredDll"
+        }
+    }
     $VcNotice = @($ActualFiles | Where-Object { $_.Name -ieq 'VC_REDIST_NOTICE.txt' -and $_.Length -gt 0 })
     if ($VcNotice.Count -eq 0) {
         throw "Bundled Visual C++ runtime DLLs require non-empty VC_REDIST_NOTICE.txt"
