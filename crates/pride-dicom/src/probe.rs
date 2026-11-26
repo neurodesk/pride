@@ -368,6 +368,26 @@ mod tests {
             VR::US,
             PrimitiveValue::from(16_u16),
         ));
+        obj.put_element(DataElement::new(
+            tags::BITS_STORED,
+            VR::US,
+            PrimitiveValue::from(16_u16),
+        ));
+        obj.put_element(DataElement::new(
+            tags::HIGH_BIT,
+            VR::US,
+            PrimitiveValue::from(15_u16),
+        ));
+        obj.put_element(DataElement::new(
+            tags::PIXEL_REPRESENTATION,
+            VR::US,
+            PrimitiveValue::from(0_u16),
+        ));
+        obj.put_element(DataElement::new(
+            tags::PHOTOMETRIC_INTERPRETATION,
+            VR::CS,
+            "MONOCHROME2",
+        ));
         obj.put_element(DataElement::new(tags::NUMBER_OF_FRAMES, VR::IS, "2"));
         obj.put_element(DataElement::new(
             tags::SHARED_FUNCTIONAL_GROUPS_SEQUENCE,
@@ -471,6 +491,26 @@ mod tests {
                 tags::BITS_ALLOCATED,
                 VR::US,
                 PrimitiveValue::from(16_u16),
+            ));
+            obj.put_element(DataElement::new(
+                tags::BITS_STORED,
+                VR::US,
+                PrimitiveValue::from(16_u16),
+            ));
+            obj.put_element(DataElement::new(
+                tags::HIGH_BIT,
+                VR::US,
+                PrimitiveValue::from(15_u16),
+            ));
+            obj.put_element(DataElement::new(
+                tags::PIXEL_REPRESENTATION,
+                VR::US,
+                PrimitiveValue::from(0_u16),
+            ));
+            obj.put_element(DataElement::new(
+                tags::PHOTOMETRIC_INTERPRETATION,
+                VR::CS,
+                "MONOCHROME2",
             ));
             obj.put_element(DataElement::new(
                 tags::PIXEL_DATA,
@@ -631,6 +671,26 @@ mod tests {
             VR::US,
             PrimitiveValue::from(16_u16),
         ));
+        base.put_element(DataElement::new(
+            tags::BITS_STORED,
+            VR::US,
+            PrimitiveValue::from(16_u16),
+        ));
+        base.put_element(DataElement::new(
+            tags::HIGH_BIT,
+            VR::US,
+            PrimitiveValue::from(15_u16),
+        ));
+        base.put_element(DataElement::new(
+            tags::PIXEL_REPRESENTATION,
+            VR::US,
+            PrimitiveValue::from(0_u16),
+        ));
+        base.put_element(DataElement::new(
+            tags::PHOTOMETRIC_INTERPRETATION,
+            VR::CS,
+            "MONOCHROME2",
+        ));
         base.put_element(DataElement::new(tags::NUMBER_OF_FRAMES, VR::IS, "1"));
         base.put_element(DataElement::new(
             tags::SHARED_FUNCTIONAL_GROUPS_SEQUENCE,
@@ -715,6 +775,26 @@ mod tests {
             VR::US,
             PrimitiveValue::from(16_u16),
         ));
+        bad_emr.put_element(DataElement::new(
+            tags::BITS_STORED,
+            VR::US,
+            PrimitiveValue::from(16_u16),
+        ));
+        bad_emr.put_element(DataElement::new(
+            tags::HIGH_BIT,
+            VR::US,
+            PrimitiveValue::from(15_u16),
+        ));
+        bad_emr.put_element(DataElement::new(
+            tags::PIXEL_REPRESENTATION,
+            VR::US,
+            PrimitiveValue::from(0_u16),
+        ));
+        bad_emr.put_element(DataElement::new(
+            tags::PHOTOMETRIC_INTERPRETATION,
+            VR::CS,
+            "MONOCHROME2",
+        ));
         bad_emr.put_element(DataElement::new(tags::NUMBER_OF_FRAMES, VR::IS, "1"));
         bad_emr.put_element(DataElement::new(
             tags::SHARED_FUNCTIONAL_GROUPS_SEQUENCE,
@@ -794,6 +874,26 @@ mod tests {
                 PrimitiveValue::from(16_u16),
             ));
             obj.put_element(DataElement::new(
+                tags::BITS_STORED,
+                VR::US,
+                PrimitiveValue::from(16_u16),
+            ));
+            obj.put_element(DataElement::new(
+                tags::HIGH_BIT,
+                VR::US,
+                PrimitiveValue::from(15_u16),
+            ));
+            obj.put_element(DataElement::new(
+                tags::PIXEL_REPRESENTATION,
+                VR::US,
+                PrimitiveValue::from(0_u16),
+            ));
+            obj.put_element(DataElement::new(
+                tags::PHOTOMETRIC_INTERPRETATION,
+                VR::CS,
+                "MONOCHROME2",
+            ));
+            obj.put_element(DataElement::new(
                 tags::PIXEL_DATA,
                 VR::OW,
                 PrimitiveValue::U16(vec![1_u16].into()),
@@ -861,6 +961,26 @@ mod tests {
                     tags::BITS_ALLOCATED,
                     VR::US,
                     PrimitiveValue::from(bits_alloc),
+                ));
+                obj.put_element(DataElement::new(
+                    tags::BITS_STORED,
+                    VR::US,
+                    PrimitiveValue::from(bits_alloc),
+                ));
+                obj.put_element(DataElement::new(
+                    tags::HIGH_BIT,
+                    VR::US,
+                    PrimitiveValue::from(bits_alloc.saturating_sub(1)),
+                ));
+                obj.put_element(DataElement::new(
+                    tags::PIXEL_REPRESENTATION,
+                    VR::US,
+                    PrimitiveValue::from(0_u16),
+                ));
+                obj.put_element(DataElement::new(
+                    tags::PHOTOMETRIC_INTERPRETATION,
+                    VR::CS,
+                    "MONOCHROME2",
                 ));
             }
             obj.put_element(pixel_elem);
@@ -1031,6 +1151,26 @@ mod tests {
                 PrimitiveValue::from(16_u16),
             ));
             obj.put_element(DataElement::new(
+                tags::BITS_STORED,
+                VR::US,
+                PrimitiveValue::from(16_u16),
+            ));
+            obj.put_element(DataElement::new(
+                tags::HIGH_BIT,
+                VR::US,
+                PrimitiveValue::from(15_u16),
+            ));
+            obj.put_element(DataElement::new(
+                tags::PIXEL_REPRESENTATION,
+                VR::US,
+                PrimitiveValue::from(0_u16),
+            ));
+            obj.put_element(DataElement::new(
+                tags::PHOTOMETRIC_INTERPRETATION,
+                VR::CS,
+                "MONOCHROME2",
+            ));
+            obj.put_element(DataElement::new(
                 tags::PIXEL_DATA,
                 VR::OW,
                 PrimitiveValue::U16(vec![1_u16; 4].into()),
@@ -1132,6 +1272,26 @@ mod tests {
                 PrimitiveValue::from(16_u16),
             ));
             obj.put_element(DataElement::new(
+                tags::BITS_STORED,
+                VR::US,
+                PrimitiveValue::from(16_u16),
+            ));
+            obj.put_element(DataElement::new(
+                tags::HIGH_BIT,
+                VR::US,
+                PrimitiveValue::from(15_u16),
+            ));
+            obj.put_element(DataElement::new(
+                tags::PIXEL_REPRESENTATION,
+                VR::US,
+                PrimitiveValue::from(0_u16),
+            ));
+            obj.put_element(DataElement::new(
+                tags::PHOTOMETRIC_INTERPRETATION,
+                VR::CS,
+                "MONOCHROME2",
+            ));
+            obj.put_element(DataElement::new(
                 tags::PIXEL_DATA,
                 VR::OW,
                 PrimitiveValue::U16(vec![1_u16; 8].into()),
@@ -1199,6 +1359,26 @@ mod tests {
                 tags::BITS_ALLOCATED,
                 VR::US,
                 PrimitiveValue::from(16_u16),
+            ));
+            obj.put_element(DataElement::new(
+                tags::BITS_STORED,
+                VR::US,
+                PrimitiveValue::from(16_u16),
+            ));
+            obj.put_element(DataElement::new(
+                tags::HIGH_BIT,
+                VR::US,
+                PrimitiveValue::from(15_u16),
+            ));
+            obj.put_element(DataElement::new(
+                tags::PIXEL_REPRESENTATION,
+                VR::US,
+                PrimitiveValue::from(0_u16),
+            ));
+            obj.put_element(DataElement::new(
+                tags::PHOTOMETRIC_INTERPRETATION,
+                VR::CS,
+                "MONOCHROME2",
             ));
             obj.put_element(DataElement::new(tags::NUMBER_OF_FRAMES, VR::IS, "2"));
             obj.put_element(DataElement::new(
@@ -1268,6 +1448,26 @@ mod tests {
                 PrimitiveValue::from(16_u16),
             ));
             obj.put_element(DataElement::new(
+                tags::BITS_STORED,
+                VR::US,
+                PrimitiveValue::from(16_u16),
+            ));
+            obj.put_element(DataElement::new(
+                tags::HIGH_BIT,
+                VR::US,
+                PrimitiveValue::from(15_u16),
+            ));
+            obj.put_element(DataElement::new(
+                tags::PIXEL_REPRESENTATION,
+                VR::US,
+                PrimitiveValue::from(0_u16),
+            ));
+            obj.put_element(DataElement::new(
+                tags::PHOTOMETRIC_INTERPRETATION,
+                VR::CS,
+                "MONOCHROME2",
+            ));
+            obj.put_element(DataElement::new(
                 tags::PIXEL_DATA,
                 VR::OW,
                 PrimitiveValue::U16(vec![1_u16; 4].into()),
@@ -1321,6 +1521,26 @@ mod tests {
                 tags::BITS_ALLOCATED,
                 VR::US,
                 PrimitiveValue::from(16_u16),
+            ));
+            obj.put_element(DataElement::new(
+                tags::BITS_STORED,
+                VR::US,
+                PrimitiveValue::from(16_u16),
+            ));
+            obj.put_element(DataElement::new(
+                tags::HIGH_BIT,
+                VR::US,
+                PrimitiveValue::from(15_u16),
+            ));
+            obj.put_element(DataElement::new(
+                tags::PIXEL_REPRESENTATION,
+                VR::US,
+                PrimitiveValue::from(0_u16),
+            ));
+            obj.put_element(DataElement::new(
+                tags::PHOTOMETRIC_INTERPRETATION,
+                VR::CS,
+                "MONOCHROME2",
             ));
             obj.put_element(DataElement::new(tags::NUMBER_OF_FRAMES, VR::IS, "2"));
             obj.put_element(DataElement::new(
@@ -1392,6 +1612,26 @@ mod tests {
                 VR::US,
                 PrimitiveValue::from(16_u16),
             ));
+            obj.put_element(DataElement::new(
+                tags::BITS_STORED,
+                VR::US,
+                PrimitiveValue::from(16_u16),
+            ));
+            obj.put_element(DataElement::new(
+                tags::HIGH_BIT,
+                VR::US,
+                PrimitiveValue::from(15_u16),
+            ));
+            obj.put_element(DataElement::new(
+                tags::PIXEL_REPRESENTATION,
+                VR::US,
+                PrimitiveValue::from(0_u16),
+            ));
+            obj.put_element(DataElement::new(
+                tags::PHOTOMETRIC_INTERPRETATION,
+                VR::CS,
+                "MONOCHROME2",
+            ));
             obj.put_element(DataElement::new(tags::NUMBER_OF_FRAMES, VR::IS, "2"));
             obj.put_element(DataElement::new(
                 tags::PIXEL_DATA,
@@ -1443,6 +1683,26 @@ mod tests {
                 PrimitiveValue::from(16_u16),
             ));
             obj.put_element(DataElement::new(
+                tags::BITS_STORED,
+                VR::US,
+                PrimitiveValue::from(16_u16),
+            ));
+            obj.put_element(DataElement::new(
+                tags::HIGH_BIT,
+                VR::US,
+                PrimitiveValue::from(15_u16),
+            ));
+            obj.put_element(DataElement::new(
+                tags::PIXEL_REPRESENTATION,
+                VR::US,
+                PrimitiveValue::from(0_u16),
+            ));
+            obj.put_element(DataElement::new(
+                tags::PHOTOMETRIC_INTERPRETATION,
+                VR::CS,
+                "MONOCHROME2",
+            ));
+            obj.put_element(DataElement::new(
                 tags::PIXEL_DATA,
                 VR::OW,
                 PrimitiveValue::U16(vec![1_u16; 4].into()),
@@ -1490,6 +1750,26 @@ mod tests {
                 tags::BITS_ALLOCATED,
                 VR::US,
                 PrimitiveValue::from(16_u16),
+            ));
+            obj.put_element(DataElement::new(
+                tags::BITS_STORED,
+                VR::US,
+                PrimitiveValue::from(16_u16),
+            ));
+            obj.put_element(DataElement::new(
+                tags::HIGH_BIT,
+                VR::US,
+                PrimitiveValue::from(15_u16),
+            ));
+            obj.put_element(DataElement::new(
+                tags::PIXEL_REPRESENTATION,
+                VR::US,
+                PrimitiveValue::from(0_u16),
+            ));
+            obj.put_element(DataElement::new(
+                tags::PHOTOMETRIC_INTERPRETATION,
+                VR::CS,
+                "MONOCHROME2",
             ));
             obj.put_element(DataElement::new(tags::NUMBER_OF_FRAMES, VR::IS, "2"));
             obj.put_element(DataElement::new(
@@ -1605,6 +1885,26 @@ mod tests {
                 VR::US,
                 PrimitiveValue::from(16_u16),
             ));
+            obj.put_element(DataElement::new(
+                tags::BITS_STORED,
+                VR::US,
+                PrimitiveValue::from(16_u16),
+            ));
+            obj.put_element(DataElement::new(
+                tags::HIGH_BIT,
+                VR::US,
+                PrimitiveValue::from(15_u16),
+            ));
+            obj.put_element(DataElement::new(
+                tags::PIXEL_REPRESENTATION,
+                VR::US,
+                PrimitiveValue::from(0_u16),
+            ));
+            obj.put_element(DataElement::new(
+                tags::PHOTOMETRIC_INTERPRETATION,
+                VR::CS,
+                "MONOCHROME2",
+            ));
             obj.put_element(DataElement::new(tags::NUMBER_OF_FRAMES, VR::IS, "2"));
             obj.put_element(DataElement::new(
                 tags::SHARED_FUNCTIONAL_GROUPS_SEQUENCE,
@@ -1679,6 +1979,26 @@ mod tests {
                 tags::BITS_ALLOCATED,
                 VR::US,
                 PrimitiveValue::from(16_u16),
+            ));
+            obj.put_element(DataElement::new(
+                tags::BITS_STORED,
+                VR::US,
+                PrimitiveValue::from(16_u16),
+            ));
+            obj.put_element(DataElement::new(
+                tags::HIGH_BIT,
+                VR::US,
+                PrimitiveValue::from(15_u16),
+            ));
+            obj.put_element(DataElement::new(
+                tags::PIXEL_REPRESENTATION,
+                VR::US,
+                PrimitiveValue::from(0_u16),
+            ));
+            obj.put_element(DataElement::new(
+                tags::PHOTOMETRIC_INTERPRETATION,
+                VR::CS,
+                "MONOCHROME2",
             ));
             obj.put_element(DataElement::new(tags::NUMBER_OF_FRAMES, VR::IS, "1"));
             obj.put_element(DataElement::new(
@@ -1760,6 +2080,26 @@ mod tests {
                 VR::US,
                 PrimitiveValue::from(16_u16),
             ));
+            obj.put_element(DataElement::new(
+                tags::BITS_STORED,
+                VR::US,
+                PrimitiveValue::from(16_u16),
+            ));
+            obj.put_element(DataElement::new(
+                tags::HIGH_BIT,
+                VR::US,
+                PrimitiveValue::from(15_u16),
+            ));
+            obj.put_element(DataElement::new(
+                tags::PIXEL_REPRESENTATION,
+                VR::US,
+                PrimitiveValue::from(0_u16),
+            ));
+            obj.put_element(DataElement::new(
+                tags::PHOTOMETRIC_INTERPRETATION,
+                VR::CS,
+                "MONOCHROME2",
+            ));
             obj.put_element(DataElement::new(tags::NUMBER_OF_FRAMES, VR::IS, "1"));
             obj.put_element(DataElement::new(
                 tags::SHARED_FUNCTIONAL_GROUPS_SEQUENCE,
@@ -1826,6 +2166,26 @@ mod tests {
                     tags::BITS_ALLOCATED,
                     VR::US,
                     PrimitiveValue::from(16_u16),
+                ));
+                obj.put_element(DataElement::new(
+                    tags::BITS_STORED,
+                    VR::US,
+                    PrimitiveValue::from(16_u16),
+                ));
+                obj.put_element(DataElement::new(
+                    tags::HIGH_BIT,
+                    VR::US,
+                    PrimitiveValue::from(15_u16),
+                ));
+                obj.put_element(DataElement::new(
+                    tags::PIXEL_REPRESENTATION,
+                    VR::US,
+                    PrimitiveValue::from(0_u16),
+                ));
+                obj.put_element(DataElement::new(
+                    tags::PHOTOMETRIC_INTERPRETATION,
+                    VR::CS,
+                    "MONOCHROME2",
                 ));
                 obj.put_element(DataElement::new(tags::NUMBER_OF_FRAMES, VR::IS, "1"));
                 obj.put_element(DataElement::new(
@@ -1933,6 +2293,26 @@ mod tests {
                 PrimitiveValue::from(16_u16),
             ));
             inner.put_element(DataElement::new(
+                tags::BITS_STORED,
+                VR::US,
+                PrimitiveValue::from(16_u16),
+            ));
+            inner.put_element(DataElement::new(
+                tags::HIGH_BIT,
+                VR::US,
+                PrimitiveValue::from(15_u16),
+            ));
+            inner.put_element(DataElement::new(
+                tags::PIXEL_REPRESENTATION,
+                VR::US,
+                PrimitiveValue::from(0_u16),
+            ));
+            inner.put_element(DataElement::new(
+                tags::PHOTOMETRIC_INTERPRETATION,
+                VR::CS,
+                "MONOCHROME2",
+            ));
+            inner.put_element(DataElement::new(
                 tags::PIXEL_DATA,
                 VR::OW,
                 PrimitiveValue::U16(vec![1_u16; 4].into()),
@@ -1985,6 +2365,26 @@ mod tests {
                 tags::BITS_ALLOCATED,
                 VR::US,
                 PrimitiveValue::from(16_u16),
+            ));
+            obj.put_element(DataElement::new(
+                tags::BITS_STORED,
+                VR::US,
+                PrimitiveValue::from(16_u16),
+            ));
+            obj.put_element(DataElement::new(
+                tags::HIGH_BIT,
+                VR::US,
+                PrimitiveValue::from(15_u16),
+            ));
+            obj.put_element(DataElement::new(
+                tags::PIXEL_REPRESENTATION,
+                VR::US,
+                PrimitiveValue::from(0_u16),
+            ));
+            obj.put_element(DataElement::new(
+                tags::PHOTOMETRIC_INTERPRETATION,
+                VR::CS,
+                "MONOCHROME2",
             ));
             obj.put_element(DataElement::new(
                 tags::EXTENDED_OFFSET_TABLE,
@@ -2041,6 +2441,21 @@ mod tests {
                 PrimitiveValue::from(8_u16),
             ));
             icon.put_element(DataElement::new(
+                tags::BITS_STORED,
+                VR::US,
+                PrimitiveValue::from(8_u16),
+            ));
+            icon.put_element(DataElement::new(
+                tags::HIGH_BIT,
+                VR::US,
+                PrimitiveValue::from(7_u16),
+            ));
+            icon.put_element(DataElement::new(
+                tags::PIXEL_REPRESENTATION,
+                VR::US,
+                PrimitiveValue::from(0_u16),
+            ));
+            icon.put_element(DataElement::new(
                 tags::PIXEL_DATA,
                 VR::OB,
                 PixelFragmentSequence::new(Vec::<u32>::new(), vec![vec![0_u8; 64]]),
@@ -2085,6 +2500,26 @@ mod tests {
                 tags::BITS_ALLOCATED,
                 VR::US,
                 PrimitiveValue::from(16_u16),
+            ));
+            obj.put_element(DataElement::new(
+                tags::BITS_STORED,
+                VR::US,
+                PrimitiveValue::from(16_u16),
+            ));
+            obj.put_element(DataElement::new(
+                tags::HIGH_BIT,
+                VR::US,
+                PrimitiveValue::from(15_u16),
+            ));
+            obj.put_element(DataElement::new(
+                tags::PIXEL_REPRESENTATION,
+                VR::US,
+                PrimitiveValue::from(0_u16),
+            ));
+            obj.put_element(DataElement::new(
+                tags::PHOTOMETRIC_INTERPRETATION,
+                VR::CS,
+                "MONOCHROME2",
             ));
             obj.put_element(DataElement::new(
                 tags::PIXEL_DATA,
@@ -2138,6 +2573,26 @@ mod tests {
                 tags::BITS_ALLOCATED,
                 VR::US,
                 PrimitiveValue::from(16_u16),
+            ));
+            obj.put_element(DataElement::new(
+                tags::BITS_STORED,
+                VR::US,
+                PrimitiveValue::from(16_u16),
+            ));
+            obj.put_element(DataElement::new(
+                tags::HIGH_BIT,
+                VR::US,
+                PrimitiveValue::from(15_u16),
+            ));
+            obj.put_element(DataElement::new(
+                tags::PIXEL_REPRESENTATION,
+                VR::US,
+                PrimitiveValue::from(0_u16),
+            ));
+            obj.put_element(DataElement::new(
+                tags::PHOTOMETRIC_INTERPRETATION,
+                VR::CS,
+                "MONOCHROME2",
             ));
             obj.put_element(DataElement::new(tags::NUMBER_OF_FRAMES, VR::IS, "1"));
             let mut raw = Vec::new();
@@ -2197,6 +2652,26 @@ mod tests {
                 tags::BITS_ALLOCATED,
                 VR::US,
                 PrimitiveValue::from(16_u16),
+            ));
+            obj.put_element(DataElement::new(
+                tags::BITS_STORED,
+                VR::US,
+                PrimitiveValue::from(16_u16),
+            ));
+            obj.put_element(DataElement::new(
+                tags::HIGH_BIT,
+                VR::US,
+                PrimitiveValue::from(15_u16),
+            ));
+            obj.put_element(DataElement::new(
+                tags::PIXEL_REPRESENTATION,
+                VR::US,
+                PrimitiveValue::from(0_u16),
+            ));
+            obj.put_element(DataElement::new(
+                tags::PHOTOMETRIC_INTERPRETATION,
+                VR::CS,
+                "MONOCHROME2",
             ));
             obj.put_element(DataElement::new(tags::NUMBER_OF_FRAMES, VR::IS, "1"));
             let mut raw = Vec::new();
@@ -2269,6 +2744,26 @@ mod tests {
                     tags::BITS_ALLOCATED,
                     VR::US,
                     PrimitiveValue::from(16_u16),
+                ));
+                obj.put_element(DataElement::new(
+                    tags::BITS_STORED,
+                    VR::US,
+                    PrimitiveValue::from(16_u16),
+                ));
+                obj.put_element(DataElement::new(
+                    tags::HIGH_BIT,
+                    VR::US,
+                    PrimitiveValue::from(15_u16),
+                ));
+                obj.put_element(DataElement::new(
+                    tags::PIXEL_REPRESENTATION,
+                    VR::US,
+                    PrimitiveValue::from(0_u16),
+                ));
+                obj.put_element(DataElement::new(
+                    tags::PHOTOMETRIC_INTERPRETATION,
+                    VR::CS,
+                    "MONOCHROME2",
                 ));
                 let mut raw = Vec::new();
                 obj.with_meta(
@@ -2363,6 +2858,21 @@ mod tests {
                 PrimitiveValue::from(8_u16),
             ));
             icon.put_element(DataElement::new(
+                tags::BITS_STORED,
+                VR::US,
+                PrimitiveValue::from(8_u16),
+            ));
+            icon.put_element(DataElement::new(
+                tags::HIGH_BIT,
+                VR::US,
+                PrimitiveValue::from(7_u16),
+            ));
+            icon.put_element(DataElement::new(
+                tags::PIXEL_REPRESENTATION,
+                VR::US,
+                PrimitiveValue::from(0_u16),
+            ));
+            icon.put_element(DataElement::new(
                 tags::PIXEL_DATA,
                 VR::OB,
                 PixelFragmentSequence::new(Vec::<u32>::new(), vec![vec![0_u8; 64]]),
@@ -2407,6 +2917,26 @@ mod tests {
                 tags::BITS_ALLOCATED,
                 VR::US,
                 PrimitiveValue::from(16_u16),
+            ));
+            obj.put_element(DataElement::new(
+                tags::BITS_STORED,
+                VR::US,
+                PrimitiveValue::from(16_u16),
+            ));
+            obj.put_element(DataElement::new(
+                tags::HIGH_BIT,
+                VR::US,
+                PrimitiveValue::from(15_u16),
+            ));
+            obj.put_element(DataElement::new(
+                tags::PIXEL_REPRESENTATION,
+                VR::US,
+                PrimitiveValue::from(0_u16),
+            ));
+            obj.put_element(DataElement::new(
+                tags::PHOTOMETRIC_INTERPRETATION,
+                VR::CS,
+                "MONOCHROME2",
             ));
             obj.put_element(DataElement::new(
                 tags::PIXEL_DATA,
@@ -2460,6 +2990,26 @@ mod tests {
                 tags::BITS_ALLOCATED,
                 VR::US,
                 PrimitiveValue::from(16_u16),
+            ));
+            obj.put_element(DataElement::new(
+                tags::BITS_STORED,
+                VR::US,
+                PrimitiveValue::from(16_u16),
+            ));
+            obj.put_element(DataElement::new(
+                tags::HIGH_BIT,
+                VR::US,
+                PrimitiveValue::from(15_u16),
+            ));
+            obj.put_element(DataElement::new(
+                tags::PIXEL_REPRESENTATION,
+                VR::US,
+                PrimitiveValue::from(0_u16),
+            ));
+            obj.put_element(DataElement::new(
+                tags::PHOTOMETRIC_INTERPRETATION,
+                VR::CS,
+                "MONOCHROME2",
             ));
             obj.put_element(DataElement::new(
                 tags::FLOAT_PIXEL_DATA,
@@ -2518,6 +3068,26 @@ mod tests {
                 tags::BITS_ALLOCATED,
                 VR::US,
                 PrimitiveValue::from(16_u16),
+            ));
+            obj.put_element(DataElement::new(
+                tags::BITS_STORED,
+                VR::US,
+                PrimitiveValue::from(16_u16),
+            ));
+            obj.put_element(DataElement::new(
+                tags::HIGH_BIT,
+                VR::US,
+                PrimitiveValue::from(15_u16),
+            ));
+            obj.put_element(DataElement::new(
+                tags::PIXEL_REPRESENTATION,
+                VR::US,
+                PrimitiveValue::from(0_u16),
+            ));
+            obj.put_element(DataElement::new(
+                tags::PHOTOMETRIC_INTERPRETATION,
+                VR::CS,
+                "MONOCHROME2",
             ));
             obj.put_element(DataElement::new(
                 tags::PIXEL_DATA_PROVIDER_URL,
@@ -2579,6 +3149,26 @@ mod tests {
                 PrimitiveValue::from(16_u16),
             ));
             obj.put_element(DataElement::new(
+                tags::BITS_STORED,
+                VR::US,
+                PrimitiveValue::from(16_u16),
+            ));
+            obj.put_element(DataElement::new(
+                tags::HIGH_BIT,
+                VR::US,
+                PrimitiveValue::from(15_u16),
+            ));
+            obj.put_element(DataElement::new(
+                tags::PIXEL_REPRESENTATION,
+                VR::US,
+                PrimitiveValue::from(0_u16),
+            ));
+            obj.put_element(DataElement::new(
+                tags::PHOTOMETRIC_INTERPRETATION,
+                VR::CS,
+                "MONOCHROME2",
+            ));
+            obj.put_element(DataElement::new(
                 tags::ENCAPSULATED_PIXEL_DATA_VALUE_TOTAL_LENGTH,
                 VR::UV,
                 PrimitiveValue::from(68_u64),
@@ -2635,6 +3225,26 @@ mod tests {
                 tags::BITS_ALLOCATED,
                 VR::US,
                 PrimitiveValue::from(16_u16),
+            ));
+            obj.put_element(DataElement::new(
+                tags::BITS_STORED,
+                VR::US,
+                PrimitiveValue::from(16_u16),
+            ));
+            obj.put_element(DataElement::new(
+                tags::HIGH_BIT,
+                VR::US,
+                PrimitiveValue::from(15_u16),
+            ));
+            obj.put_element(DataElement::new(
+                tags::PIXEL_REPRESENTATION,
+                VR::US,
+                PrimitiveValue::from(0_u16),
+            ));
+            obj.put_element(DataElement::new(
+                tags::PHOTOMETRIC_INTERPRETATION,
+                VR::CS,
+                "MONOCHROME2",
             ));
             obj.put_element(DataElement::new(
                 tags::ENCAPSULATED_PIXEL_DATA_VALUE_TOTAL_LENGTH,
@@ -2799,6 +3409,11 @@ mod tests {
                 PrimitiveValue::from(16_u16),
             ));
             obj.put_element(DataElement::new(
+                tags::PIXEL_REPRESENTATION,
+                VR::US,
+                PrimitiveValue::from(0_u16),
+            ));
+            obj.put_element(DataElement::new(
                 tags::BITS_STORED,
                 VR::US,
                 PrimitiveValue::from(16_u16),
@@ -2867,6 +3482,21 @@ mod tests {
                 PrimitiveValue::from(16_u16),
             ));
             obj.put_element(DataElement::new(
+                tags::BITS_STORED,
+                VR::US,
+                PrimitiveValue::from(16_u16),
+            ));
+            obj.put_element(DataElement::new(
+                tags::HIGH_BIT,
+                VR::US,
+                PrimitiveValue::from(15_u16),
+            ));
+            obj.put_element(DataElement::new(
+                tags::PIXEL_REPRESENTATION,
+                VR::US,
+                PrimitiveValue::from(0_u16),
+            ));
+            obj.put_element(DataElement::new(
                 tags::PIXEL_DATA,
                 VR::OW,
                 PrimitiveValue::U16(vec![1_u16; 4].into()),
@@ -2881,11 +3511,770 @@ mod tests {
             .write_to_file(bad_meta_dir.path().join("bad_photometric_rgb.dcm"))
             .unwrap();
         }
+        // Two-frame JPEG Lossless Enhanced MR with EOT lengths [333, 332] and stored fragments
+        // [334, 332] (first ending in 0x00 pad byte): expected total is 334 + 332 = 666, so 665
+        // must be rejected (DICOM PS3.3 §C.7.6.6 / §C.7.6.16).
+        {
+            let mut frag0 = vec![0xAA_u8; 333];
+            frag0.push(0x00);
+            let frag1 = vec![0xBB_u8; 332];
+            let mut obj = InMemDicomObject::new_empty();
+            obj.put_element(DataElement::new(
+                tags::SOP_CLASS_UID,
+                VR::UI,
+                ENHANCED_MR_IMAGE_STORAGE,
+            ));
+            obj.put_element(DataElement::new(
+                tags::SOP_INSTANCE_UID,
+                VR::UI,
+                "1.2.840.10008.88.10.41",
+            ));
+            obj.put_element(DataElement::new(
+                tags::SERIES_INSTANCE_UID,
+                VR::UI,
+                "1.2.840.10008.88.10",
+            ));
+            obj.put_element(DataElement::new(
+                tags::SAMPLES_PER_PIXEL,
+                VR::US,
+                PrimitiveValue::from(1_u16),
+            ));
+            obj.put_element(DataElement::new(
+                tags::PHOTOMETRIC_INTERPRETATION,
+                VR::CS,
+                "MONOCHROME2",
+            ));
+            obj.put_element(DataElement::new(
+                tags::ROWS,
+                VR::US,
+                PrimitiveValue::from(2_u16),
+            ));
+            obj.put_element(DataElement::new(
+                tags::COLUMNS,
+                VR::US,
+                PrimitiveValue::from(2_u16),
+            ));
+            obj.put_element(DataElement::new(
+                tags::BITS_ALLOCATED,
+                VR::US,
+                PrimitiveValue::from(16_u16),
+            ));
+            obj.put_element(DataElement::new(
+                tags::BITS_STORED,
+                VR::US,
+                PrimitiveValue::from(16_u16),
+            ));
+            obj.put_element(DataElement::new(
+                tags::HIGH_BIT,
+                VR::US,
+                PrimitiveValue::from(15_u16),
+            ));
+            obj.put_element(DataElement::new(
+                tags::PIXEL_REPRESENTATION,
+                VR::US,
+                PrimitiveValue::from(0_u16),
+            ));
+            obj.put_element(DataElement::new(tags::NUMBER_OF_FRAMES, VR::IS, "2"));
+            obj.put_element(DataElement::new(
+                tags::SHARED_FUNCTIONAL_GROUPS_SEQUENCE,
+                VR::SQ,
+                DataSetSequence::from(vec![InMemDicomObject::new_empty()]),
+            ));
+            obj.put_element(DataElement::new(
+                tags::PER_FRAME_FUNCTIONAL_GROUPS_SEQUENCE,
+                VR::SQ,
+                DataSetSequence::from(vec![
+                    InMemDicomObject::new_empty(),
+                    InMemDicomObject::new_empty(),
+                ]),
+            ));
+            obj.put_element(DataElement::new(
+                tags::EXTENDED_OFFSET_TABLE,
+                VR::OV,
+                PrimitiveValue::U64(vec![0_u64, 342_u64].into()),
+            ));
+            obj.put_element(DataElement::new(
+                tags::EXTENDED_OFFSET_TABLE_LENGTHS,
+                VR::OV,
+                PrimitiveValue::U64(vec![333_u64, 332_u64].into()),
+            ));
+            obj.put_element(DataElement::new(
+                tags::ENCAPSULATED_PIXEL_DATA_VALUE_TOTAL_LENGTH,
+                VR::UV,
+                PrimitiveValue::from(665_u64),
+            ));
+            obj.put_element(DataElement::new(
+                tags::PIXEL_DATA,
+                VR::OB,
+                dicom::core::value::PixelFragmentSequence::new(
+                    Vec::<u32>::new(),
+                    vec![frag0, frag1],
+                ),
+            ));
+            obj.with_meta(
+                FileMetaTableBuilder::new()
+                    .transfer_syntax(uids::JPEG_LOSSLESS_SV1)
+                    .media_storage_sop_class_uid(ENHANCED_MR_IMAGE_STORAGE)
+                    .media_storage_sop_instance_uid("1.2.840.10008.88.10.41"),
+            )
+            .unwrap()
+            .write_to_file(
+                bad_meta_dir
+                    .path()
+                    .join("jpeg_multiframe_bad_total_len_665.dcm"),
+            )
+            .unwrap();
+        }
+        // RLE 72-byte frame ending in 0x00 data byte with no EOT and total length 71 must be
+        // rejected (DICOM PS3.5 §G.3.2: RLE segments are even-padded; never 1-byte encapsulation pad).
+        {
+            let mut rle_zero_tail = vec![0_u8; 72];
+            rle_zero_tail[0..4].copy_from_slice(&2_u32.to_le_bytes());
+            rle_zero_tail[4..8].copy_from_slice(&64_u32.to_le_bytes());
+            rle_zero_tail[8..12].copy_from_slice(&68_u32.to_le_bytes());
+            rle_zero_tail[64..68].copy_from_slice(&[0xFF, 0x00, 0xFF, 0x00]);
+            rle_zero_tail[68..72].copy_from_slice(&[0xFF, 0x00, 0xFF, 0x00]);
+            let mut obj = InMemDicomObject::new_empty();
+            obj.put_element(DataElement::new(
+                tags::SOP_CLASS_UID,
+                VR::UI,
+                CLASSIC_MR_IMAGE_STORAGE,
+            ));
+            obj.put_element(DataElement::new(
+                tags::SOP_INSTANCE_UID,
+                VR::UI,
+                "1.2.840.10008.88.10.42",
+            ));
+            obj.put_element(DataElement::new(
+                tags::SERIES_INSTANCE_UID,
+                VR::UI,
+                "1.2.840.10008.88.10",
+            ));
+            obj.put_element(DataElement::new(
+                tags::SAMPLES_PER_PIXEL,
+                VR::US,
+                PrimitiveValue::from(1_u16),
+            ));
+            obj.put_element(DataElement::new(
+                tags::PHOTOMETRIC_INTERPRETATION,
+                VR::CS,
+                "MONOCHROME2",
+            ));
+            obj.put_element(DataElement::new(
+                tags::ROWS,
+                VR::US,
+                PrimitiveValue::from(2_u16),
+            ));
+            obj.put_element(DataElement::new(
+                tags::COLUMNS,
+                VR::US,
+                PrimitiveValue::from(2_u16),
+            ));
+            obj.put_element(DataElement::new(
+                tags::BITS_ALLOCATED,
+                VR::US,
+                PrimitiveValue::from(16_u16),
+            ));
+            obj.put_element(DataElement::new(
+                tags::BITS_STORED,
+                VR::US,
+                PrimitiveValue::from(16_u16),
+            ));
+            obj.put_element(DataElement::new(
+                tags::HIGH_BIT,
+                VR::US,
+                PrimitiveValue::from(15_u16),
+            ));
+            obj.put_element(DataElement::new(
+                tags::PIXEL_REPRESENTATION,
+                VR::US,
+                PrimitiveValue::from(0_u16),
+            ));
+            obj.put_element(DataElement::new(
+                tags::ENCAPSULATED_PIXEL_DATA_VALUE_TOTAL_LENGTH,
+                VR::UV,
+                PrimitiveValue::from(71_u64),
+            ));
+            obj.put_element(DataElement::new(
+                tags::PIXEL_DATA,
+                VR::OB,
+                dicom::core::value::PixelFragmentSequence::new(
+                    Vec::<u32>::new(),
+                    vec![rle_zero_tail],
+                ),
+            ));
+            obj.with_meta(
+                FileMetaTableBuilder::new()
+                    .transfer_syntax(uids::RLE_LOSSLESS)
+                    .media_storage_sop_class_uid(CLASSIC_MR_IMAGE_STORAGE)
+                    .media_storage_sop_instance_uid("1.2.840.10008.88.10.42"),
+            )
+            .unwrap()
+            .write_to_file(
+                bad_meta_dir
+                    .path()
+                    .join("rle_no_eot_zero_tail_total_71.dcm"),
+            )
+            .unwrap();
+        }
+        // RLE 72-byte frame ending in nonzero byte with EOT lengths [71] and total 71 must be rejected.
+        {
+            let mut rle_nonzero = vec![0_u8; 72];
+            rle_nonzero[0..4].copy_from_slice(&2_u32.to_le_bytes());
+            rle_nonzero[4..8].copy_from_slice(&64_u32.to_le_bytes());
+            rle_nonzero[8..12].copy_from_slice(&68_u32.to_le_bytes());
+            rle_nonzero[64..68].copy_from_slice(&[0xFF, 0x00, 0xFF, 0x00]);
+            rle_nonzero[68..72].copy_from_slice(&[0xFF, 0x64, 0xFF, 0x64]);
+            let mut obj = InMemDicomObject::new_empty();
+            obj.put_element(DataElement::new(
+                tags::SOP_CLASS_UID,
+                VR::UI,
+                CLASSIC_MR_IMAGE_STORAGE,
+            ));
+            obj.put_element(DataElement::new(
+                tags::SOP_INSTANCE_UID,
+                VR::UI,
+                "1.2.840.10008.88.10.43",
+            ));
+            obj.put_element(DataElement::new(
+                tags::SERIES_INSTANCE_UID,
+                VR::UI,
+                "1.2.840.10008.88.10",
+            ));
+            obj.put_element(DataElement::new(
+                tags::SAMPLES_PER_PIXEL,
+                VR::US,
+                PrimitiveValue::from(1_u16),
+            ));
+            obj.put_element(DataElement::new(
+                tags::PHOTOMETRIC_INTERPRETATION,
+                VR::CS,
+                "MONOCHROME2",
+            ));
+            obj.put_element(DataElement::new(
+                tags::ROWS,
+                VR::US,
+                PrimitiveValue::from(2_u16),
+            ));
+            obj.put_element(DataElement::new(
+                tags::COLUMNS,
+                VR::US,
+                PrimitiveValue::from(2_u16),
+            ));
+            obj.put_element(DataElement::new(
+                tags::BITS_ALLOCATED,
+                VR::US,
+                PrimitiveValue::from(16_u16),
+            ));
+            obj.put_element(DataElement::new(
+                tags::BITS_STORED,
+                VR::US,
+                PrimitiveValue::from(16_u16),
+            ));
+            obj.put_element(DataElement::new(
+                tags::HIGH_BIT,
+                VR::US,
+                PrimitiveValue::from(15_u16),
+            ));
+            obj.put_element(DataElement::new(
+                tags::PIXEL_REPRESENTATION,
+                VR::US,
+                PrimitiveValue::from(0_u16),
+            ));
+            obj.put_element(DataElement::new(
+                tags::EXTENDED_OFFSET_TABLE,
+                VR::OV,
+                PrimitiveValue::U64(vec![0_u64].into()),
+            ));
+            obj.put_element(DataElement::new(
+                tags::EXTENDED_OFFSET_TABLE_LENGTHS,
+                VR::OV,
+                PrimitiveValue::U64(vec![71_u64].into()),
+            ));
+            obj.put_element(DataElement::new(
+                tags::ENCAPSULATED_PIXEL_DATA_VALUE_TOTAL_LENGTH,
+                VR::UV,
+                PrimitiveValue::from(71_u64),
+            ));
+            obj.put_element(DataElement::new(
+                tags::PIXEL_DATA,
+                VR::OB,
+                dicom::core::value::PixelFragmentSequence::new(
+                    Vec::<u32>::new(),
+                    vec![rle_nonzero],
+                ),
+            ));
+            obj.with_meta(
+                FileMetaTableBuilder::new()
+                    .transfer_syntax(uids::RLE_LOSSLESS)
+                    .media_storage_sop_class_uid(CLASSIC_MR_IMAGE_STORAGE)
+                    .media_storage_sop_instance_uid("1.2.840.10008.88.10.43"),
+            )
+            .unwrap()
+            .write_to_file(bad_meta_dir.path().join("rle_eot_nonzero_tail_71.dcm"))
+            .unwrap();
+        }
+        // Classic MR missing Type 1 BitsStored/HighBit/PixelRepresentation/PhotometricInterpretation.
+        {
+            let mut obj = InMemDicomObject::new_empty();
+            obj.put_element(DataElement::new(
+                tags::SOP_CLASS_UID,
+                VR::UI,
+                CLASSIC_MR_IMAGE_STORAGE,
+            ));
+            obj.put_element(DataElement::new(
+                tags::SOP_INSTANCE_UID,
+                VR::UI,
+                "1.2.840.10008.88.10.44",
+            ));
+            obj.put_element(DataElement::new(
+                tags::SERIES_INSTANCE_UID,
+                VR::UI,
+                "1.2.840.10008.88.10",
+            ));
+            obj.put_element(DataElement::new(
+                tags::SAMPLES_PER_PIXEL,
+                VR::US,
+                PrimitiveValue::from(1_u16),
+            ));
+            obj.put_element(DataElement::new(
+                tags::ROWS,
+                VR::US,
+                PrimitiveValue::from(2_u16),
+            ));
+            obj.put_element(DataElement::new(
+                tags::COLUMNS,
+                VR::US,
+                PrimitiveValue::from(2_u16),
+            ));
+            obj.put_element(DataElement::new(
+                tags::BITS_ALLOCATED,
+                VR::US,
+                PrimitiveValue::from(16_u16),
+            ));
+            obj.put_element(DataElement::new(
+                tags::PIXEL_DATA,
+                VR::OW,
+                PrimitiveValue::U16(vec![1_u16; 4].into()),
+            ));
+            obj.with_meta(
+                FileMetaTableBuilder::new()
+                    .transfer_syntax(uids::EXPLICIT_VR_LITTLE_ENDIAN)
+                    .media_storage_sop_class_uid(CLASSIC_MR_IMAGE_STORAGE)
+                    .media_storage_sop_instance_uid("1.2.840.10008.88.10.44"),
+            )
+            .unwrap()
+            .write_to_file(bad_meta_dir.path().join("classic_missing_bits_stored.dcm"))
+            .unwrap();
+        }
+        // Enhanced MR missing Type 1 BitsStored/HighBit/PixelRepresentation/PhotometricInterpretation.
+        {
+            let mut obj = InMemDicomObject::new_empty();
+            obj.put_element(DataElement::new(
+                tags::SOP_CLASS_UID,
+                VR::UI,
+                ENHANCED_MR_IMAGE_STORAGE,
+            ));
+            obj.put_element(DataElement::new(
+                tags::SOP_INSTANCE_UID,
+                VR::UI,
+                "1.2.840.10008.88.10.45",
+            ));
+            obj.put_element(DataElement::new(
+                tags::SERIES_INSTANCE_UID,
+                VR::UI,
+                "1.2.840.10008.88.10",
+            ));
+            obj.put_element(DataElement::new(
+                tags::SAMPLES_PER_PIXEL,
+                VR::US,
+                PrimitiveValue::from(1_u16),
+            ));
+            obj.put_element(DataElement::new(
+                tags::ROWS,
+                VR::US,
+                PrimitiveValue::from(2_u16),
+            ));
+            obj.put_element(DataElement::new(
+                tags::COLUMNS,
+                VR::US,
+                PrimitiveValue::from(2_u16),
+            ));
+            obj.put_element(DataElement::new(
+                tags::BITS_ALLOCATED,
+                VR::US,
+                PrimitiveValue::from(16_u16),
+            ));
+            obj.put_element(DataElement::new(tags::NUMBER_OF_FRAMES, VR::IS, "1"));
+            obj.put_element(DataElement::new(
+                tags::SHARED_FUNCTIONAL_GROUPS_SEQUENCE,
+                VR::SQ,
+                DataSetSequence::from(vec![InMemDicomObject::new_empty()]),
+            ));
+            obj.put_element(DataElement::new(
+                tags::PER_FRAME_FUNCTIONAL_GROUPS_SEQUENCE,
+                VR::SQ,
+                DataSetSequence::from(vec![InMemDicomObject::new_empty()]),
+            ));
+            obj.put_element(DataElement::new(
+                tags::PIXEL_DATA,
+                VR::OW,
+                PrimitiveValue::U16(vec![1_u16; 4].into()),
+            ));
+            obj.with_meta(
+                FileMetaTableBuilder::new()
+                    .transfer_syntax(uids::EXPLICIT_VR_LITTLE_ENDIAN)
+                    .media_storage_sop_class_uid(ENHANCED_MR_IMAGE_STORAGE)
+                    .media_storage_sop_instance_uid("1.2.840.10008.88.10.45"),
+            )
+            .unwrap()
+            .write_to_file(
+                bad_meta_dir
+                    .path()
+                    .join("enhanced_missing_pixel_layout.dcm"),
+            )
+            .unwrap();
+        }
+        // Single-sample Enhanced MR with PhotometricInterpretation=MONOCHROME1 (PS3.3 Table C.8-82
+        // requires MONOCHROME2).
+        {
+            let mut obj = InMemDicomObject::new_empty();
+            obj.put_element(DataElement::new(
+                tags::SOP_CLASS_UID,
+                VR::UI,
+                ENHANCED_MR_IMAGE_STORAGE,
+            ));
+            obj.put_element(DataElement::new(
+                tags::SOP_INSTANCE_UID,
+                VR::UI,
+                "1.2.840.10008.88.10.46",
+            ));
+            obj.put_element(DataElement::new(
+                tags::SERIES_INSTANCE_UID,
+                VR::UI,
+                "1.2.840.10008.88.10",
+            ));
+            obj.put_element(DataElement::new(
+                tags::SAMPLES_PER_PIXEL,
+                VR::US,
+                PrimitiveValue::from(1_u16),
+            ));
+            obj.put_element(DataElement::new(
+                tags::PHOTOMETRIC_INTERPRETATION,
+                VR::CS,
+                "MONOCHROME1",
+            ));
+            obj.put_element(DataElement::new(
+                tags::ROWS,
+                VR::US,
+                PrimitiveValue::from(2_u16),
+            ));
+            obj.put_element(DataElement::new(
+                tags::COLUMNS,
+                VR::US,
+                PrimitiveValue::from(2_u16),
+            ));
+            obj.put_element(DataElement::new(
+                tags::BITS_ALLOCATED,
+                VR::US,
+                PrimitiveValue::from(16_u16),
+            ));
+            obj.put_element(DataElement::new(
+                tags::BITS_STORED,
+                VR::US,
+                PrimitiveValue::from(16_u16),
+            ));
+            obj.put_element(DataElement::new(
+                tags::HIGH_BIT,
+                VR::US,
+                PrimitiveValue::from(15_u16),
+            ));
+            obj.put_element(DataElement::new(
+                tags::PIXEL_REPRESENTATION,
+                VR::US,
+                PrimitiveValue::from(0_u16),
+            ));
+            obj.put_element(DataElement::new(tags::NUMBER_OF_FRAMES, VR::IS, "1"));
+            obj.put_element(DataElement::new(
+                tags::SHARED_FUNCTIONAL_GROUPS_SEQUENCE,
+                VR::SQ,
+                DataSetSequence::from(vec![InMemDicomObject::new_empty()]),
+            ));
+            obj.put_element(DataElement::new(
+                tags::PER_FRAME_FUNCTIONAL_GROUPS_SEQUENCE,
+                VR::SQ,
+                DataSetSequence::from(vec![InMemDicomObject::new_empty()]),
+            ));
+            obj.put_element(DataElement::new(
+                tags::PIXEL_DATA,
+                VR::OW,
+                PrimitiveValue::U16(vec![1_u16; 4].into()),
+            ));
+            obj.with_meta(
+                FileMetaTableBuilder::new()
+                    .transfer_syntax(uids::EXPLICIT_VR_LITTLE_ENDIAN)
+                    .media_storage_sop_class_uid(ENHANCED_MR_IMAGE_STORAGE)
+                    .media_storage_sop_instance_uid("1.2.840.10008.88.10.46"),
+            )
+            .unwrap()
+            .write_to_file(bad_meta_dir.path().join("enhanced_monochrome1.dcm"))
+            .unwrap();
+        }
+        // Enhanced MR with BitsAllocated=16 and BitsStored=11 (PS3.3 Table C.8-82 allows 12 or 16).
+        {
+            let mut obj = InMemDicomObject::new_empty();
+            obj.put_element(DataElement::new(
+                tags::SOP_CLASS_UID,
+                VR::UI,
+                ENHANCED_MR_IMAGE_STORAGE,
+            ));
+            obj.put_element(DataElement::new(
+                tags::SOP_INSTANCE_UID,
+                VR::UI,
+                "1.2.840.10008.88.10.47",
+            ));
+            obj.put_element(DataElement::new(
+                tags::SERIES_INSTANCE_UID,
+                VR::UI,
+                "1.2.840.10008.88.10",
+            ));
+            obj.put_element(DataElement::new(
+                tags::SAMPLES_PER_PIXEL,
+                VR::US,
+                PrimitiveValue::from(1_u16),
+            ));
+            obj.put_element(DataElement::new(
+                tags::PHOTOMETRIC_INTERPRETATION,
+                VR::CS,
+                "MONOCHROME2",
+            ));
+            obj.put_element(DataElement::new(
+                tags::ROWS,
+                VR::US,
+                PrimitiveValue::from(2_u16),
+            ));
+            obj.put_element(DataElement::new(
+                tags::COLUMNS,
+                VR::US,
+                PrimitiveValue::from(2_u16),
+            ));
+            obj.put_element(DataElement::new(
+                tags::BITS_ALLOCATED,
+                VR::US,
+                PrimitiveValue::from(16_u16),
+            ));
+            obj.put_element(DataElement::new(
+                tags::BITS_STORED,
+                VR::US,
+                PrimitiveValue::from(11_u16),
+            ));
+            obj.put_element(DataElement::new(
+                tags::HIGH_BIT,
+                VR::US,
+                PrimitiveValue::from(10_u16),
+            ));
+            obj.put_element(DataElement::new(
+                tags::PIXEL_REPRESENTATION,
+                VR::US,
+                PrimitiveValue::from(0_u16),
+            ));
+            obj.put_element(DataElement::new(tags::NUMBER_OF_FRAMES, VR::IS, "1"));
+            obj.put_element(DataElement::new(
+                tags::SHARED_FUNCTIONAL_GROUPS_SEQUENCE,
+                VR::SQ,
+                DataSetSequence::from(vec![InMemDicomObject::new_empty()]),
+            ));
+            obj.put_element(DataElement::new(
+                tags::PER_FRAME_FUNCTIONAL_GROUPS_SEQUENCE,
+                VR::SQ,
+                DataSetSequence::from(vec![InMemDicomObject::new_empty()]),
+            ));
+            obj.put_element(DataElement::new(
+                tags::PIXEL_DATA,
+                VR::OW,
+                PrimitiveValue::U16(vec![1_u16; 4].into()),
+            ));
+            obj.with_meta(
+                FileMetaTableBuilder::new()
+                    .transfer_syntax(uids::EXPLICIT_VR_LITTLE_ENDIAN)
+                    .media_storage_sop_class_uid(ENHANCED_MR_IMAGE_STORAGE)
+                    .media_storage_sop_instance_uid("1.2.840.10008.88.10.47"),
+            )
+            .unwrap()
+            .write_to_file(bad_meta_dir.path().join("enhanced_bits_stored_11.dcm"))
+            .unwrap();
+        }
+        // Classic MR with MONOCHROME2 and leading-space CS PresentationLUTShape " INVERSE".
+        {
+            let mut obj = InMemDicomObject::new_empty();
+            obj.put_element(DataElement::new(
+                tags::SOP_CLASS_UID,
+                VR::UI,
+                CLASSIC_MR_IMAGE_STORAGE,
+            ));
+            obj.put_element(DataElement::new(
+                tags::SOP_INSTANCE_UID,
+                VR::UI,
+                "1.2.840.10008.88.10.48",
+            ));
+            obj.put_element(DataElement::new(
+                tags::SERIES_INSTANCE_UID,
+                VR::UI,
+                "1.2.840.10008.88.10",
+            ));
+            obj.put_element(DataElement::new(
+                tags::SAMPLES_PER_PIXEL,
+                VR::US,
+                PrimitiveValue::from(1_u16),
+            ));
+            obj.put_element(DataElement::new(
+                tags::PHOTOMETRIC_INTERPRETATION,
+                VR::CS,
+                "MONOCHROME2",
+            ));
+            obj.put_element(DataElement::new(
+                tags::PRESENTATION_LUT_SHAPE,
+                VR::CS,
+                " INVERSE",
+            ));
+            obj.put_element(DataElement::new(
+                tags::ROWS,
+                VR::US,
+                PrimitiveValue::from(2_u16),
+            ));
+            obj.put_element(DataElement::new(
+                tags::COLUMNS,
+                VR::US,
+                PrimitiveValue::from(2_u16),
+            ));
+            obj.put_element(DataElement::new(
+                tags::BITS_ALLOCATED,
+                VR::US,
+                PrimitiveValue::from(16_u16),
+            ));
+            obj.put_element(DataElement::new(
+                tags::BITS_STORED,
+                VR::US,
+                PrimitiveValue::from(16_u16),
+            ));
+            obj.put_element(DataElement::new(
+                tags::HIGH_BIT,
+                VR::US,
+                PrimitiveValue::from(15_u16),
+            ));
+            obj.put_element(DataElement::new(
+                tags::PIXEL_REPRESENTATION,
+                VR::US,
+                PrimitiveValue::from(0_u16),
+            ));
+            obj.put_element(DataElement::new(
+                tags::PIXEL_DATA,
+                VR::OW,
+                PrimitiveValue::U16(vec![1_u16; 4].into()),
+            ));
+            obj.with_meta(
+                FileMetaTableBuilder::new()
+                    .transfer_syntax(uids::EXPLICIT_VR_LITTLE_ENDIAN)
+                    .media_storage_sop_class_uid(CLASSIC_MR_IMAGE_STORAGE)
+                    .media_storage_sop_instance_uid("1.2.840.10008.88.10.48"),
+            )
+            .unwrap()
+            .write_to_file(
+                bad_meta_dir
+                    .path()
+                    .join("classic_leading_space_inverse_lut.dcm"),
+            )
+            .unwrap();
+        }
+        // JPEG Lossless frame ending in nonzero byte (0xD9) with EOT length frag_len - 1 must be rejected.
+        {
+            let frag = vec![0xD9_u8; 334];
+            let mut obj = InMemDicomObject::new_empty();
+            obj.put_element(DataElement::new(
+                tags::SOP_CLASS_UID,
+                VR::UI,
+                CLASSIC_MR_IMAGE_STORAGE,
+            ));
+            obj.put_element(DataElement::new(
+                tags::SOP_INSTANCE_UID,
+                VR::UI,
+                "1.2.840.10008.88.10.49",
+            ));
+            obj.put_element(DataElement::new(
+                tags::SERIES_INSTANCE_UID,
+                VR::UI,
+                "1.2.840.10008.88.10",
+            ));
+            obj.put_element(DataElement::new(
+                tags::SAMPLES_PER_PIXEL,
+                VR::US,
+                PrimitiveValue::from(1_u16),
+            ));
+            obj.put_element(DataElement::new(
+                tags::PHOTOMETRIC_INTERPRETATION,
+                VR::CS,
+                "MONOCHROME2",
+            ));
+            obj.put_element(DataElement::new(
+                tags::ROWS,
+                VR::US,
+                PrimitiveValue::from(2_u16),
+            ));
+            obj.put_element(DataElement::new(
+                tags::COLUMNS,
+                VR::US,
+                PrimitiveValue::from(2_u16),
+            ));
+            obj.put_element(DataElement::new(
+                tags::BITS_ALLOCATED,
+                VR::US,
+                PrimitiveValue::from(16_u16),
+            ));
+            obj.put_element(DataElement::new(
+                tags::BITS_STORED,
+                VR::US,
+                PrimitiveValue::from(16_u16),
+            ));
+            obj.put_element(DataElement::new(
+                tags::HIGH_BIT,
+                VR::US,
+                PrimitiveValue::from(15_u16),
+            ));
+            obj.put_element(DataElement::new(
+                tags::PIXEL_REPRESENTATION,
+                VR::US,
+                PrimitiveValue::from(0_u16),
+            ));
+            obj.put_element(DataElement::new(
+                tags::EXTENDED_OFFSET_TABLE,
+                VR::OV,
+                PrimitiveValue::U64(vec![0_u64].into()),
+            ));
+            obj.put_element(DataElement::new(
+                tags::EXTENDED_OFFSET_TABLE_LENGTHS,
+                VR::OV,
+                PrimitiveValue::U64(vec![333_u64].into()),
+            ));
+            obj.put_element(DataElement::new(
+                tags::PIXEL_DATA,
+                VR::OB,
+                dicom::core::value::PixelFragmentSequence::new(Vec::<u32>::new(), vec![frag]),
+            ));
+            obj.with_meta(
+                FileMetaTableBuilder::new()
+                    .transfer_syntax(uids::JPEG_LOSSLESS_SV1)
+                    .media_storage_sop_class_uid(CLASSIC_MR_IMAGE_STORAGE)
+                    .media_storage_sop_instance_uid("1.2.840.10008.88.10.49"),
+            )
+            .unwrap()
+            .write_to_file(bad_meta_dir.path().join("jpeg_eot_nonzero_tail_pad.dcm"))
+            .unwrap();
+        }
 
         let (bad_meta_cat, bad_meta_report) = probe_directory(bad_meta_dir.path(), false).unwrap();
         assert!(bad_meta_cat.unreadable_files.is_empty());
-        assert_eq!(bad_meta_cat.malformed_mr_files.len(), 40);
-        assert_eq!(bad_meta_report.malformed_mr_file_count, 40);
+        assert_eq!(bad_meta_cat.malformed_mr_files.len(), 49);
+        assert_eq!(bad_meta_report.malformed_mr_file_count, 49);
         assert!(bad_meta_report.series.is_empty());
         let reasons: std::collections::BTreeMap<String, String> = bad_meta_cat
             .malformed_mr_files
@@ -3060,7 +4449,7 @@ mod tests {
         );
         assert_eq!(
             reasons["rle_eot_total_len_mismatch.dcm"],
-            "encapsulated MR image EncapsulatedPixelDataValueTotalLength (71) does not match ExtendedOffsetTableLengths sum (72)"
+            "encapsulated MR image EncapsulatedPixelDataValueTotalLength (71) does not match expected encapsulated byte length (72)"
         );
         assert_eq!(
             reasons["bad_high_bit.dcm"],
@@ -3069,6 +4458,42 @@ mod tests {
         assert_eq!(
             reasons["bad_photometric_rgb.dcm"],
             "MR image with SamplesPerPixel=1 requires PhotometricInterpretation MONOCHROME1 or MONOCHROME2 (got 'RGB')"
+        );
+        assert_eq!(
+            reasons["jpeg_multiframe_bad_total_len_665.dcm"],
+            "encapsulated MR image EncapsulatedPixelDataValueTotalLength (665) does not match expected encapsulated byte length (666)"
+        );
+        assert_eq!(
+            reasons["rle_no_eot_zero_tail_total_71.dcm"],
+            "encapsulated MR image EncapsulatedPixelDataValueTotalLength (71) does not match encapsulated fragment byte length (72)"
+        );
+        assert_eq!(
+            reasons["rle_eot_nonzero_tail_71.dcm"],
+            "encapsulated MR image ExtendedOffsetTableLengths entry 0 (71) does not match fragment 0 length (72)"
+        );
+        assert_eq!(
+            reasons["classic_missing_bits_stored.dcm"],
+            "MR image is missing required BitsStored"
+        );
+        assert_eq!(
+            reasons["enhanced_missing_pixel_layout.dcm"],
+            "MR image is missing required BitsStored"
+        );
+        assert_eq!(
+            reasons["enhanced_monochrome1.dcm"],
+            "Enhanced MR image with SamplesPerPixel=1 requires PhotometricInterpretation MONOCHROME2 (got 'MONOCHROME1')"
+        );
+        assert_eq!(
+            reasons["enhanced_bits_stored_11.dcm"],
+            "Enhanced MR image requires BitsStored=8 for BitsAllocated=8 or BitsStored=12/16 for BitsAllocated=16 (got BitsAllocated=16, BitsStored=11)"
+        );
+        assert_eq!(
+            reasons["classic_leading_space_inverse_lut.dcm"],
+            "MR image PresentationLUTShape 'INVERSE' conflicts with PhotometricInterpretation 'MONOCHROME2'"
+        );
+        assert_eq!(
+            reasons["jpeg_eot_nonzero_tail_pad.dcm"],
+            "encapsulated MR image ExtendedOffsetTableLengths entry 0 (333) does not match fragment 0 length (334)"
         );
 
         // 5. Symlinked root directory must be refused by DicomCatalog::scan (with or without
@@ -3133,6 +4558,21 @@ mod tests {
                 PrimitiveValue::from(8_u16),
             ));
             icon.put_element(DataElement::new(
+                tags::BITS_STORED,
+                VR::US,
+                PrimitiveValue::from(8_u16),
+            ));
+            icon.put_element(DataElement::new(
+                tags::HIGH_BIT,
+                VR::US,
+                PrimitiveValue::from(7_u16),
+            ));
+            icon.put_element(DataElement::new(
+                tags::PIXEL_REPRESENTATION,
+                VR::US,
+                PrimitiveValue::from(0_u16),
+            ));
+            icon.put_element(DataElement::new(
                 tags::PIXEL_DATA,
                 VR::OB,
                 PixelFragmentSequence::new(Vec::<u32>::new(), vec![vec![0_u8; 64]]),
@@ -3178,6 +4618,26 @@ mod tests {
                 tags::BITS_ALLOCATED,
                 VR::US,
                 PrimitiveValue::from(16_u16),
+            ));
+            obj.put_element(DataElement::new(
+                tags::BITS_STORED,
+                VR::US,
+                PrimitiveValue::from(16_u16),
+            ));
+            obj.put_element(DataElement::new(
+                tags::HIGH_BIT,
+                VR::US,
+                PrimitiveValue::from(15_u16),
+            ));
+            obj.put_element(DataElement::new(
+                tags::PIXEL_REPRESENTATION,
+                VR::US,
+                PrimitiveValue::from(0_u16),
+            ));
+            obj.put_element(DataElement::new(
+                tags::PHOTOMETRIC_INTERPRETATION,
+                VR::CS,
+                "MONOCHROME2",
             ));
             obj.put_element(DataElement::new(
                 tags::PIXEL_DATA,
@@ -3242,6 +4702,26 @@ mod tests {
                 PrimitiveValue::from(16_u16),
             ));
             inner.put_element(DataElement::new(
+                tags::BITS_STORED,
+                VR::US,
+                PrimitiveValue::from(16_u16),
+            ));
+            inner.put_element(DataElement::new(
+                tags::HIGH_BIT,
+                VR::US,
+                PrimitiveValue::from(15_u16),
+            ));
+            inner.put_element(DataElement::new(
+                tags::PIXEL_REPRESENTATION,
+                VR::US,
+                PrimitiveValue::from(0_u16),
+            ));
+            inner.put_element(DataElement::new(
+                tags::PHOTOMETRIC_INTERPRETATION,
+                VR::CS,
+                "MONOCHROME2",
+            ));
+            inner.put_element(DataElement::new(
                 tags::PIXEL_DATA,
                 VR::OW,
                 PrimitiveValue::U16(vec![1_u16; 4].into()),
@@ -3297,6 +4777,26 @@ mod tests {
                 VR::US,
                 PrimitiveValue::from(16_u16),
             ));
+            obj.put_element(DataElement::new(
+                tags::BITS_STORED,
+                VR::US,
+                PrimitiveValue::from(16_u16),
+            ));
+            obj.put_element(DataElement::new(
+                tags::HIGH_BIT,
+                VR::US,
+                PrimitiveValue::from(15_u16),
+            ));
+            obj.put_element(DataElement::new(
+                tags::PIXEL_REPRESENTATION,
+                VR::US,
+                PrimitiveValue::from(0_u16),
+            ));
+            obj.put_element(DataElement::new(
+                tags::PHOTOMETRIC_INTERPRETATION,
+                VR::CS,
+                "MONOCHROME2",
+            ));
             obj.put_element(DataElement::new(tags::NUMBER_OF_FRAMES, VR::IS, "2"));
             obj.put_element(DataElement::new(
                 tags::SHARED_FUNCTIONAL_GROUPS_SEQUENCE,
@@ -3314,17 +4814,28 @@ mod tests {
             obj.put_element(DataElement::new(
                 tags::EXTENDED_OFFSET_TABLE,
                 VR::OV,
-                PrimitiveValue::U64(vec![0_u64, 72_u64].into()),
+                PrimitiveValue::U64(vec![0_u64, 80_u64].into()),
             ));
             obj.put_element(DataElement::new(
                 tags::EXTENDED_OFFSET_TABLE_LENGTHS,
                 VR::OV,
-                PrimitiveValue::U64(vec![63_u64, 64_u64].into()),
+                PrimitiveValue::U64(vec![72_u64, 72_u64].into()),
             ));
+            obj.put_element(DataElement::new(
+                tags::ENCAPSULATED_PIXEL_DATA_VALUE_TOTAL_LENGTH,
+                VR::UV,
+                PrimitiveValue::from(144_u64),
+            ));
+            let mut rle_frame = vec![0_u8; 72];
+            rle_frame[0..4].copy_from_slice(&2_u32.to_le_bytes());
+            rle_frame[4..8].copy_from_slice(&64_u32.to_le_bytes());
+            rle_frame[8..12].copy_from_slice(&68_u32.to_le_bytes());
+            rle_frame[64..68].copy_from_slice(&[0xFF, 0x00, 0xFF, 0x00]);
+            rle_frame[68..72].copy_from_slice(&[0xFF, 0x64, 0xFF, 0x64]);
             obj.put_element(DataElement::new(
                 tags::PIXEL_DATA,
                 VR::OB,
-                PixelFragmentSequence::new(Vec::<u32>::new(), vec![vec![0_u8; 64], vec![0_u8; 64]]),
+                PixelFragmentSequence::new(Vec::<u32>::new(), vec![rle_frame.clone(), rle_frame]),
             ));
             obj.with_meta(
                 FileMetaTableBuilder::new()
@@ -3334,6 +4845,116 @@ mod tests {
             )
             .unwrap()
             .write_to_file(dir.path().join("rle_valid_eot.dcm"))
+            .unwrap();
+        }
+        // 3b. Two-frame JPEG Lossless Enhanced MR with EOT lengths [333, 332], stored fragments
+        // [334, 332] (first ending in 0x00 even-length pad byte), and total length 666 (excluding
+        // padding only from the final fragment per DICOM PS3.3 §C.7.6.6 / §C.7.6.16).
+        {
+            let mut frag0 = vec![0xAA_u8; 333];
+            frag0.push(0x00);
+            let frag1 = vec![0xBB_u8; 332];
+            let mut obj = InMemDicomObject::new_empty();
+            obj.put_element(DataElement::new(
+                tags::SOP_CLASS_UID,
+                VR::UI,
+                ENHANCED_MR_IMAGE_STORAGE,
+            ));
+            obj.put_element(DataElement::new(
+                tags::SOP_INSTANCE_UID,
+                VR::UI,
+                "1.2.840.10008.99.2.2",
+            ));
+            obj.put_element(DataElement::new(
+                tags::SERIES_INSTANCE_UID,
+                VR::UI,
+                "1.2.840.10008.99.2",
+            ));
+            obj.put_element(DataElement::new(
+                tags::SAMPLES_PER_PIXEL,
+                VR::US,
+                PrimitiveValue::from(1_u16),
+            ));
+            obj.put_element(DataElement::new(
+                tags::PHOTOMETRIC_INTERPRETATION,
+                VR::CS,
+                "MONOCHROME2",
+            ));
+            obj.put_element(DataElement::new(
+                tags::ROWS,
+                VR::US,
+                PrimitiveValue::from(2_u16),
+            ));
+            obj.put_element(DataElement::new(
+                tags::COLUMNS,
+                VR::US,
+                PrimitiveValue::from(2_u16),
+            ));
+            obj.put_element(DataElement::new(
+                tags::BITS_ALLOCATED,
+                VR::US,
+                PrimitiveValue::from(16_u16),
+            ));
+            obj.put_element(DataElement::new(
+                tags::BITS_STORED,
+                VR::US,
+                PrimitiveValue::from(16_u16),
+            ));
+            obj.put_element(DataElement::new(
+                tags::HIGH_BIT,
+                VR::US,
+                PrimitiveValue::from(15_u16),
+            ));
+            obj.put_element(DataElement::new(
+                tags::PIXEL_REPRESENTATION,
+                VR::US,
+                PrimitiveValue::from(0_u16),
+            ));
+            obj.put_element(DataElement::new(tags::NUMBER_OF_FRAMES, VR::IS, "2"));
+            obj.put_element(DataElement::new(
+                tags::SHARED_FUNCTIONAL_GROUPS_SEQUENCE,
+                VR::SQ,
+                DataSetSequence::from(vec![InMemDicomObject::new_empty()]),
+            ));
+            obj.put_element(DataElement::new(
+                tags::PER_FRAME_FUNCTIONAL_GROUPS_SEQUENCE,
+                VR::SQ,
+                DataSetSequence::from(vec![
+                    InMemDicomObject::new_empty(),
+                    InMemDicomObject::new_empty(),
+                ]),
+            ));
+            obj.put_element(DataElement::new(
+                tags::EXTENDED_OFFSET_TABLE,
+                VR::OV,
+                PrimitiveValue::U64(vec![0_u64, 342_u64].into()),
+            ));
+            obj.put_element(DataElement::new(
+                tags::EXTENDED_OFFSET_TABLE_LENGTHS,
+                VR::OV,
+                PrimitiveValue::U64(vec![333_u64, 332_u64].into()),
+            ));
+            obj.put_element(DataElement::new(
+                tags::ENCAPSULATED_PIXEL_DATA_VALUE_TOTAL_LENGTH,
+                VR::UV,
+                PrimitiveValue::from(666_u64),
+            ));
+            obj.put_element(DataElement::new(
+                tags::PIXEL_DATA,
+                VR::OB,
+                dicom::core::value::PixelFragmentSequence::new(
+                    Vec::<u32>::new(),
+                    vec![frag0, frag1],
+                ),
+            ));
+            obj.with_meta(
+                FileMetaTableBuilder::new()
+                    .transfer_syntax(uids::JPEG_LOSSLESS_SV1)
+                    .media_storage_sop_class_uid(ENHANCED_MR_IMAGE_STORAGE)
+                    .media_storage_sop_instance_uid("1.2.840.10008.99.2.2"),
+            )
+            .unwrap()
+            .write_to_file(dir.path().join("jpeg_multiframe_valid_eot.dcm"))
             .unwrap();
         }
 
@@ -3375,6 +4996,26 @@ mod tests {
                 tags::BITS_ALLOCATED,
                 VR::US,
                 PrimitiveValue::from(16_u16),
+            ));
+            obj.put_element(DataElement::new(
+                tags::BITS_STORED,
+                VR::US,
+                PrimitiveValue::from(16_u16),
+            ));
+            obj.put_element(DataElement::new(
+                tags::HIGH_BIT,
+                VR::US,
+                PrimitiveValue::from(15_u16),
+            ));
+            obj.put_element(DataElement::new(
+                tags::PIXEL_REPRESENTATION,
+                VR::US,
+                PrimitiveValue::from(0_u16),
+            ));
+            obj.put_element(DataElement::new(
+                tags::PHOTOMETRIC_INTERPRETATION,
+                VR::CS,
+                "MONOCHROME2",
             ));
             let mut raw = Vec::new();
             obj.with_meta(

@@ -105,4 +105,17 @@ foreach ($RequiredNotice in @('neurodesk-pride.LICENSE', 'THIRD_PARTY_NOTICES.tx
     }
 }
 
+$VcRuntimeDllNames = @(
+    'msvcp140.dll', 'msvcp140_1.dll', 'msvcp140_2.dll',
+    'msvcp140_atomic_wait.dll', 'msvcp140_codecvt_ids.dll',
+    'vcruntime140.dll', 'vcruntime140_1.dll', 'concrt140.dll'
+)
+$BundledVcDlls = @($ActualFiles | Where-Object { $VcRuntimeDllNames -contains $_.Name.ToLowerInvariant() })
+if ($BundledVcDlls.Count -gt 0) {
+    $VcNotice = @($ActualFiles | Where-Object { $_.Name -ieq 'VC_REDIST_NOTICE.txt' -and $_.Length -gt 0 })
+    if ($VcNotice.Count -eq 0) {
+        throw "Bundled Visual C++ runtime DLLs require non-empty VC_REDIST_NOTICE.txt"
+    }
+}
+
 Write-Host "Verified $($Entries.Count) bundled files against BUNDLE-MANIFEST.txt"
