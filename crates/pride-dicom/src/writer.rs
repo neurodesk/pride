@@ -1,6 +1,6 @@
 //! Per-slice source-cloning Classic MR derived DICOM writer.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufReader, BufWriter, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
@@ -56,6 +56,7 @@ pub enum DerivedOutputMode {
 struct ValidatedSourceSlice {
     object: InMemDicomObject,
     sop_instance_uid: String,
+    plane: PlaneGeometry,
     position_lps: [f64; 3],
     projection: f64,
 }
@@ -104,18 +105,19 @@ pub fn write_derived_classic_series(
         });
     }
 
-    let (plane, slices) = load_and_validate_stack(reference_slice_paths)?;
+    let slices = load_and_validate_stack(reference_slice_paths)?;
 
-    // Sample all slices before creating output directory or writing anything to disk.
+    // Sample each slice using its own validated header geometry (`slice.plane`) before creating
+    // output_dir or writing anything to disk so derived pixels always agree with their header.
     let (pixel_slices, slope, intercept, rescale_type, rwvm, window, is_quantitative) = match mode {
         DerivedOutputMode::LabelMap { .. } => {
             let mut max_label = 0_u16;
             let mut sampled = Vec::with_capacity(slices.len());
             for slice in &slices {
-                let mut buf = Vec::with_capacity(plane.rows * plane.columns);
-                for row in 0..plane.rows {
-                    for col in 0..plane.columns {
-                        let lps = plane.pixel_position_lps(slice.position_lps, row, col);
+                let mut buf = Vec::with_capacity(slice.plane.rows * slice.plane.columns);
+                for row in 0..slice.plane.rows {
+                    for col in 0..slice.plane.columns {
+                        let lps = slice.plane.pixel_position_lps(slice.position_lps, row, col);
                         let label = volume
                             .sample_nearest_lps(lps)
                             .filter(|v| v.is_finite() && *v >= 0.0)
@@ -142,10 +144,10 @@ pub fn write_derived_classic_series(
         } => {
             let mut raw_slices: Vec<Vec<Option<f32>>> = Vec::with_capacity(slices.len());
             for slice in &slices {
-                let mut buf = Vec::with_capacity(plane.rows * plane.columns);
-                for row in 0..plane.rows {
-                    for col in 0..plane.columns {
-                        let lps = plane.pixel_position_lps(slice.position_lps, row, col);
+                let mut buf = Vec::with_capacity(slice.plane.rows * slice.plane.columns);
+                for row in 0..slice.plane.rows {
+                    for col in 0..slice.plane.columns {
+                        let lps = slice.plane.pixel_position_lps(slice.position_lps, row, col);
                         buf.push(volume.sample_trilinear_lps(lps));
                     }
                 }
@@ -382,11 +384,18 @@ pub fn write_derived_classic_series(
     Ok(created_files)
 }
 
-fn load_and_validate_stack(
-    paths: &[PathBuf],
-) -> Result<(PlaneGeometry, Vec<ValidatedSourceSlice>)> {
+fn load_and_validate_stack(paths: &[PathBuf]) -> Result<Vec<ValidatedSourceSlice>> {
     let mut loaded = Vec::with_capacity(paths.len());
-    let mut expected_plane: Option<PlaneGeometry> = None;
+    let mut seen_sops: BTreeSet<String> = BTreeSet::new();
+    let mut expected_dims: Option<(usize, usize)> = None;
+    let mut min_row_dir: Option<[f64; 3]> = None;
+    let mut max_row_dir: Option<[f64; 3]> = None;
+    let mut min_col_dir: Option<[f64; 3]> = None;
+    let mut max_col_dir: Option<[f64; 3]> = None;
+    let mut min_row_sp: Option<f64> = None;
+    let mut max_row_sp: Option<f64> = None;
+    let mut min_col_sp: Option<f64> = None;
+    let mut max_col_sp: Option<f64> = None;
     let mut expected_series: Option<String> = None;
     let mut expected_study: Option<String> = None;
     let mut expected_for: Option<String> = None;
@@ -448,6 +457,11 @@ fn load_and_validate_stack(
                 path: path.clone(),
                 attribute: "MediaStorageSOPInstanceUID",
                 detail: format!("file meta '{meta_sop}' disagrees with dataset '{sop_uid}'"),
+            });
+        }
+        if !seen_sops.insert(sop_uid.clone()) {
+            return Err(DicomError::InvalidGeometry {
+                reason: format!("duplicate source SOPInstanceUID '{sop_uid}' in reference stack"),
             });
         }
         let series_uid = read_trimmed_str(inner, tags::SERIES_INSTANCE_UID).ok_or_else(|| {
@@ -587,30 +601,55 @@ fn load_and_validate_stack(
             row_spacing_mm: spacing[0],
             column_spacing_mm: spacing[1],
         };
-        if let Some(prev) = expected_plane {
-            let ori_diff = (0..3)
-                .map(|i| {
-                    (prev.row_direction[i] - plane.row_direction[i])
-                        .abs()
-                        .max((prev.column_direction[i] - plane.column_direction[i]).abs())
-                })
-                .fold(0.0_f64, f64::max);
-            if prev.rows != plane.rows
-                || prev.columns != plane.columns
-                || ori_diff > ORIENTATION_TOLERANCE
-                || (prev.row_spacing_mm - plane.row_spacing_mm).abs() > PIXEL_SPACING_TOLERANCE_MM
-                || (prev.column_spacing_mm - plane.column_spacing_mm).abs()
-                    > PIXEL_SPACING_TOLERANCE_MM
-            {
+        match expected_dims {
+            Some(prev) if prev != (rows, columns) => {
                 return Err(DicomError::InvalidGeometry {
                     reason: format!(
-                        "slice '{}' plane geometry differs from series",
-                        path.display()
+                        "slice '{}' dimensions ({rows}x{columns}) differ from series ({}x{})",
+                        path.display(),
+                        prev.0,
+                        prev.1
                     ),
                 });
             }
-        } else {
-            expected_plane = Some(plane);
+            None => expected_dims = Some((rows, columns)),
+            _ => {}
+        }
+        let mut lo_r = min_row_dir.unwrap_or(row_dir);
+        let mut hi_r = max_row_dir.unwrap_or(row_dir);
+        let mut lo_c = min_col_dir.unwrap_or(col_dir);
+        let mut hi_c = max_col_dir.unwrap_or(col_dir);
+        for axis in 0..3 {
+            lo_r[axis] = lo_r[axis].min(row_dir[axis]);
+            hi_r[axis] = hi_r[axis].max(row_dir[axis]);
+            lo_c[axis] = lo_c[axis].min(col_dir[axis]);
+            hi_c[axis] = hi_c[axis].max(col_dir[axis]);
+        }
+        min_row_dir = Some(lo_r);
+        max_row_dir = Some(hi_r);
+        min_col_dir = Some(lo_c);
+        max_col_dir = Some(hi_c);
+        let lo_rs = min_row_sp.map_or(spacing[0], |v| v.min(spacing[0]));
+        let hi_rs = max_row_sp.map_or(spacing[0], |v| v.max(spacing[0]));
+        let lo_cs = min_col_sp.map_or(spacing[1], |v| v.min(spacing[1]));
+        let hi_cs = max_col_sp.map_or(spacing[1], |v| v.max(spacing[1]));
+        min_row_sp = Some(lo_rs);
+        max_row_sp = Some(hi_rs);
+        min_col_sp = Some(lo_cs);
+        max_col_sp = Some(hi_cs);
+        let ori_spread = (0..3)
+            .map(|i| (hi_r[i] - lo_r[i]).max(hi_c[i] - lo_c[i]))
+            .fold(0.0_f64, f64::max);
+        if ori_spread > ORIENTATION_TOLERANCE
+            || (hi_rs - lo_rs) > PIXEL_SPACING_TOLERANCE_MM
+            || (hi_cs - lo_cs) > PIXEL_SPACING_TOLERANCE_MM
+        {
+            return Err(DicomError::InvalidGeometry {
+                reason: format!(
+                    "slice '{}' plane geometry differs from series",
+                    path.display()
+                ),
+            });
         }
 
         let projection = dot(pos, plane.slice_normal());
@@ -619,6 +658,7 @@ fn load_and_validate_stack(
         loaded.push(ValidatedSourceSlice {
             object: template,
             sop_instance_uid: sop_uid,
+            plane,
             position_lps: pos,
             projection,
         });
@@ -647,10 +687,12 @@ fn load_and_validate_stack(
         }
     }
 
-    let plane = expected_plane.ok_or_else(|| DicomError::InvalidGeometry {
-        reason: "no valid slices".to_string(),
-    })?;
-    Ok((plane, loaded))
+    if loaded.is_empty() {
+        return Err(DicomError::InvalidGeometry {
+            reason: "no valid slices".to_string(),
+        });
+    }
+    Ok(loaded)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
@@ -1539,5 +1581,131 @@ mod tests {
         )
         .is_err());
         assert!(!out_extreme.exists());
+    }
+
+    #[test]
+    fn samples_each_slice_using_its_own_header_geometry_and_rejects_duplicate_source_sops() {
+        let temp = tempfile::tempdir().unwrap();
+        let series_uid = new_uid();
+        let study_uid = new_uid();
+        let for_uid = new_uid();
+
+        let make_slice = |name: &str, sop: &str, z: f64, col_spacing: &str| {
+            let mut obj = InMemDicomObject::new_empty();
+            put_str(
+                &mut obj,
+                tags::SOP_CLASS_UID,
+                VR::UI,
+                CLASSIC_MR_IMAGE_STORAGE,
+            );
+            put_str(&mut obj, tags::SOP_INSTANCE_UID, VR::UI, sop);
+            put_str(&mut obj, tags::SERIES_INSTANCE_UID, VR::UI, &series_uid);
+            put_str(&mut obj, tags::STUDY_INSTANCE_UID, VR::UI, &study_uid);
+            put_str(&mut obj, tags::FRAME_OF_REFERENCE_UID, VR::UI, &for_uid);
+            put_str(&mut obj, tags::PATIENT_ID, VR::LO, "P1");
+            put_u16(&mut obj, tags::ROWS, 2);
+            put_u16(&mut obj, tags::COLUMNS, 2);
+            put_str(
+                &mut obj,
+                tags::PIXEL_SPACING,
+                VR::DS,
+                format!("1.0000\\{col_spacing}"),
+            );
+            put_str(
+                &mut obj,
+                tags::IMAGE_ORIENTATION_PATIENT,
+                VR::DS,
+                "1\\0\\0\\0\\1\\0",
+            );
+            put_str(
+                &mut obj,
+                tags::IMAGE_POSITION_PATIENT,
+                VR::DS,
+                format!("0\\0\\{z}"),
+            );
+            obj.put_element(DataElement::new(
+                tags::PIXEL_DATA,
+                VR::OW,
+                PrimitiveValue::U16(vec![100_u16; 4].into()),
+            ));
+            let path = temp.path().join(name);
+            obj.with_meta(
+                FileMetaTableBuilder::new()
+                    .transfer_syntax(uids::EXPLICIT_VR_LITTLE_ENDIAN)
+                    .media_storage_sop_class_uid(CLASSIC_MR_IMAGE_STORAGE)
+                    .media_storage_sop_instance_uid(sop),
+            )
+            .unwrap()
+            .write_to_file(&path)
+            .unwrap();
+            path
+        };
+
+        // Voxel i=0 sits at LPS x = 0.50045 (covers [0.00045, 1.00045) -> label 3);
+        // voxel i=1 sits at LPS x = 1.50045 (covers [1.00045, 2.00045) -> label 7).
+        // Therefore col=1 with spacing 1.0000 (LPS x=1.0000) maps to label 3, whereas
+        // col=1 with spacing 1.0009 (LPS x=1.0009) maps to label 7, regardless of input order.
+        let mut arr = Array3::from_elem((2, 2, 2), 3.0_f32);
+        for j in 0..2 {
+            for k in 0..2 {
+                arr[[1, j, k]] = 7.0_f32;
+            }
+        }
+        let vol = NiftiVolume::from_array(
+            arr,
+            [
+                [-1.0, 0.0, 0.0, -0.50045],
+                [0.0, -1.0, 0.0, 0.0],
+                [0.0, 0.0, 3.0, 0.0],
+                [0.0, 0.0, 0.0, 1.0],
+            ],
+        )
+        .unwrap();
+        let mode = DerivedOutputMode::LabelMap {
+            series_description: "Labels".to_string(),
+            image_type: "DERIVED\\PRIMARY\\LABEL".to_string(),
+            derivation_description: "test".to_string(),
+        };
+
+        let sop_a = new_uid();
+        let sop_b = new_uid();
+        let slice_a = make_slice("sp_a.dcm", &sop_a, 0.0, "1.0000");
+        let slice_b = make_slice("sp_b.dcm", &sop_b, 3.0, "1.0009");
+
+        for (label, order) in [
+            ("forward", vec![slice_a.clone(), slice_b.clone()]),
+            ("reversed", vec![slice_b.clone(), slice_a.clone()]),
+        ] {
+            let out_dir = temp.path().join(format!("out_geom_{label}"));
+            let written = write_derived_classic_series(&vol, &order, &out_dir, 1, &mode).unwrap();
+            assert_eq!(written.len(), 2);
+            let px0: Vec<u16> = open_file(&written[0])
+                .unwrap()
+                .element(tags::PIXEL_DATA)
+                .unwrap()
+                .to_multi_int()
+                .unwrap();
+            let px1: Vec<u16> = open_file(&written[1])
+                .unwrap()
+                .element(tags::PIXEL_DATA)
+                .unwrap()
+                .to_multi_int()
+                .unwrap();
+            // Slice 0 (z=0, col spacing 1.0000): (row=0, col=1) -> index 1 => label 3.
+            assert_eq!(px0[1], 3, "{label}: z=0 col=1 must match 1.0000 spacing");
+            // Slice 1 (z=3, col spacing 1.0009): (row=0, col=1) -> index 1 => label 7.
+            assert_eq!(px1[1], 7, "{label}: z=3 col=1 must match 1.0009 spacing");
+        }
+
+        // Duplicate source SOPInstanceUID across two positions must be rejected before writing.
+        let shared_sop = new_uid();
+        let dup_1 = make_slice("dup_sop_1.dcm", &shared_sop, 0.0, "1.0000");
+        let dup_2 = make_slice("dup_sop_2.dcm", &shared_sop, 3.0, "1.0000");
+        let out_dup = temp.path().join("out_dup_sop");
+        assert!(matches!(
+            write_derived_classic_series(&vol, &[dup_1, dup_2], &out_dup, 1, &mode),
+            Err(DicomError::InvalidGeometry { .. })
+        ));
+        assert!(!out_dup.exists());
     }
 }

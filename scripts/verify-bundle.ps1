@@ -98,4 +98,11 @@ foreach ($FileItem in $ActualFiles) {
     }
 }
 
+foreach ($RequiredNotice in @('neurodesk-pride.LICENSE', 'THIRD_PARTY_NOTICES.txt')) {
+    $Matched = @($ActualFiles | Where-Object { $_.Name -ieq $RequiredNotice -and $_.Length -gt 0 })
+    if ($Matched.Count -eq 0) {
+        throw "Required license/notice file missing or empty in bundle: $RequiredNotice"
+    }
+}
+
 Write-Host "Verified $($Entries.Count) bundled files against BUNDLE-MANIFEST.txt"

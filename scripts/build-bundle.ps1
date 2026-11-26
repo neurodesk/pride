@@ -53,6 +53,10 @@ Copy-Item -LiteralPath 'perl\pride-launch.pl' -Destination $PackageDir
 Copy-Item -LiteralPath $ManifestPath -Destination (Join-Path $PackageDir 'app.toml')
 Copy-Item -LiteralPath $RunnerExe -Destination (Join-Path $PackageDir 'pride-runner.exe')
 Copy-Item -LiteralPath 'LICENSE' -Destination (Join-Path $PackageDir 'neurodesk-pride.LICENSE')
+if (-not (Test-Path -LiteralPath 'THIRD_PARTY_NOTICES.txt')) {
+    throw "Required third-party notices file not found: THIRD_PARTY_NOTICES.txt"
+}
+Copy-Item -LiteralPath 'THIRD_PARTY_NOTICES.txt' -Destination (Join-Path $PackageDir 'THIRD_PARTY_NOTICES.txt')
 Copy-Item -LiteralPath $XmlFiles[0].FullName -Destination $ConfigDir
 
 if ($VcRuntimeDir) {

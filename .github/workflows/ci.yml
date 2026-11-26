@@ -16,7 +16,7 @@ jobs:
       - run: cargo fmt --all --check
       - run: cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
       - run: cargo test --workspace --all-features --locked
-      - name: Verify app manifests and PRIDE XML sync
+      - name: Verify app manifests, PRIDE XML sync, and third-party notices
         run: |
           for dir in apps/*; do
             manifest="$dir/app.toml"
@@ -24,6 +24,34 @@ jobs:
             cargo run --locked -p pride-runner -- validate-manifest --manifest "$manifest"
             cargo run --locked -p pride-runner -- check-xml --manifest "$manifest" --xml "$xml"
           done
+          python3 - <<'PY'
+          import json, subprocess, sys
+          meta = json.loads(subprocess.check_output(["cargo", "metadata", "--format-version", "1", "--locked", "--filter-platform", "x86_64-pc-windows-msvc"]))
+          pkgs = {p["id"]: p for p in meta["packages"]}
+          nodes = {n["id"]: n for n in meta["resolve"]["nodes"]}
+          ws = set(meta["workspace_members"])
+          runner = [p["id"] for p in meta["packages"] if p["name"] == "pride-runner"][0]
+          seen, stack = set(), [runner]
+          while stack:
+              cur = stack.pop()
+              if cur in seen:
+                  continue
+              seen.add(cur)
+              for d in nodes[cur]["deps"]:
+                  if any(k["kind"] is None for k in d["dep_kinds"]):
+                      stack.append(d["pkg"])
+          notices = open("THIRD_PARTY_NOTICES.txt", encoding="utf-8").read()
+          missing = []
+          for pkg_id in seen:
+              if pkg_id in ws:
+                  continue
+              label = "{} {}".format(pkgs[pkg_id]["name"], pkgs[pkg_id]["version"])
+              if f"- {label} " not in notices:
+                  missing.append(label)
+          if missing:
+              sys.exit(f"Missing crates in THIRD_PARTY_NOTICES.txt: {missing}")
+          print(f"Verified all {sum(1 for i in seen if i not in ws)} Windows runtime crates in THIRD_PARTY_NOTICES.txt")
+          PY
       - name: Check Perl trampoline syntax and tests
         run: |
           perl -c perl/pride-launch.pl
@@ -52,3 +80,4 @@ jobs:
         with:
           name: neurodesk-pride-probe-windows-x64
           path: dist/probe
+          retention-days: 1

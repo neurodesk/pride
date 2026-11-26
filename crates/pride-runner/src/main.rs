@@ -1225,8 +1225,10 @@ mod tests {
             &split_nbsp_log,
         );
         let msg = enriched.to_string();
-        assert!(msg.contains("fatal error"));
-        assert!(msg.contains("occurred"));
+        assert!(
+            msg.ends_with("; output: fatal error \u{FFFD}\u{FFFD} occurred"),
+            "unexpected 2-byte NBSP enriched error: {msg:?}"
+        );
         assert!(!msg.contains('\u{00A0}'));
 
         // 2 ASCII spaces + 1,400 three-byte EM SPACEs (4,202 bytes): splits a 3-byte UTF-8
@@ -1243,6 +1245,12 @@ mod tests {
             },
             &split_em_log,
         );
-        assert!(enriched_3.to_string().contains("split-3byte-ok"));
+        let msg_3 = enriched_3.to_string();
+        assert!(
+            msg_3.ends_with("; output: split-3byte-ok"),
+            "unexpected 3-byte EM SPACE enriched error: {msg_3:?}"
+        );
+        assert!(!msg_3.contains('\u{FFFD}'));
+        assert!(!msg_3.contains('\u{2003}'));
     }
 }

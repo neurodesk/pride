@@ -676,13 +676,28 @@ mod windows_tests {
         fs::write(&victim, "keep-me-intact").unwrap();
         let dotdot_path = victim.join("..");
         let err = open_log_no_symlink(&dotdot_path).unwrap_err();
-        assert!(matches!(err, PrideError::Io { .. }));
+        assert!(matches!(
+            err,
+            PrideError::Io { action, ref source, .. }
+                if action == "validating child log filename"
+                    && source.kind() == std::io::ErrorKind::InvalidInput
+        ));
         let dot_path = victim.join(".");
         let err = open_log_no_symlink(&dot_path).unwrap_err();
-        assert!(matches!(err, PrideError::Io { .. }));
+        assert!(matches!(
+            err,
+            PrideError::Io { action, ref source, .. }
+                if action == "validating child log filename"
+                    && source.kind() == std::io::ErrorKind::InvalidInput
+        ));
         let drive_rel = Path::new("C:existing.txt");
         let err = open_log_no_symlink(drive_rel).unwrap_err();
-        assert!(matches!(err, PrideError::Io { .. }));
+        assert!(matches!(
+            err,
+            PrideError::Io { action, ref source, .. }
+                if action == "validating Windows drive-relative child log path"
+                    && source.kind() == std::io::ErrorKind::InvalidInput
+        ));
         assert_eq!(fs::read_to_string(&victim).unwrap(), "keep-me-intact");
     }
 }
