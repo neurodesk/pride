@@ -48,10 +48,12 @@ impl PlaneGeometry {
     }
 }
 
-/// 3D NIfTI volume with its inverse RAS affine (in millimeters) for physical-coordinate sampling.
+/// 3D NIfTI volume with its RAS affine and inverse affine (in millimeters) for physical-coordinate
+/// sampling and direct NIfTI-grid DICOM export.
 #[derive(Debug, Clone)]
 pub struct NiftiVolume {
     data: Array3<f32>,
+    affine: [[f64; 4]; 4],
     inv_affine: [[f64; 4]; 4],
 }
 
@@ -88,7 +90,11 @@ impl NiftiVolume {
                 path: path.to_path_buf(),
                 detail: format!("expected 3D NIfTI volume: {err}"),
             })?;
-        Ok(Self { data, inv_affine })
+        Ok(Self {
+            data,
+            affine,
+            inv_affine,
+        })
     }
 
     /// Construct from an in-memory 3D array and a 4x4 voxel-to-RAS affine in millimeters.
@@ -100,7 +106,26 @@ impl NiftiVolume {
             path: std::path::PathBuf::from("<memory>"),
             detail: "affine matrix is singular".to_string(),
         })?;
-        Ok(Self { data, inv_affine })
+        Ok(Self {
+            data,
+            affine,
+            inv_affine,
+        })
+    }
+
+    /// 3D voxel dimensions `(nx, ny, nz)`.
+    pub fn shape(&self) -> (usize, usize, usize) {
+        self.data.dim()
+    }
+
+    /// 4x4 voxel-to-RAS affine in millimeters.
+    pub fn affine_ras_mm(&self) -> [[f64; 4]; 4] {
+        self.affine
+    }
+
+    /// Read one voxel value at `(i, j, k)`.
+    pub fn voxel(&self, i: usize, j: usize, k: usize) -> f32 {
+        self.data[[i, j, k]]
     }
 
     /// Convert a DICOM LPS coordinate (mm) to continuous NIfTI voxel indices `(i, j, k)`.

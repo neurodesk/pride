@@ -11,6 +11,7 @@ use pride_core::manifest::{sha256_reader, AppManifest};
 use pride_core::paths::{discover_export_dir, JobWorkspace, PrideEnvironment};
 use pride_core::process::run_captured;
 use pride_dicom::probe::probe_directory;
+use pride_dicom::provenance::check_source_directory;
 use sysinfo::{MemoryRefreshKind, RefreshKind, System};
 
 #[derive(Debug, Parser)]
@@ -64,6 +65,16 @@ enum Command {
         /// Optional log file path for external self-check output.
         #[arg(long)]
         log: Option<PathBuf>,
+    },
+
+    /// Validate an exported DICOM directory for single-patient, single-study, and Enhanced MR
+    /// integrity before running any processing engine.
+    CheckSource {
+        /// Exported DICOM_<id> directory to validate.
+        dicom_dir: PathBuf,
+        /// Allow Enhanced MR Image Storage files (defaults to false, matching Classic MR apps).
+        #[arg(long, default_value_t = false)]
+        allow_enhanced_mr: bool,
     },
 
     /// Phase 0 scanner probe: inspect an exported DICOM directory (Classic & Enhanced MR)
@@ -147,6 +158,20 @@ fn main() -> Result<()> {
             let root = resolve_bundle_dir(&manifest, bundle_dir.as_deref());
             run_self_check(&loaded, &root, log.as_deref())?;
             println!("Self-check passed for {} {}", loaded.id, loaded.version);
+        }
+        Command::CheckSource {
+            dicom_dir,
+            allow_enhanced_mr,
+        } => {
+            let summary = check_source_directory(&dicom_dir, allow_enhanced_mr)
+                .with_context(|| format!("checking source DICOM export {}", dicom_dir.display()))?;
+            println!(
+                "Verified source DICOM export {} (StudyInstanceUID={}, classic MR={}, enhanced MR={})",
+                dicom_dir.display(),
+                summary.study_uid,
+                summary.classic_mr_count,
+                summary.enhanced_mr_count
+            );
         }
         Command::Probe {
             dicom_dir,
@@ -253,6 +278,14 @@ fn main() -> Result<()> {
             .context("exporting source DICOM via PrideImportExport")?;
 
             let export_dir = discover_export_dir(&workspace.input_dir)?;
+            check_source_directory(&export_dir, loaded.inputs.allow_enhanced_mr).with_context(
+                || {
+                    format!(
+                        "source integrity preflight failed for exported directory {}",
+                        export_dir.display()
+                    )
+                },
+            )?;
             let (catalog, probe_report) = probe_directory(&export_dir, false)?;
             if !catalog.unreadable_files.is_empty() {
                 bail!(

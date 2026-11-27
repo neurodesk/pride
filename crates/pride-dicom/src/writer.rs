@@ -27,6 +27,10 @@ use crate::{
 const ORIENTATION_TOLERANCE: f64 = 1e-4;
 const PIXEL_SPACING_TOLERANCE_MM: f64 = 1e-3;
 const SLICE_SPACING_TOLERANCE_MM: f64 = 0.02;
+const SOURCE_SPACING_REUSE_TOLERANCE_MM: f64 = 1e-4;
+const PLANE_COINCIDENCE_TOLERANCE_MM: f64 = 0.05;
+const PLANE_COSINE_MIN: f64 = 0.999;
+const ORTHOGONALITY_TOLERANCE: f64 = 1e-4;
 
 /// Metadata describing one derived output series to write onto a reference Classic MR stack.
 #[derive(Debug, Clone)]
@@ -384,6 +388,497 @@ pub fn write_derived_classic_series(
                 })?;
             // Record ownership immediately after create_new succeeds so any subsequent error
             // rolls back only files created by this call.
+            created_files.push(out_path.clone());
+            file.write_all(BufWriter::new(out_file))
+                .map_err(|err| DicomError::DicomWrite {
+                    path: out_path,
+                    detail: err.to_string(),
+                })?;
+        }
+        Ok(())
+    })();
+
+    if let Err(err) = write_result {
+        for owned in &created_files {
+            let _ = fs::remove_file(owned);
+        }
+        return Err(err);
+    }
+
+    Ok(created_files)
+}
+
+/// Reuse a clean source DICOM `DS` string when a matched source slice already carries the same
+/// physical spacing (within `1e-4 mm`), avoiding float32 NIfTI affine rounding noise such as
+/// `1.09999994200553` for a `1.1` mm source.
+pub fn source_ds_if_close(object: &InMemDicomObject, tag: Tag, expected: &[f64]) -> Option<String> {
+    let raw = object.element(tag).ok()?.to_str().ok()?;
+    let parts: Vec<&str> = raw
+        .trim_end_matches(['\0', ' '])
+        .split('\\')
+        .map(str::trim)
+        .collect();
+    if parts.len() != expected.len() {
+        return None;
+    }
+    for (part, &target) in parts.iter().zip(expected.iter()) {
+        if part.is_empty() || part.len() > 16 {
+            return None;
+        }
+        let parsed: f64 = part.parse().ok()?;
+        if !parsed.is_finite()
+            || parsed <= 0.0
+            || (parsed - target).abs() > SOURCE_SPACING_REUSE_TOLERANCE_MM
+        {
+            return None;
+        }
+    }
+    Some(parts.join("\\"))
+}
+
+/// Write a 3D NIfTI volume directly on its own orthogonal physical LPS voxel grid (without
+/// resampling back onto the source stack), cloning matched source slices per plane when they
+/// coincide within `0.05 mm`.
+///
+/// Useful for apps that produce cropped or axial-working-grid NIfTI maps (for example, oblique
+/// QSMxT Chimaps):
+/// - Preserves exact LPS physical coordinates via `diag(-1, -1, +1)`.
+/// - Reuses clean source `PixelSpacing` / `SliceThickness` / `SpacingBetweenSlices` DS strings on
+///   matched slices when within `1e-4 mm`.
+/// - Emits `SourceImageSequence` only on planes coinciding with a validated source slice, and
+///   mints a fresh `FrameOfReferenceUID` when no output slice coincides with the source stack.
+///
+/// # Errors
+/// Returns [`DicomError`] if the source stack is invalid, the NIfTI grid is non-orthogonal or has
+/// invalid dimensions, output files already exist, or writing fails.
+pub fn write_nifti_grid_classic_series(
+    volume: &NiftiVolume,
+    reference_slice_paths: &[PathBuf],
+    output_dir: &Path,
+    series_index: usize,
+    mode: &DerivedOutputMode,
+) -> Result<Vec<PathBuf>> {
+    if reference_slice_paths.is_empty() {
+        return Err(DicomError::InvalidGeometry {
+            reason: "reference slice list is empty".to_string(),
+        });
+    }
+    let slices = load_and_validate_stack(reference_slice_paths)?;
+    let (nx, ny, nz) = volume.shape();
+    if nx == 0 || ny == 0 || nz == 0 {
+        return Err(DicomError::InvalidGeometry {
+            reason: format!("NIfTI volume has empty dimension ({nx}, {ny}, {nz})"),
+        });
+    }
+
+    let affine = volume.affine_ras_mm();
+    let ras_to_lps = |v: [f64; 3]| [-v[0], -v[1], v[2]];
+    let col_step = ras_to_lps([affine[0][0], affine[1][0], affine[2][0]]);
+    let row_step = ras_to_lps([affine[0][1], affine[1][1], affine[2][1]]);
+    let slice_step = ras_to_lps([affine[0][2], affine[1][2], affine[2][2]]);
+    let origin_lps = ras_to_lps([affine[0][3], affine[1][3], affine[2][3]]);
+
+    let col_spacing = norm(col_step);
+    let row_spacing = norm(row_step);
+    let slice_spacing = norm(slice_step);
+    if ![col_spacing, row_spacing, slice_spacing]
+        .iter()
+        .all(|s| s.is_finite() && *s > 0.0)
+    {
+        return Err(DicomError::InvalidGeometry {
+            reason: "NIfTI affine has non-positive voxel spacing".to_string(),
+        });
+    }
+    if dot(col_step, row_step).abs() > col_spacing * row_spacing * ORTHOGONALITY_TOLERANCE
+        || dot(col_step, slice_step).abs() > col_spacing * slice_spacing * ORTHOGONALITY_TOLERANCE
+        || dot(row_step, slice_step).abs() > row_spacing * slice_spacing * ORTHOGONALITY_TOLERANCE
+    {
+        return Err(DicomError::InvalidGeometry {
+            reason: "NIfTI affine axes are not orthogonal; resample onto the source stack instead"
+                .to_string(),
+        });
+    }
+
+    let row_dir = [
+        col_step[0] / col_spacing,
+        col_step[1] / col_spacing,
+        col_step[2] / col_spacing,
+    ];
+    let col_dir = [
+        row_step[0] / row_spacing,
+        row_step[1] / row_spacing,
+        row_step[2] / row_spacing,
+    ];
+    let slice_normal = cross(row_dir, col_dir);
+
+    let rows_u16 = u16::try_from(ny).map_err(|_| DicomError::InvalidGeometry {
+        reason: format!("NIfTI row count {ny} exceeds DICOM u16 limit"),
+    })?;
+    let cols_u16 = u16::try_from(nx).map_err(|_| DicomError::InvalidGeometry {
+        reason: format!("NIfTI column count {nx} exceeds DICOM u16 limit"),
+    })?;
+
+    let mut matched_source: Vec<Option<usize>> = Vec::with_capacity(nz);
+    for k in 0..nz {
+        let ipp = [
+            origin_lps[0] + k as f64 * slice_step[0],
+            origin_lps[1] + k as f64 * slice_step[1],
+            origin_lps[2] + k as f64 * slice_step[2],
+        ];
+        let found = slices.iter().position(|src| {
+            src.plane.rows == ny
+                && src.plane.columns == nx
+                && dot(src.plane.row_direction, row_dir) >= PLANE_COSINE_MIN
+                && dot(src.plane.column_direction, col_dir) >= PLANE_COSINE_MIN
+                && (src.plane.row_spacing_mm - row_spacing).abs() <= PIXEL_SPACING_TOLERANCE_MM
+                && (src.plane.column_spacing_mm - col_spacing).abs() <= PIXEL_SPACING_TOLERANCE_MM
+                && norm([
+                    src.position_lps[0] - ipp[0],
+                    src.position_lps[1] - ipp[1],
+                    src.position_lps[2] - ipp[2],
+                ]) <= PLANE_COINCIDENCE_TOLERANCE_MM
+        });
+        matched_source.push(found);
+    }
+    let any_plane_matched = matched_source.iter().any(Option::is_some);
+    let derived_frame_uid = if any_plane_matched {
+        read_trimmed_str(&slices[0].object, tags::FRAME_OF_REFERENCE_UID).unwrap_or_else(new_uid)
+    } else {
+        new_uid()
+    };
+
+    // Encode pixels directly from NIfTI voxels `(x = col, y = row, z = slice)`.
+    let (pixel_slices, slope, intercept, rescale_type, rwvm, window, is_quantitative) = match mode {
+        DerivedOutputMode::LabelMap { .. } => {
+            let mut max_label = 0_u16;
+            let mut encoded = Vec::with_capacity(nz);
+            for k in 0..nz {
+                let mut buf = Vec::with_capacity(nx * ny);
+                for r in 0..ny {
+                    for c in 0..nx {
+                        let v = volume.voxel(c, r, k);
+                        let code = if v.is_finite() && v > 0.0 {
+                            let rounded = v.round();
+                            if rounded >= f32::from(u16::MAX) {
+                                u16::MAX
+                            } else {
+                                rounded as u16
+                            }
+                        } else {
+                            0
+                        };
+                        max_label = max_label.max(code);
+                        buf.push(code);
+                    }
+                }
+                encoded.push(buf);
+            }
+            let (wc, ww) = label_window(max_label);
+            (
+                encoded,
+                1.0,
+                0.0,
+                "US".to_string(),
+                None,
+                Some((wc, ww)),
+                false,
+            )
+        }
+        DerivedOutputMode::QuantitativeMap {
+            rescale_type,
+            lut_label,
+            lut_explanation,
+            ucum_code,
+            ucum_meaning,
+            fixed_rescale,
+            window,
+            ..
+        } => {
+            let scale = match fixed_rescale {
+                Some((s, i)) => QuantitativeRescale::fixed(*s, *i)?,
+                None => {
+                    let mut finite = Vec::with_capacity(nx * ny * nz);
+                    for k in 0..nz {
+                        for r in 0..ny {
+                            for c in 0..nx {
+                                let v = volume.voxel(c, r, k);
+                                if v.is_finite() {
+                                    finite.push(v);
+                                }
+                            }
+                        }
+                    }
+                    QuantitativeRescale::dynamic_from_finite(finite)?
+                }
+            };
+            let mut encoded = Vec::with_capacity(nz);
+            for k in 0..nz {
+                let mut buf = Vec::with_capacity(nx * ny);
+                for r in 0..ny {
+                    for c in 0..nx {
+                        let v = volume.voxel(c, r, k);
+                        let opt = v.is_finite().then_some(v);
+                        buf.push(scale.encode(opt)?);
+                    }
+                }
+                encoded.push(buf);
+            }
+            let rwvm_item =
+                scale.build_rwvm_item(lut_label, lut_explanation, ucum_code, ucum_meaning);
+            (
+                encoded,
+                scale.slope,
+                scale.intercept,
+                rescale_type.clone(),
+                Some(rwvm_item),
+                window.clone(),
+                true,
+            )
+        }
+    };
+
+    if slices.iter().any(|s| {
+        find_private_creator_block(&s.object, PHILIPS_MR_GROUP, PHILIPS_MR_IMAGING_DD_001).is_some()
+    }) {
+        let philips_scale = (1.0 / slope) as f32;
+        let philips_intercept = intercept as f32;
+        if !philips_scale.is_finite() || philips_scale <= 0.0 || !philips_intercept.is_finite() {
+            return Err(DicomError::Scaling {
+                reason: format!(
+                    "rescale (slope={slope}, intercept={intercept}) cannot be represented as finite f32 Philips private scaling"
+                ),
+            });
+        }
+    }
+
+    fs::create_dir_all(output_dir).map_err(|source| DicomError::Io {
+        action: "creating derived DICOM directory",
+        path: output_dir.to_path_buf(),
+        source,
+    })?;
+    let new_series_uid = new_uid();
+    let mut created_files = Vec::with_capacity(nz);
+
+    let write_result: Result<()> = (|| {
+        for (k, pixels) in pixel_slices.into_iter().enumerate() {
+            let matched_idx = matched_source[k];
+            let template = &slices[matched_idx.unwrap_or(0)];
+            let mut object = template.object.clone();
+            strip_stale_source_tags(&mut object);
+
+            let new_sop_uid = new_uid();
+            let (series_description, image_type, derivation_description) = match mode {
+                DerivedOutputMode::LabelMap {
+                    series_description,
+                    image_type,
+                    derivation_description,
+                }
+                | DerivedOutputMode::QuantitativeMap {
+                    series_description,
+                    image_type,
+                    derivation_description,
+                    ..
+                } => (series_description, image_type, derivation_description),
+            };
+
+            let ipp = [
+                origin_lps[0] + k as f64 * slice_step[0],
+                origin_lps[1] + k as f64 * slice_step[1],
+                origin_lps[2] + k as f64 * slice_step[2],
+            ];
+            let slice_location = dot(ipp, slice_normal);
+
+            let pixel_spacing_ds = matched_idx
+                .and_then(|_| {
+                    source_ds_if_close(&object, tags::PIXEL_SPACING, &[row_spacing, col_spacing])
+                })
+                .unwrap_or_else(|| {
+                    format!("{}\\{}", format_ds(row_spacing), format_ds(col_spacing))
+                });
+            let slice_thickness_ds = matched_idx
+                .and_then(|_| source_ds_if_close(&object, tags::SLICE_THICKNESS, &[slice_spacing]))
+                .unwrap_or_else(|| format_ds(slice_spacing));
+            let spacing_between_slices_ds = matched_idx
+                .and_then(|_| {
+                    source_ds_if_close(&object, tags::SPACING_BETWEEN_SLICES, &[slice_spacing])
+                })
+                .unwrap_or_else(|| format_ds(slice_spacing));
+
+            put_str(
+                &mut object,
+                tags::SOP_CLASS_UID,
+                VR::UI,
+                CLASSIC_MR_IMAGE_STORAGE,
+            );
+            put_str(&mut object, tags::SOP_INSTANCE_UID, VR::UI, &new_sop_uid);
+            put_str(
+                &mut object,
+                tags::SERIES_INSTANCE_UID,
+                VR::UI,
+                &new_series_uid,
+            );
+            put_str(
+                &mut object,
+                tags::FRAME_OF_REFERENCE_UID,
+                VR::UI,
+                &derived_frame_uid,
+            );
+            put_str(&mut object, tags::IMAGE_TYPE, VR::CS, image_type);
+            put_str(
+                &mut object,
+                tags::SERIES_DESCRIPTION,
+                VR::LO,
+                series_description,
+            );
+            put_str(
+                &mut object,
+                tags::DERIVATION_DESCRIPTION,
+                VR::ST,
+                derivation_description,
+            );
+            put_str(
+                &mut object,
+                tags::INSTANCE_NUMBER,
+                VR::IS,
+                (k + 1).to_string(),
+            );
+            put_str(
+                &mut object,
+                tags::IMAGE_POSITION_PATIENT,
+                VR::DS,
+                ipp.iter()
+                    .map(|v| format_ds(*v))
+                    .collect::<Vec<_>>()
+                    .join("\\"),
+            );
+            put_str(
+                &mut object,
+                tags::IMAGE_ORIENTATION_PATIENT,
+                VR::DS,
+                [
+                    row_dir[0], row_dir[1], row_dir[2], col_dir[0], col_dir[1], col_dir[2],
+                ]
+                .iter()
+                .map(|v| format_ds(*v))
+                .collect::<Vec<_>>()
+                .join("\\"),
+            );
+            put_str(
+                &mut object,
+                tags::SLICE_LOCATION,
+                VR::DS,
+                format_ds(slice_location),
+            );
+            put_str(&mut object, tags::PIXEL_SPACING, VR::DS, pixel_spacing_ds);
+            put_str(
+                &mut object,
+                tags::SLICE_THICKNESS,
+                VR::DS,
+                slice_thickness_ds,
+            );
+            put_str(
+                &mut object,
+                tags::SPACING_BETWEEN_SLICES,
+                VR::DS,
+                spacing_between_slices_ds,
+            );
+            put_str(&mut object, tags::ECHO_TIME, VR::DS, "");
+
+            if let Some(src_idx) = matched_idx {
+                let source_item = InMemDicomObject::from_element_iter([
+                    DataElement::new(Tag(0x0008, 0x1150), VR::UI, CLASSIC_MR_IMAGE_STORAGE),
+                    DataElement::new(
+                        Tag(0x0008, 0x1155),
+                        VR::UI,
+                        slices[src_idx].sop_instance_uid.as_str(),
+                    ),
+                ]);
+                object.put_element(DataElement::new(
+                    tags::SOURCE_IMAGE_SEQUENCE,
+                    VR::SQ,
+                    DataSetSequence::from(vec![source_item]),
+                ));
+            } else {
+                object.remove_element(tags::SOURCE_IMAGE_SEQUENCE);
+            }
+
+            if let Some(ref rwvm_item) = rwvm {
+                object.put_element(DataElement::new(
+                    tags::REAL_WORLD_VALUE_MAPPING_SEQUENCE,
+                    VR::SQ,
+                    DataSetSequence::from(vec![rwvm_item.clone()]),
+                ));
+            }
+            if is_quantitative {
+                put_u16(&mut object, tags::PIXEL_PADDING_VALUE, 0);
+            }
+
+            put_u16(&mut object, tags::ROWS, rows_u16);
+            put_u16(&mut object, tags::COLUMNS, cols_u16);
+            put_u16(&mut object, tags::BITS_ALLOCATED, 16);
+            put_u16(&mut object, tags::BITS_STORED, 16);
+            put_u16(&mut object, tags::HIGH_BIT, 15);
+            put_u16(&mut object, tags::PIXEL_REPRESENTATION, 0);
+            put_u16(&mut object, tags::SAMPLES_PER_PIXEL, 1);
+            put_str(
+                &mut object,
+                tags::PHOTOMETRIC_INTERPRETATION,
+                VR::CS,
+                "MONOCHROME2",
+            );
+            put_str(&mut object, tags::RESCALE_SLOPE, VR::DS, format_ds(slope));
+            put_str(
+                &mut object,
+                tags::RESCALE_INTERCEPT,
+                VR::DS,
+                format_ds(intercept),
+            );
+            put_str(&mut object, tags::RESCALE_TYPE, VR::LO, &rescale_type);
+
+            if let Some((ref wc, ref ww)) = window {
+                put_str(&mut object, tags::WINDOW_CENTER, VR::DS, wc);
+                put_str(&mut object, tags::WINDOW_WIDTH, VR::DS, ww);
+            }
+
+            let win_pair = window.as_ref().map(|(c, w)| (c.as_str(), w.as_str()));
+            update_philips_derived_metadata(&mut object, k + 1, nz, slope, intercept, win_pair)?;
+
+            object.put_element(DataElement::new(
+                tags::PIXEL_DATA,
+                VR::OW,
+                PrimitiveValue::U16(pixels.into()),
+            ));
+
+            let file = object
+                .with_meta(
+                    FileMetaTableBuilder::new()
+                        .transfer_syntax(uids::EXPLICIT_VR_LITTLE_ENDIAN)
+                        .media_storage_sop_class_uid(CLASSIC_MR_IMAGE_STORAGE)
+                        .media_storage_sop_instance_uid(&new_sop_uid),
+                )
+                .map_err(|err| DicomError::DicomWrite {
+                    path: output_dir.to_path_buf(),
+                    detail: err.to_string(),
+                })?;
+
+            let out_path = output_dir.join(derived_filename(series_index, k + 1));
+            let out_file = OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&out_path)
+                .map_err(|err| {
+                    if err.kind() == io::ErrorKind::AlreadyExists {
+                        DicomError::OutputNotEmpty {
+                            path: out_path.clone(),
+                        }
+                    } else {
+                        DicomError::Io {
+                            action: "creating derived DICOM file",
+                            path: out_path.clone(),
+                            source: err,
+                        }
+                    }
+                })?;
             created_files.push(out_path.clone());
             file.write_all(BufWriter::new(out_file))
                 .map_err(|err| DicomError::DicomWrite {
@@ -2701,5 +3196,169 @@ mod tests {
             Err(DicomError::InvalidGeometry { .. })
         ));
         assert!(!out_same_orig.exists());
+    }
+
+    #[test]
+    fn nifti_grid_writer_reuses_clean_source_spacing_and_handles_off_plane_frame_uid() {
+        let temp = tempfile::tempdir().unwrap();
+        let study_uid = new_uid();
+        let series_uid = new_uid();
+        let source_for = new_uid();
+        let sop0 = new_uid();
+        let sop1 = new_uid();
+
+        let make_slice = |name: &str, sop: &str, z: f64| -> PathBuf {
+            let path = temp.path().join(name);
+            let mut obj = InMemDicomObject::new_empty();
+            put_str(
+                &mut obj,
+                tags::SOP_CLASS_UID,
+                VR::UI,
+                CLASSIC_MR_IMAGE_STORAGE,
+            );
+            put_str(&mut obj, tags::SOP_INSTANCE_UID, VR::UI, sop);
+            put_str(&mut obj, tags::STUDY_INSTANCE_UID, VR::UI, &study_uid);
+            put_str(&mut obj, tags::SERIES_INSTANCE_UID, VR::UI, &series_uid);
+            put_str(&mut obj, tags::FRAME_OF_REFERENCE_UID, VR::UI, &source_for);
+            put_str(&mut obj, tags::PATIENT_ID, VR::LO, "PAT-GRID");
+            put_str(
+                &mut obj,
+                tags::IMAGE_TYPE,
+                VR::CS,
+                "ORIGINAL\\PRIMARY\\M\\FFE",
+            );
+            put_str(
+                &mut obj,
+                tags::IMAGE_ORIENTATION_PATIENT,
+                VR::DS,
+                "1\\0\\0\\0\\1\\0",
+            );
+            put_str(
+                &mut obj,
+                tags::IMAGE_POSITION_PATIENT,
+                VR::DS,
+                format!("0\\0\\{z}"),
+            );
+            put_str(&mut obj, tags::PIXEL_SPACING, VR::DS, "1.1\\1.1");
+            put_str(&mut obj, tags::SLICE_THICKNESS, VR::DS, "2.0");
+            put_str(&mut obj, tags::SPACING_BETWEEN_SLICES, VR::DS, "2.0");
+            put_u16(&mut obj, tags::ROWS, 2);
+            put_u16(&mut obj, tags::COLUMNS, 2);
+            put_u16(&mut obj, tags::BITS_ALLOCATED, 16);
+            put_u16(&mut obj, tags::BITS_STORED, 16);
+            put_u16(&mut obj, tags::HIGH_BIT, 15);
+            put_u16(&mut obj, tags::PIXEL_REPRESENTATION, 0);
+            put_u16(&mut obj, tags::SAMPLES_PER_PIXEL, 1);
+            put_str(
+                &mut obj,
+                tags::PHOTOMETRIC_INTERPRETATION,
+                VR::CS,
+                "MONOCHROME2",
+            );
+            obj.put_element(DataElement::new(
+                tags::PIXEL_DATA,
+                VR::OW,
+                PrimitiveValue::U16(vec![10, 20, 30, 40].into()),
+            ));
+            obj.with_meta(
+                FileMetaTableBuilder::new()
+                    .transfer_syntax(uids::EXPLICIT_VR_LITTLE_ENDIAN)
+                    .media_storage_sop_class_uid(CLASSIC_MR_IMAGE_STORAGE)
+                    .media_storage_sop_instance_uid(sop),
+            )
+            .unwrap()
+            .write_to_file(&path)
+            .unwrap();
+            path
+        };
+
+        let s0 = make_slice("src0.dcm", &sop0, 0.0);
+        let s1 = make_slice("src1.dcm", &sop1, 2.0);
+        let mode = DerivedOutputMode::QuantitativeMap {
+            series_description: "QSM susceptibility map".to_string(),
+            image_type: "DERIVED\\PRIMARY\\OTHER\\QUANTITATIVE".to_string(),
+            derivation_description: "Direct NIfTI grid export".to_string(),
+            rescale_type: "PPM".to_string(),
+            lut_label: "QSM_PPM".to_string(),
+            lut_explanation: "Susceptibility in ppm".to_string(),
+            ucum_code: "10*-6".to_string(),
+            ucum_meaning: "parts per million".to_string(),
+            fixed_rescale: None,
+            window: None,
+        };
+
+        // 1. Matched grid with float32-noisy spacings: preserves source FrameOfReferenceUID,
+        // per-slice SourceImageSequence, and clean source spacing DS strings.
+        let matched_affine = [
+            [-1.10000002384186, 0.0, 0.0, 0.0],
+            [0.0, -1.09999994200553, 0.0, 0.0],
+            [0.0, 0.0, 1.99999967850243, 0.0],
+            [0.0, 0.0, 0.0, 1.0],
+        ];
+        let matched_vol = NiftiVolume::from_array(
+            ndarray::Array3::from_elem((2, 2, 2), 0.05_f32),
+            matched_affine,
+        )
+        .unwrap();
+        let out_matched = temp.path().join("out_matched");
+        let written = write_nifti_grid_classic_series(
+            &matched_vol,
+            &[s0.clone(), s1.clone()],
+            &out_matched,
+            1,
+            &mode,
+        )
+        .unwrap();
+        assert_eq!(written.len(), 2);
+        for (idx, expected_sop) in [&sop0, &sop1].into_iter().enumerate() {
+            let obj = open_file(&written[idx]).unwrap();
+            assert_eq!(
+                read_trimmed_str(&obj, tags::FRAME_OF_REFERENCE_UID).as_deref(),
+                Some(source_for.as_str())
+            );
+            assert_eq!(
+                read_trimmed_str(&obj, tags::PIXEL_SPACING).as_deref(),
+                Some("1.1\\1.1")
+            );
+            assert_eq!(
+                read_trimmed_str(&obj, tags::SLICE_THICKNESS).as_deref(),
+                Some("2.0")
+            );
+            let ref_sop = read_trimmed_str(
+                &obj.element(tags::SOURCE_IMAGE_SEQUENCE)
+                    .unwrap()
+                    .items()
+                    .unwrap()[0],
+                Tag(0x0008, 0x1155),
+            );
+            assert_eq!(ref_sop.as_deref(), Some(expected_sop.as_str()));
+        }
+
+        // 2. Off-plane grid (shifted by 10 mm): mints fresh FrameOfReferenceUID and omits
+        // SourceImageSequence rather than citing an unrelated slice.
+        let shifted_affine = [
+            [-1.1, 0.0, 0.0, -10.0],
+            [0.0, -1.1, 0.0, 0.0],
+            [0.0, 0.0, 2.0, 0.0],
+            [0.0, 0.0, 0.0, 1.0],
+        ];
+        let shifted_vol = NiftiVolume::from_array(
+            ndarray::Array3::from_elem((2, 2, 2), 0.05_f32),
+            shifted_affine,
+        )
+        .unwrap();
+        let out_shifted = temp.path().join("out_shifted");
+        let shifted_written =
+            write_nifti_grid_classic_series(&shifted_vol, &[s0, s1], &out_shifted, 1, &mode)
+                .unwrap();
+        assert_eq!(shifted_written.len(), 2);
+        for path in &shifted_written {
+            let obj = open_file(path).unwrap();
+            assert_ne!(
+                read_trimmed_str(&obj, tags::FRAME_OF_REFERENCE_UID).as_deref(),
+                Some(source_for.as_str())
+            );
+            assert!(obj.element(tags::SOURCE_IMAGE_SEQUENCE).is_err());
+        }
     }
 }

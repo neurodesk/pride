@@ -9,6 +9,7 @@ pub mod encode;
 pub mod grid;
 pub mod philips;
 pub mod probe;
+pub mod provenance;
 pub mod writer;
 
 use std::path::PathBuf;
@@ -19,6 +20,12 @@ use thiserror::Error;
 pub const CLASSIC_MR_IMAGE_STORAGE: &str = "1.2.840.10008.5.1.4.1.1.4";
 /// DICOM Enhanced MR Image Storage SOP Class UID.
 pub const ENHANCED_MR_IMAGE_STORAGE: &str = "1.2.840.10008.5.1.4.1.1.4.1";
+/// DICOM Enhanced MR Color Image Storage SOP Class UID.
+pub const ENHANCED_MR_COLOR_IMAGE_STORAGE: &str = "1.2.840.10008.5.1.4.1.1.4.3";
+/// DICOM Legacy Converted Enhanced MR Image Storage SOP Class UID.
+pub const LEGACY_CONVERTED_ENHANCED_MR_IMAGE_STORAGE: &str = "1.2.840.10008.5.1.4.1.1.4.4";
+/// DICOM Media Storage Directory (`DICOMDIR`) SOP Class UID.
+pub const MEDIA_STORAGE_DIRECTORY_STORAGE: &str = "1.2.840.10008.1.3.10";
 /// UUID-derived DICOM UID root (`2.25.<u128>`).
 pub const DICOM_UID_ROOT: &str = "2.25";
 
@@ -64,6 +71,14 @@ pub enum DicomError {
     /// Refusing to write into a non-empty output directory or overwrite existing files.
     #[error("refusing to write into non-empty output directory '{path}'")]
     OutputNotEmpty { path: PathBuf },
+
+    /// Source export failed single-patient, single-study, or Enhanced MR integrity checks.
+    #[error("source DICOM integrity error: {reason}")]
+    SourceIntegrity { reason: String },
+
+    /// BIDS or series-level provenance verification failed.
+    #[error("provenance verification error: {reason}")]
+    Provenance { reason: String },
 
     /// Filesystem I/O failure.
     #[error("{action} '{path}': {source}")]

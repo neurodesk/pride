@@ -37,9 +37,10 @@ pub fn is_valid_derived_filename(name: &str) -> bool {
 ///
 /// Every file is first copied, flushed (`sync_all`), and size-verified in a private sibling staging
 /// directory so partial copies are never visible under final names in `output_dir`. Completed files
-/// are then exposed via atomic non-overwriting same-volume hard links (`fs::hard_link`), failing
-/// loudly if the destination filesystem does not support hard links. Rollback removes only files
-/// created by this call and never deletes pre-existing files belonging to another writer.
+/// are then exposed via atomic non-overwriting same-volume hard links (`fs::hard_link`), falling
+/// back to kernel-exclusive (`O_CREAT | O_EXCL`) verified copies only when the destination
+/// filesystem does not support hard links. Rollback removes only files created by this call and
+/// never deletes pre-existing files belonging to another writer.
 ///
 /// Originals remain intact inside `derived_dir` for post-job inspection.
 ///
@@ -140,6 +141,27 @@ fn publish_verified_list(sources: &[PathBuf], output_dir: &Path) -> Result<Vec<P
     outcome
 }
 
+fn is_hardlink_unsupported(err: &io::Error) -> bool {
+    if err.kind() == io::ErrorKind::Unsupported {
+        return true;
+    }
+    #[cfg(unix)]
+    if let Some(code) = err.raw_os_error() {
+        // ENOTSUP/EOPNOTSUPP, ENOSYS, EXDEV, EPERM (e.g. FAT/exFAT/FUSE mounts).
+        if matches!(code, 1 | 18 | 38 | 45 | 95) {
+            return true;
+        }
+    }
+    #[cfg(windows)]
+    if let Some(code) = err.raw_os_error() {
+        // ERROR_INVALID_FUNCTION (1), ERROR_NOT_SAME_DEVICE (17), ERROR_NOT_SUPPORTED (50).
+        if matches!(code, 1 | 17 | 50) {
+            return true;
+        }
+    }
+    false
+}
+
 fn expose_staged_file(staged: &Path, destination: &Path) -> Result<()> {
     match fs::hard_link(staged, destination) {
         Ok(()) => Ok(()),
@@ -149,8 +171,9 @@ fn expose_staged_file(staged: &Path, destination: &Path) -> Result<()> {
                 path: destination.to_path_buf(),
             })
         }
+        Err(err) if is_hardlink_unsupported(&err) => copy_exclusive_verified(staged, destination),
         Err(source) => Err(PrideError::Io {
-            action: "atomically linking staged DICOM (filesystem must support hard links so partial copies are never exposed)",
+            action: "atomically linking staged DICOM into PRIDE output",
             path: destination.to_path_buf(),
             source,
         }),
@@ -265,5 +288,27 @@ mod tests {
         // S01 created by this call was rolled back, while the other writer's S02 remains untouched.
         assert!(!output.join(derived_filename(1, 1)).exists());
         assert_eq!(fs::read(&other_writers_file).unwrap(), b"do-not-delete");
+    }
+
+    #[test]
+    fn exclusive_copy_fallback_recognizes_unsupported_hardlink_and_refuses_overwrite() {
+        assert!(is_hardlink_unsupported(&io::Error::new(
+            io::ErrorKind::Unsupported,
+            "hard links unsupported",
+        )));
+        assert!(!is_hardlink_unsupported(&io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            "file exists",
+        )));
+
+        let temp = tempfile::tempdir().unwrap();
+        let src = temp.path().join("staged.dcm");
+        let dst = temp.path().join("S01_IM_0001.dcm");
+        fs::write(&src, b"new-bytes").unwrap();
+        fs::write(&dst, b"existing-bytes").unwrap();
+
+        let err = copy_exclusive_verified(&src, &dst).unwrap_err();
+        assert!(matches!(err, PrideError::DirectoryNotClean { .. }));
+        assert_eq!(fs::read(&dst).unwrap(), b"existing-bytes");
     }
 }
