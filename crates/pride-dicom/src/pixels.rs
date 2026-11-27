@@ -181,12 +181,11 @@ impl StackGeometry {
                     slice_positions_lps[i][2] - expected_pos[2],
                 ]);
                 if delta > SLICE_POSITION_TOLERANCE_MM
-                    || (d_proj - step_normal).abs() > SLICE_SPACING_TOLERANCE_MM
                     || (d_proj - first_step).abs() > SLICE_SPACING_TOLERANCE_MM
                 {
                     return Err(DicomError::InvalidGeometry {
                         reason: format!(
-                            "non-uniform slice geometry at slice {i}: step {d_proj:.4} mm vs first {first_step:.4} mm / mean {step_normal:.4} mm (affine residual {delta:.4} mm)"
+                            "non-uniform slice geometry at slice {i}: step {d_proj:.4} mm vs first {first_step:.4} mm (affine residual {delta:.4} mm)"
                         ),
                     });
                 }
@@ -1560,10 +1559,21 @@ mod tests {
         assert_eq!(estimate_series_contrast_count(&spread_frames), 3);
 
         // Gap mismatch [0.0, 0.96, 2.00] (0.08 mm step difference) must be rejected consistently
-        // with writer.rs's 0.02 mm spacing tolerance.
+        // with writer.rs's 0.02 mm spacing tolerance, while [0.0, 1.0, 1.981, 2.962, 3.981]
+        // (max gap diff 0.019 mm <= 0.02 mm and affine residual <= 0.05 mm) must pass both.
         let uneven = [make_frame(0, 0.0), make_frame(1, 0.96), make_frame(2, 2.00)];
         let uneven_refs: Vec<&FrameRecord> = uneven.iter().collect();
         assert!(StackGeometry::from_ordered_frames(&uneven_refs).is_err());
+
+        let valid_jitter = [
+            make_frame(0, 0.0),
+            make_frame(1, 1.0),
+            make_frame(2, 1.981),
+            make_frame(3, 2.962),
+            make_frame(4, 3.981),
+        ];
+        let valid_refs: Vec<&FrameRecord> = valid_jitter.iter().collect();
+        assert!(StackGeometry::from_ordered_frames(&valid_refs).is_ok());
     }
 
     #[test]

@@ -9,9 +9,9 @@ use pride_dicom::pixels::StackGeometry;
 use crate::{QibaError, Result};
 
 const MIN_SUPERSAMPLE_FACTOR: usize = 9;
-const MAX_SUPERSAMPLE_FACTOR: usize = 16;
+const MAX_SUPERSAMPLE_FACTOR: usize = 15;
 const BOUNDARY_OVERSAMPLE_MULTIPLIER: f64 = 8.0;
-const AXIS_ALIGNED_TOLERANCE: f64 = 1e-4;
+const AXIS_ALIGNED_TOLERANCE: f64 = 1e-9;
 
 /// Supported DESS-to-MAPSS alignment strategies.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -42,9 +42,10 @@ impl AlignmentMode {
 pub struct ProjectionSummary {
     /// Projected cartilage labels on the MAPSS grid `(columns, rows, slices)`.
     pub labels: Array3<u16>,
-    /// Per-axis sub-voxel supersampling factors `[col, row, slice]` derived from the target-to-
-    /// source Jacobian column norms (`ceil(4 * ||J_axis||)` clamped to `4..=16`) so oblique and
-    /// translated boundaries resolve the 50% occupancy cutoff accurately.
+    /// Per-axis odd sub-voxel supersampling factors `[col, row, slice]` derived from the target-to-
+    /// source Jacobian column norms (`ceil(8 * ||J_axis||)` forced odd in `9..=15`) used for
+    /// non-axis-aligned oblique boundary voxels (axis/permutation-aligned voxels use exact
+    /// analytical 3D box intersection).
     pub supersample_factors: [usize; 3],
     /// Count of positive (`> 0`) cartilage voxels on the target MAPSS grid.
     pub positive_voxels: usize,
@@ -370,8 +371,13 @@ fn jacobian_supersample_factors(jacobian: &[[f64; 3]; 3]) -> Result<[usize; 3]> 
                 ),
             });
         }
-        *factor_slot = ((span * BOUNDARY_OVERSAMPLE_MULTIPLIER).ceil() as usize)
+        let raw = ((span * BOUNDARY_OVERSAMPLE_MULTIPLIER).ceil() as usize)
             .clamp(MIN_SUPERSAMPLE_FACTOR, MAX_SUPERSAMPLE_FACTOR);
+        *factor_slot = if raw.is_multiple_of(2) {
+            (raw + 1).min(MAX_SUPERSAMPLE_FACTOR)
+        } else {
+            raw
+        };
     }
     Ok(factors)
 }
@@ -493,7 +499,7 @@ mod tests {
         dess_labels[[6, 6, 4]] = 2;
 
         let proj = project_labels_for_identity(&dess_labels, &dess_geom, &mapss_geom).unwrap();
-        assert_eq!(proj.supersample_factors, [16, 16, 16]);
+        assert_eq!(proj.supersample_factors, [15, 15, 15]);
         assert_eq!(proj.labels[[1, 1, 0]], 1);
         assert_eq!(proj.labels[[3, 3, 1]], 0);
     }
@@ -600,8 +606,8 @@ mod tests {
         }
 
         let proj = project_labels_for_identity(&src_labels, &src_geom, &tgt_geom).unwrap();
-        // Target col axis spans 4 source Z voxels -> Jacobian supersampling must hit 16 (4 * 4).
-        assert_eq!(proj.supersample_factors[0], 16);
+        // Target col axis spans 4 source Z voxels -> Jacobian supersampling caps at odd max 15.
+        assert_eq!(proj.supersample_factors[0], 15);
         // Target slice 1 sits at x=0, z in [-0.25, 1.75] (75% label 1) -> accepted as 1.
         assert_eq!(proj.labels[[0, 0, 1]], 1);
         // Target slice 0 sits at x=2, z in [-0.25, 1.75] (25% label 2) -> rejected as 0.
@@ -610,7 +616,7 @@ mod tests {
 
     #[test]
     fn tilted_oblique_grid_uses_odd_supersampling_and_classifies_rotated_boundary() {
-        // 30-degree in-plane rotation (non-axis-aligned -> exercises the odd-9+ quadrature path).
+        // 30-degree in-plane rotation with 1.2x spacing ratio (ceil(1.2*8)=10 -> forced odd 11).
         let src_geom = make_geom("2.25.889", 6, 6, 1.0, &[0.0, 1.0], 1.0);
         let mut src_labels = Array3::<u16>::zeros((6, 6, 2));
         // Solid 3x3 block of label 1 over x in [0..=2], y in [0..=2], z=0.
@@ -625,18 +631,37 @@ mod tests {
             for_uid: "2.25.889",
             cols: 4,
             rows: 4,
-            pixel_mm: 1.0,
+            pixel_mm: 1.2,
             origin_xy: [1.0, 1.0],
             iop: [cos30, sin30, 0.0, -sin30, cos30, 0.0],
             slice_origins: &[[0.0, 0.0, 0.0], [0.0, 0.0, 1.0]],
             thickness_mm: 1.0,
         });
         let proj = project_labels_for_identity(&src_labels, &src_geom, &tgt_geom).unwrap();
-        assert!(proj.supersample_factors.iter().all(|&f| f >= 9));
+        assert!(proj
+            .supersample_factors
+            .iter()
+            .all(|&f| f >= 9 && f % 2 == 1));
+        assert_eq!(proj.supersample_factors[0], 11);
         // Voxel (0, 0, 0) centered at (1, 1, 0) is strictly inside the 3x3 block -> label 1.
         assert_eq!(proj.labels[[0, 0, 0]], 1);
         // Voxel (3, 3, 0) is well outside the block -> label 0.
         assert_eq!(proj.labels[[3, 3, 0]], 0);
+
+        // Even a tiny 5e-5 rad tilt must NOT trigger the axis-aligned box shortcut.
+        let eps = 5e-5_f64;
+        let tiny_tilt = make_oriented_geom(TestStackSpec {
+            for_uid: "2.25.889",
+            cols: 2,
+            rows: 2,
+            pixel_mm: 1.0,
+            origin_xy: [0.0, 0.0],
+            iop: [eps.cos(), eps.sin(), 0.0, -eps.sin(), eps.cos(), 0.0],
+            slice_origins: &[[0.0, 0.0, 0.0], [0.0, 0.0, 1.0]],
+            thickness_mm: 1.0,
+        });
+        let j = target_to_source_jacobian(&src_geom, &tiny_tilt);
+        assert!(!is_axis_or_permutation_aligned(&j));
     }
 
     #[test]
