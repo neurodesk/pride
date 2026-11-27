@@ -35,6 +35,13 @@ enum ChannelLayout {
     Nchw,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct OnnxInputSpec {
+    layout: ChannelLayout,
+    height: Option<usize>,
+    width: Option<usize>,
+}
+
 /// Validate that `model_bytes` is a runnable, f32 2D multi-class ONNX segmentation model matching
 /// the DOSMA `StanfordQDessBoneUNet2DSagittal` contract (`>= 5` channels, finite outputs,
 /// unambiguous NHWC or NCHW single-channel input) by optimizing the graph and executing a
@@ -50,8 +57,10 @@ pub fn validate_onnx_model(model_bytes: &[u8]) -> Result<()> {
         .map_err(|err| QibaError::Onnx {
             detail: format!("parsing ONNX model: {err}"),
         })?;
-    let (layout, fixed_hw) = inspect_input_spec(&model)?;
-    let (h, w) = fixed_hw.unwrap_or((DOSMA_DEFAULT_NET_SIZE, DOSMA_DEFAULT_NET_SIZE));
+    let spec = inspect_input_spec(&model)?;
+    let layout = spec.layout;
+    let h = spec.height.unwrap_or(DOSMA_DEFAULT_NET_SIZE);
+    let w = spec.width.unwrap_or(DOSMA_DEFAULT_NET_SIZE);
     let input_fact = match layout {
         ChannelLayout::Nhwc => InferenceFact::dt_shape(f32::datum_type(), tvec!(1, h, w, 1)),
         ChannelLayout::Nchw => InferenceFact::dt_shape(f32::datum_type(), tvec!(1, 1, h, w)),
@@ -219,7 +228,8 @@ pub fn segment_dess_onnx(dess_rss: &SingleVolume, model_bytes: &[u8]) -> Result<
             detail: format!("loading ONNX model: {err}"),
         })?;
 
-    let (layout, fixed_hw) = inspect_input_spec(&model)?;
+    let spec = inspect_input_spec(&model)?;
+    let layout = spec.layout;
     let (nx, ny, nz) = dess_rss.geometry.shape();
     if nx == 0 || ny == 0 || nz == 0 {
         return Err(QibaError::Onnx {
@@ -238,7 +248,8 @@ pub fn segment_dess_onnx(dess_rss: &SingleVolume, model_bytes: &[u8]) -> Result<
 
     let reorient = SagittalReorientation::from_geometry(&dess_rss.geometry)?;
     let [native_h, native_w, num_slices] = reorient.canon_dims;
-    let (net_h, net_w) = fixed_hw.unwrap_or((DOSMA_DEFAULT_NET_SIZE, DOSMA_DEFAULT_NET_SIZE));
+    let net_h = spec.height.unwrap_or(DOSMA_DEFAULT_NET_SIZE);
+    let net_w = spec.width.unwrap_or(DOSMA_DEFAULT_NET_SIZE);
 
     let input_fact = match layout {
         ChannelLayout::Nhwc => {
@@ -339,7 +350,7 @@ pub fn segment_dess_onnx(dess_rss: &SingleVolume, model_bytes: &[u8]) -> Result<
     Ok(raw_labels)
 }
 
-fn inspect_input_spec(model: &InferenceModel) -> Result<(ChannelLayout, Option<(usize, usize)>)> {
+fn inspect_input_spec(model: &InferenceModel) -> Result<OnnxInputSpec> {
     let fact = model.input_fact(0).map_err(|err| QibaError::Onnx {
         detail: format!("inspecting ONNX input 0: {err}"),
     })?;
@@ -364,8 +375,16 @@ fn inspect_input_spec(model: &InferenceModel) -> Result<(ChannelLayout, Option<(
         });
     }
     match (dims[1] == Some(1), dims[3] == Some(1)) {
-        (false, true) => Ok((ChannelLayout::Nhwc, dims[1].zip(dims[2]))),
-        (true, false) => Ok((ChannelLayout::Nchw, dims[2].zip(dims[3]))),
+        (false, true) => Ok(OnnxInputSpec {
+            layout: ChannelLayout::Nhwc,
+            height: dims[1],
+            width: dims[2],
+        }),
+        (true, false) => Ok(OnnxInputSpec {
+            layout: ChannelLayout::Nchw,
+            height: dims[2],
+            width: dims[3],
+        }),
         _ => Err(QibaError::Onnx {
             detail: format!(
                 "ambiguous or unsupported 4D ONNX input channel layout {dims:?}; expected \
@@ -510,35 +529,163 @@ fn whiten_slices_in_place(slices: &mut [Vec<f32>]) {
     }
 }
 
-fn cubic_kernel(t: f64) -> f64 {
-    let a = -0.5_f64; // Catmull-Rom cubic spline kernel
+/// Cubic B-spline basis function `B_3(t)` matching `scipy.ndimage` `order=3`.
+fn bspline3(t: f64) -> f64 {
     let x = t.abs();
-    if x <= 1.0 {
-        ((a + 2.0) * x - (a + 3.0)) * x * x + 1.0
+    if x < 1.0 {
+        (4.0 - 6.0 * x * x + 3.0 * x * x * x) / 6.0
     } else if x < 2.0 {
-        (((a * x - 5.0 * a) * x + 8.0 * a) * x) - 4.0 * a
+        let m = 2.0 - x;
+        (m * m * m) / 6.0
     } else {
         0.0
     }
 }
 
-/// Reflected border index matching `skimage.transform.resize(..., mode='reflect')`.
-fn reflect_index(mut idx: isize, len: usize) -> usize {
+/// Non-duplicating reflection index (`c b | a b c d | c b`) matching `skimage.transform.resize`
+/// `mode='reflect'` (which maps to `scipy.ndimage` `mode='mirror'`).
+fn mirror_index(mut idx: isize, len: usize) -> usize {
     if len <= 1 {
         return 0;
     }
-    let n = len as isize;
-    while idx < 0 || idx >= n {
+    let last = (len - 1) as isize;
+    while idx < 0 || idx > last {
         if idx < 0 {
-            idx = -idx - 1;
+            idx = -idx;
         }
-        if idx >= n {
-            idx = 2 * n - idx - 1;
+        if idx > last {
+            idx = 2 * last - idx;
         }
     }
     idx as usize
 }
 
+/// 1D Gaussian antialiasing filter along a single line matching `scipy.ndimage.gaussian_filter1d`
+/// (`truncate = 4.0`, `mode = 'mirror'`, `sigma = (src_len / dst_len - 1.0) / 2.0`).
+fn gaussian_blur_1d_mirror(line: &[f64], sigma: f64) -> Vec<f64> {
+    let n = line.len();
+    if n <= 1 || !sigma.is_finite() || sigma <= 0.0 {
+        return line.to_vec();
+    }
+    let radius = (4.0 * sigma + 0.5).floor() as isize;
+    if radius <= 0 {
+        return line.to_vec();
+    }
+    let inv_2s2 = 1.0 / (2.0 * sigma * sigma);
+    let mut kernel = Vec::with_capacity((2 * radius + 1) as usize);
+    let mut sum = 0.0_f64;
+    for k in -radius..=radius {
+        let w = (-(k as f64) * (k as f64) * inv_2s2).exp();
+        kernel.push(w);
+        sum += w;
+    }
+    for w in &mut kernel {
+        *w /= sum;
+    }
+    let mut out = vec![0.0_f64; n];
+    for (i, dst) in out.iter_mut().enumerate() {
+        let mut acc = 0.0_f64;
+        for (ki, &w) in kernel.iter().enumerate() {
+            let src_idx = mirror_index(i as isize + (ki as isize) - radius, n);
+            acc += w * line[src_idx];
+        }
+        *dst = acc;
+    }
+    out
+}
+
+/// Exact 1D cubic B-spline prefilter (`order = 3`, `mode = 'mirror'`, matching
+/// `scipy.ndimage.spline_filter1d`) solving `(1/6) c[k-1] + (4/6) c[k] + (1/6) c[k+1] = x[k]`
+/// under whole-sample symmetric (`mirror`) boundary conditions.
+fn spline_prefilter_1d_mirror(line: &[f64]) -> Vec<f64> {
+    let n = line.len();
+    if n <= 1 {
+        return line.to_vec();
+    }
+    let z = -2.0 + 3.0_f64.sqrt(); // unique pole inside unit circle
+    let scaled: Vec<f64> = line.iter().map(|&v| 6.0 * v).collect();
+
+    // Exact causal initialization for whole-sample symmetric period 2*(n - 1).
+    let c0 = if n <= 32 {
+        let z_n = z.powi((n - 1) as i32);
+        let denom = 1.0 - z_n * z_n;
+        let mut exact_sum = 0.0_f64;
+        let mut zp = 1.0_f64;
+        for &s in &scaled {
+            exact_sum += s * zp;
+            zp *= z;
+        }
+        // Mirror tail wraps back through scaled[n-2..1]
+        let mut zp_tail = z_n * z;
+        for k in (1..n - 1).rev() {
+            exact_sum += scaled[k] * zp_tail;
+            zp_tail *= z;
+        }
+        exact_sum / denom
+    } else {
+        // |z|^64 < 1e-36, so truncated infinite series matches to IEEE-754 machine epsilon.
+        let max_k = n.min(64);
+        let mut sum = scaled[0];
+        let mut zp = z;
+        for &s in scaled.iter().take(max_k).skip(1) {
+            sum += s * zp;
+            zp *= z;
+        }
+        sum
+    };
+
+    let mut c_plus = vec![0.0_f64; n];
+    c_plus[0] = c0;
+    for k in 1..n {
+        c_plus[k] = scaled[k] + z * c_plus[k - 1];
+    }
+
+    let mut c = vec![0.0_f64; n];
+    // Exact anti-causal initialization for mirror boundary (Unser 1993 / scipy.ndimage C_MIRROR).
+    c[n - 1] = (-z / (1.0 - z * z)) * (2.0 * c_plus[n - 1] - scaled[n - 1]);
+    for k in (0..n - 1).rev() {
+        c[k] = z * (c[k + 1] - c_plus[k]);
+    }
+    c
+}
+
+/// Evaluate a 1D mirror-boundary cubic B-spline line at unclamped scikit-image resize coordinates
+/// `f = (d + 0.5) * (src_len / dst_len) - 0.5`.
+fn resample_1d_bspline3_mirror(line: &[f64], dst_len: usize) -> Vec<f64> {
+    let src_len = line.len();
+    if src_len == 0 || dst_len == 0 {
+        return vec![0.0; dst_len];
+    }
+    if src_len == 1 {
+        return vec![line[0]; dst_len];
+    }
+    let filtered = if src_len > dst_len {
+        let sigma = ((src_len as f64) / (dst_len as f64) - 1.0) / 2.0;
+        gaussian_blur_1d_mirror(line, sigma)
+    } else {
+        line.to_vec()
+    };
+    let coeffs = spline_prefilter_1d_mirror(&filtered);
+    let scale = (src_len as f64) / (dst_len as f64);
+    let mut out = vec![0.0_f64; dst_len];
+    for (d, dst) in out.iter_mut().enumerate() {
+        let f = ((d as f64) + 0.5) * scale - 0.5;
+        let i0 = f.floor() as isize;
+        let mut acc = 0.0_f64;
+        for offset in -1_isize..=2 {
+            let k = i0 + offset;
+            let w = bspline3(f - (k as f64));
+            if w != 0.0 {
+                acc += w * coeffs[mirror_index(k, src_len)];
+            }
+        }
+        *dst = acc;
+    }
+    out
+}
+
+/// 2D slice resize matching `skimage.transform.resize(img, (dh, dw), order=3, mode='reflect',
+/// clip=True, preserve_range=True, anti_aliasing=True-when-downsampling)`.
 fn resize_bicubic(src: &[f32], sh: usize, sw: usize, dh: usize, dw: usize) -> Vec<f32> {
     let mut dst = vec![0.0_f32; dh * dw];
     if sh == 0 || sw == 0 || dh == 0 || dw == 0 {
@@ -560,45 +707,34 @@ fn resize_bicubic(src: &[f32], sh: usize, sw: usize, dh: usize, dw: usize) -> Ve
         return dst;
     }
 
-    let sy_scale = (sh as f64) / (dh as f64);
-    let sx_scale = (sw as f64) / (dw as f64);
-    let max_y = sh.saturating_sub(1) as f64;
-    let max_x = sw.saturating_sub(1) as f64;
+    // Separable 2D resize: first along columns (width sw -> dw), then along rows (height sh -> dh).
+    let mut horiz = vec![0.0_f64; sh * dw];
+    let mut row_buf = vec![0.0_f64; sw];
+    for y in 0..sh {
+        for x in 0..sw {
+            let v = src[y * sw + x];
+            row_buf[x] = if v.is_finite() { f64::from(v) } else { 0.0 };
+        }
+        let resampled_row = if sw == dw {
+            row_buf.clone()
+        } else {
+            resample_1d_bspline3_mirror(&row_buf, dw)
+        };
+        horiz[y * dw..(y + 1) * dw].copy_from_slice(&resampled_row);
+    }
 
-    for dy in 0..dh {
-        let fy = (((dy as f64) + 0.5) * sy_scale - 0.5).clamp(0.0, max_y);
-        let iy = fy.floor() as isize;
-        let wy_arr = [
-            cubic_kernel(fy - (iy - 1) as f64),
-            cubic_kernel(fy - iy as f64),
-            cubic_kernel(fy - (iy + 1) as f64),
-            cubic_kernel(fy - (iy + 2) as f64),
-        ];
-        for dx in 0..dw {
-            let fx = (((dx as f64) + 0.5) * sx_scale - 0.5).clamp(0.0, max_x);
-            let ix = fx.floor() as isize;
-            let wx_arr = [
-                cubic_kernel(fx - (ix - 1) as f64),
-                cubic_kernel(fx - ix as f64),
-                cubic_kernel(fx - (ix + 1) as f64),
-                cubic_kernel(fx - (ix + 2) as f64),
-            ];
-            let mut acc = 0.0_f64;
-            let mut w_sum = 0.0_f64;
-            for (ky, &wy) in wy_arr.iter().enumerate() {
-                let sy = reflect_index(iy + ky as isize - 1, sh);
-                for (kx, &wx) in wx_arr.iter().enumerate() {
-                    let sx = reflect_index(ix + kx as isize - 1, sw);
-                    let w = wy * wx;
-                    acc += w * f64::from(src[sy * sw + sx]);
-                    w_sum += w;
-                }
-            }
-            dst[dy * dw + dx] = if w_sum.abs() > 1e-12 {
-                (acc / w_sum).clamp(src_min, src_max) as f32
-            } else {
-                0.0
-            };
+    let mut col_buf = vec![0.0_f64; sh];
+    for x in 0..dw {
+        for y in 0..sh {
+            col_buf[y] = horiz[y * dw + x];
+        }
+        let resampled_col = if sh == dh {
+            col_buf.clone()
+        } else {
+            resample_1d_bspline3_mirror(&col_buf, dh)
+        };
+        for y in 0..dh {
+            dst[y * dw + x] = resampled_col[y].clamp(src_min, src_max) as f32;
         }
     }
     dst
@@ -950,5 +1086,47 @@ mod tests {
         assert_eq!(seg[[0, 0, 1]], 0);
         // Verify no label > 4 ever appears anywhere in the output.
         assert!(seg.iter().all(|&lbl| lbl <= 4));
+    }
+
+    #[test]
+    fn bicubic_resize_matches_skimage_order3_reflect_bspline_and_antialiasing() {
+        // Verify exact scipy.ndimage spline_filter1d(order=3, mode='mirror') reconstruction
+        // across multiple lengths (n = 2, 5, 40).
+        for n in [2usize, 5, 40] {
+            let x: Vec<f64> = (0..n).map(|i| ((i * 7 + 3) % 11) as f64 * 0.25).collect();
+            let c = spline_prefilter_1d_mirror(&x);
+            for i in 0..n {
+                let recon = (c[mirror_index(i as isize - 1, n)]
+                    + 4.0 * c[i]
+                    + c[mirror_index(i as isize + 1, n)])
+                    / 6.0;
+                assert!(
+                    (recon - x[i]).abs() < 1e-11,
+                    "n={n} i={i}: recon={recon} expected={}",
+                    x[i]
+                );
+            }
+        }
+
+        // Exact upstream skimage.transform.resize([0, 1], (4,), order=3, mode='reflect') golden check:
+        // yields [0.15625, 0.15625, 0.84375, 0.84375].
+        let up = resize_bicubic(&[0.0_f32, 1.0_f32], 1, 2, 1, 4);
+        let expected = [0.15625_f32, 0.15625, 0.84375, 0.84375];
+        for (a, e) in up.iter().zip(expected.iter()) {
+            assert!((a - e).abs() < 1e-6, "got {up:?}, expected {expected:?}");
+        }
+
+        // Downsampling a checkerboard (alternating 0 and 1) must apply Gaussian antialiasing
+        // (smooth near 0.5 rather than aliasing to pure 0 or pure 1).
+        let checker: Vec<f32> = (0..16)
+            .map(|i| if i % 2 == 0 { 0.0 } else { 1.0 })
+            .collect();
+        let down = resize_bicubic(&checker, 1, 16, 1, 4);
+        for &v in &down {
+            assert!(
+                (v - 0.5).abs() < 0.15,
+                "expected antialiased downsample near 0.5, got {down:?}"
+            );
+        }
     }
 }

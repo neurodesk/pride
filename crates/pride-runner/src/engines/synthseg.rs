@@ -187,14 +187,11 @@ fn resolve_synthseg_output_nifti(input_nifti: &Path, output_dir: &Path) -> Resul
             }
             Ok(expected)
         }
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => find_single_nifti(output_dir)
-            .with_context(|| {
-                format!(
-                    "expected SynthSeg output {} not found under {}",
-                    expected.display(),
-                    output_dir.display()
-                )
-            }),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => bail!(
+            "expected SynthSeg output {} not found under {}",
+            expected.display(),
+            output_dir.display()
+        ),
         Err(err) => Err(err)
             .with_context(|| format!("inspecting expected SynthSeg output {}", expected.display())),
     }

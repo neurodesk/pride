@@ -230,6 +230,10 @@ impl CartilageSegmenter for CliCartilageSegmenter {
 
         load_validated_cli_labels(&labels_nifti, &dess_volume.geometry)
     }
+
+    fn label_schema(&self) -> LabelSchema {
+        LabelSchema::dosma_knee()
+    }
 }
 
 fn load_validated_cli_labels(
@@ -275,7 +279,14 @@ fn load_validated_cli_labels(
     let labels = Array3::from_shape_fn((nx, ny, nz), |(c, r, k)| {
         let v = label_vol.voxel(c, r, k);
         if v.is_finite() && v > 0.0 {
-            v.round().clamp(0.0, f32::from(u16::MAX)) as u16
+            let id = v.round().clamp(0.0, f32::from(u16::MAX)) as u16;
+            // Suppress non-cartilage classes (> 4, e.g. meniscus/bone) identically to the
+            // in-process DOSMA ONNX decoder so they can never contaminate cartilage maps.
+            if id <= 4 {
+                id
+            } else {
+                0
+            }
         } else {
             0
         }

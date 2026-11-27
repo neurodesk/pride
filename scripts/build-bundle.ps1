@@ -6,7 +6,6 @@
     [string]$RunnerExe = "target\release\pride-runner.exe",
     [string]$VcRuntimeDir,
     [string]$VcRuntimeChecksums,
-    [switch]$AllowVsRedistDiscovery,
     [string]$ModelPath,
     [string]$ModelSha256,
     [string]$ParityFixture,
@@ -145,25 +144,40 @@ function Assert-MicrosoftAuthenticode([string]$FilePath) {
     }
 }
 
-function Find-VsRedistCrtDir {
-    $VsWhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\Installer\vswhere.exe'
-    if (-not (Test-Path -LiteralPath $VsWhere -PathType Leaf)) {
-        throw 'vswhere.exe not found; pass -VcRuntimeDir and -VcRuntimeChecksums explicitly'
+function Assert-ValidParityFixture([string]$FixturePath, [string]$ExpectedModelSha256) {
+    $RawText = Get-Content -LiteralPath $FixturePath -Raw -Encoding UTF8
+    if ([string]::IsNullOrWhiteSpace($RawText)) {
+        throw "DOSMA parity fixture is empty: $FixturePath"
     }
-    $VsPath = & $VsWhere -latest -products * -property installationPath
-    if ([string]::IsNullOrWhiteSpace($VsPath)) {
-        throw 'Visual Studio installation not found; pass -VcRuntimeDir and -VcRuntimeChecksums'
+    try {
+        $Doc = $RawText | ConvertFrom-Json -ErrorAction Stop
     }
-    $Candidates = @(Get-ChildItem -Path (Join-Path $VsPath 'VC\Redist\MSVC\*\x64\Microsoft.VC14*.CRT') -Directory)
-    if ($Candidates.Count -eq 0) {
-        throw "No Microsoft.VC14x.CRT redistributable found under $VsPath"
+    catch {
+        throw "DOSMA parity fixture '$FixturePath' is not valid JSON: $($_.Exception.Message)"
     }
-    $Candidates |
-        Sort-Object {
-            $Info = (Get-Item -LiteralPath (Join-Path $_.FullName 'msvcp140.dll')).VersionInfo
-            [version]('{0}.{1}.{2}.{3}' -f $Info.FileMajorPart, $Info.FileMinorPart, $Info.FileBuildPart, $Info.FilePrivatePart)
-        } |
-        Select-Object -Last 1 -ExpandProperty FullName
+    $Props = @($Doc.PSObject.Properties.Name)
+    foreach ($Required in @('schema_version', 'model_sha256', 'status', 'rust_tract_onnx_verified', 'min_cartilage_dice')) {
+        if ($Props -notcontains $Required) {
+            throw "DOSMA parity fixture '$FixturePath' is missing required field '$Required'"
+        }
+    }
+    if ([int]$Doc.schema_version -lt 1) {
+        throw "DOSMA parity fixture '$FixturePath' has invalid schema_version '$($Doc.schema_version)'"
+    }
+    $FixtureSha = [string]$Doc.model_sha256
+    if ($FixtureSha -notmatch '^[0-9A-Fa-f]{64}$' -or -not [String]::Equals($FixtureSha, $ExpectedModelSha256, [StringComparison]::OrdinalIgnoreCase)) {
+        throw "DOSMA parity fixture '$FixturePath' model_sha256 '$FixtureSha' does not match expected model SHA-256 '$ExpectedModelSha256'"
+    }
+    if (-not [String]::Equals([string]$Doc.status, 'passed', [StringComparison]::Ordinal)) {
+        throw "DOSMA parity fixture '$FixturePath' status must be 'passed', got '$($Doc.status)'"
+    }
+    if ($Doc.rust_tract_onnx_verified -ne $true) {
+        throw "DOSMA parity fixture '$FixturePath' must record rust_tract_onnx_verified = true"
+    }
+    $MinDice = [double]$Doc.min_cartilage_dice
+    if ([double]::IsNaN($MinDice) -or [double]::IsInfinity($MinDice) -or $MinDice -lt 0.99) {
+        throw "DOSMA parity fixture '$FixturePath' min_cartilage_dice ($MinDice) is below required threshold 0.99"
+    }
 }
 
 # Pinned upstream release coordinates (all verified by SHA-256).
@@ -251,9 +265,10 @@ if ($App -eq 'qiba-msk') {
     }
     $ParityFixtureFull = Resolve-PSProviderPath $ParityFixture
     Assert-NoReparsePointInPath $ParityFixtureFull 'DOSMA parity fixture'
-    if (-not (Test-Path -LiteralPath $ParityFixtureFull -PathType Leaf) -or (Get-Item -LiteralPath $ParityFixtureFull).Length -eq 0) {
-        throw "DOSMA parity fixture not found or empty: $ParityFixture"
+    if (-not (Test-Path -LiteralPath $ParityFixtureFull -PathType Leaf)) {
+        throw "DOSMA parity fixture not found: $ParityFixture"
     }
+    Assert-ValidParityFixture -FixturePath $ParityFixtureFull -ExpectedModelSha256 $ModelSha256
 }
 
 # Validate all VC++ runtime inputs and pinned checksums BEFORE mutating any output path.
@@ -266,24 +281,16 @@ $VcDlls = @(
 $VcNoticeName = 'VC_REDIST_NOTICE.txt'
 $ExpectedVcFiles = @($VcDlls + $VcNoticeName)
 $PinnedVcHashes = New-Object 'System.Collections.Generic.Dictionary[string,string]' ([StringComparer]::OrdinalIgnoreCase)
-$UseVsRedistAuto = $false
 
 if ($VcRuntimeChecksumsFull -and [string]::IsNullOrWhiteSpace($VcRuntimeDirFull)) {
     throw "-VcRuntimeChecksums requires -VcRuntimeDir"
 }
 
 if ($App -eq 'synthseg' -and [string]::IsNullOrWhiteSpace($VcRuntimeDirFull)) {
-    if ($AllowVsRedistDiscovery) {
-        $VcRuntimeDirFull = Find-VsRedistCrtDir
-        $UseVsRedistAuto = $true
-        Write-Host "Using Visual Studio VC++ runtime directory: $VcRuntimeDirFull"
-    }
-    else {
-        throw "-App synthseg requires Visual C++ 14.40+ runtime DLLs: pass -VcRuntimeDir and -VcRuntimeChecksums (or -AllowVsRedistDiscovery on Windows with Visual Studio 2022)"
-    }
+    throw "-App synthseg requires pinned Visual C++ 14.40+ runtime DLLs: pass -VcRuntimeDir and -VcRuntimeChecksums (stage via ./scripts/export-vc-runtime.ps1 -FromPinnedRedist)"
 }
 
-if ($VcRuntimeDirFull -and -not $UseVsRedistAuto) {
+if ($VcRuntimeDirFull) {
     if ([string]::IsNullOrWhiteSpace($VcRuntimeChecksumsFull)) {
         throw "-VcRuntimeChecksums (pinned SHA-256 manifest covering all 8 VC++ runtime DLLs and VC_REDIST_NOTICE.txt) is required when -VcRuntimeDir is set"
     }
@@ -422,7 +429,9 @@ try {
         }
         $ManifestText = $ManifestText.Substring(0, $BlockMatch.Index) + $UpdatedBlock + $ManifestText.Substring($BlockMatch.Index + $BlockMatch.Length)
         Set-Content -LiteralPath $StagedManifestPath -Value $ManifestText -NoNewline -Encoding UTF8
-        Copy-Item -LiteralPath $ParityFixtureFull -Destination (Join-Path $PackageDir 'PARITY-FIXTURE.json')
+        $StagedParityPath = Join-Path $PackageDir 'PARITY-FIXTURE.json'
+        Copy-Item -LiteralPath $ParityFixtureFull -Destination $StagedParityPath
+        Assert-ValidParityFixture -FixturePath $StagedParityPath -ExpectedModelSha256 $ModelHashLower
     }
 
     $VcTargetDirs = @()
@@ -440,59 +449,33 @@ try {
         }
 
         foreach ($TargetDir in $VcTargetDirs) {
-            if ($UseVsRedistAuto) {
-                foreach ($DllName in $VcDlls) {
-                    $SrcPath = Join-Path $VcRuntimeDirFull $DllName
-                    if (-not (Test-Path -LiteralPath $SrcPath -PathType Leaf)) {
-                        throw "Required VC++ runtime DLL not found in VS redistributable: $SrcPath"
+            foreach ($FileName in $ExpectedVcFiles) {
+                $SrcPath = Join-Path $VcRuntimeDirFull $FileName
+                $DstPath = Join-Path $TargetDir $FileName
+                Copy-Item -LiteralPath $SrcPath -Destination $DstPath
+                $StagedItem = Get-Item -LiteralPath $DstPath -Force
+                if (($StagedItem.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0) {
+                    throw "Staged VC++ runtime file must not be a symbolic link or junction: $DstPath"
+                }
+                if ([String]::Equals($FileName, $VcNoticeName, [StringComparison]::OrdinalIgnoreCase)) {
+                    if ($StagedItem.Length -eq 0) {
+                        throw "VC++ redistributable notice file must not be empty: $DstPath"
                     }
-                    $DstPath = Join-Path $TargetDir $DllName
-                    Copy-Item -LiteralPath $SrcPath -Destination $DstPath -Force
+                }
+                else {
                     Assert-MicrosoftAuthenticode $DstPath
                 }
-                $StagedMsvcp = Join-Path $TargetDir 'msvcp140.dll'
-                $Info = (Get-Item -LiteralPath $StagedMsvcp).VersionInfo
-                $VcVersion = [version]('{0}.{1}.{2}.{3}' -f $Info.FileMajorPart, $Info.FileMinorPart, $Info.FileBuildPart, $Info.FilePrivatePart)
-                if ($VcVersion -lt $MinimumVcRuntime) {
-                    throw "Visual C++ runtime $VcVersion in $VcRuntimeDirFull is older than required $MinimumVcRuntime"
+                $StagedHash = (Get-FileHash -LiteralPath $DstPath -Algorithm SHA256).Hash.ToUpperInvariant()
+                $ExpectedHash = $PinnedVcHashes[$FileName]
+                if ($StagedHash -ne $ExpectedHash) {
+                    throw "SHA-256 mismatch for staged VC++ runtime file ${FileName}: expected $ExpectedHash, got $StagedHash"
                 }
-                $NoticeText = @(
-                    "Microsoft Visual C++ Redistributable Runtime DLLs ($VcVersion)"
-                    'Unmodified redistributable files from Visual Studio 2022 VC\Redist\MSVC deployed app-locally.'
-                    'Redistributed under Microsoft Visual Studio 2022 redistribution terms:'
-                    'https://learn.microsoft.com/visualstudio/releases/2022/redistribution'
-                )
-                Set-Content -LiteralPath (Join-Path $TargetDir $VcNoticeName) -Value $NoticeText -Encoding UTF8
             }
-            else {
-                foreach ($FileName in $ExpectedVcFiles) {
-                    $SrcPath = Join-Path $VcRuntimeDirFull $FileName
-                    $DstPath = Join-Path $TargetDir $FileName
-                    Copy-Item -LiteralPath $SrcPath -Destination $DstPath
-                    $StagedItem = Get-Item -LiteralPath $DstPath -Force
-                    if (($StagedItem.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0) {
-                        throw "Staged VC++ runtime file must not be a symbolic link or junction: $DstPath"
-                    }
-                    if ([String]::Equals($FileName, $VcNoticeName, [StringComparison]::OrdinalIgnoreCase)) {
-                        if ($StagedItem.Length -eq 0) {
-                            throw "VC++ redistributable notice file must not be empty: $DstPath"
-                        }
-                    }
-                    else {
-                        Assert-MicrosoftAuthenticode $DstPath
-                    }
-                    $StagedHash = (Get-FileHash -LiteralPath $DstPath -Algorithm SHA256).Hash.ToUpperInvariant()
-                    $ExpectedHash = $PinnedVcHashes[$FileName]
-                    if ($StagedHash -ne $ExpectedHash) {
-                        throw "SHA-256 mismatch for staged VC++ runtime file ${FileName}: expected $ExpectedHash, got $StagedHash"
-                    }
-                }
-                $StagedMsvcp = Join-Path $TargetDir 'msvcp140.dll'
-                $Info = (Get-Item -LiteralPath $StagedMsvcp).VersionInfo
-                $VcVersion = [version]('{0}.{1}.{2}.{3}' -f $Info.FileMajorPart, $Info.FileMinorPart, $Info.FileBuildPart, $Info.FilePrivatePart)
-                if ($VcVersion -lt $MinimumVcRuntime) {
-                    throw "Visual C++ runtime $VcVersion in $VcRuntimeDir is older than required $MinimumVcRuntime"
-                }
+            $StagedMsvcp = Join-Path $TargetDir 'msvcp140.dll'
+            $Info = (Get-Item -LiteralPath $StagedMsvcp).VersionInfo
+            $VcVersion = [version]('{0}.{1}.{2}.{3}' -f $Info.FileMajorPart, $Info.FileMinorPart, $Info.FileBuildPart, $Info.FilePrivatePart)
+            if ($VcVersion -lt $MinimumVcRuntime) {
+                throw "Visual C++ runtime $VcVersion in $VcRuntimeDir is older than required $MinimumVcRuntime"
             }
         }
     }
@@ -570,7 +553,7 @@ try {
         Sort-Object FullName |
         ForEach-Object {
             $FileHash = (Get-FileHash -LiteralPath $_.FullName -Algorithm SHA256).Hash.ToUpperInvariant()
-            if ($VcRuntimeDirFull -and -not $UseVsRedistAuto -and $SeenVcByDir.ContainsKey($_.DirectoryName)) {
+            if ($VcRuntimeDirFull -and $SeenVcByDir.ContainsKey($_.DirectoryName)) {
                 if ($PinnedVcHashes.ContainsKey($_.Name)) {
                     if ([String]::Equals($_.Name, $VcNoticeName, [StringComparison]::OrdinalIgnoreCase) -and $_.Length -eq 0) {
                         throw "Staged VC++ redistributable notice file became empty before publication"
@@ -584,7 +567,7 @@ try {
             '{0}  {1}' -f $FileHash, $_.FullName.Substring($RootWithSep.Length)
         }
 
-    if ($VcRuntimeDirFull -and -not $UseVsRedistAuto) {
+    if ($VcRuntimeDirFull) {
         foreach ($ResolvedTarget in $VcTargetDirsResolved) {
             foreach ($Name in $ExpectedVcFiles) {
                 if (-not $SeenVcByDir[$ResolvedTarget].ContainsKey($Name)) {

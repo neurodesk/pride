@@ -3089,228 +3089,131 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
 THE SOFTWARE.
 
 --- Notice 48 ---
-Applies to: encoding-index-japanese 1.20141219.5 (upstream rust-encoding CC0-1.0)
+Applies to: encoding-index-japanese 1.20141219.5 (CC0-1.0), encoding-index-korean 1.20141219.5 (CC0-1.0), encoding-index-simpchinese 1.20141219.5 (CC0-1.0), encoding-index-singlebyte 1.20141219.5 (CC0-1.0), encoding-index-tradchinese 1.20141219.5 (CC0-1.0), encoding_index_tests 0.1.4 (CC0-1.0)
 
-CC0 1.0 Universal (Public Domain Dedication)
+Creative Commons Legal Code
+
+CC0 1.0 Universal
+
+    CREATIVE COMMONS CORPORATION IS NOT A LAW FIRM AND DOES NOT PROVIDE
+    LEGAL SERVICES. DISTRIBUTION OF THIS DOCUMENT DOES NOT CREATE AN
+    ATTORNEY-CLIENT RELATIONSHIP. CREATIVE COMMONS PROVIDES THIS
+    INFORMATION ON AN "AS-IS" BASIS. CREATIVE COMMONS MAKES NO WARRANTIES
+    REGARDING THE USE OF THIS DOCUMENT OR THE INFORMATION OR WORKS
+    PROVIDED HEREUNDER, AND DISCLAIMS LIABILITY FOR DAMAGES RESULTING FROM
+    THE USE OF THIS DOCUMENT OR THE INFORMATION OR WORKS PROVIDED
+    HEREUNDER.
 
 Statement of Purpose
 
 The laws of most jurisdictions throughout the world automatically confer
-exclusive Copyright and Related Rights (defined below) upon the creator and
-subsequent owner(s) (each and all, an "owner") of an original work of
+exclusive Copyright and Related Rights (defined below) upon the creator
+and subsequent owner(s) (each and all, an "owner") of an original work of
 authorship and/or a database (each, a "Work").
 
-Certain owners wish to permanently relinquish those rights to a Work for the
-purpose of contributing to a commons of creative, cultural and scientific works
-("Commons") that the public can reliably and without fear of later claims of
-infringement build upon, modify, incorporate in other works, reuse and
-redistribute as freely as possible in any form whatsoever and for any purposes,
-including without limitation commercial purposes.
+Certain owners wish to permanently relinquish those rights to a Work for
+the purpose of contributing to a commons of creative, cultural and
+scientific works ("Commons") that the public can reliably and without fear
+of later claims of infringement build upon, modify, incorporate in other
+works, reuse and redistribute as freely as possible in any form whatsoever
+and for any purposes, including without limitation commercial purposes.
+These owners may contribute to the Commons to promote the ideal of a free
+culture and the further production of creative, cultural and scientific
+works, or to gain reputation or greater distribution for their Work in
+part through the use and efforts of others.
 
-To the greatest extent permitted by, but not in contravention of, applicable
-law, Affirmer hereby overtly, fully, permanently, irrevocably and
-unconditionally waives, abandons, and surrenders all of Affirmer's Copyright
-and Related Rights and associated claims and causes of action, whether now
-known or unknown (including existing as well as future claims and causes of
-action), in the Work (i) in all territories worldwide, (ii) for the maximum
-duration provided by applicable law or treaty (including future time
-extensions), (iii) in any current or future medium and for any number of
-copies, and (iv) for any purpose whatsoever, including without limitation
-commercial, advertising or promotional purposes (the "Waiver").
+For these and/or other purposes and motivations, and without any
+expectation of additional consideration or compensation, the person
+associating CC0 with a Work (the "Affirmer"), to the extent that he or she
+is an owner of Copyright and Related Rights in the Work, voluntarily
+elects to apply CC0 to the Work and publicly distribute the Work under its
+terms, with knowledge of his or her Copyright and Related Rights in the
+Work and the meaning and intended legal effect of CC0 on those rights.
 
-THE WORK IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
-IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
-FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
-AFFIRMER BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN
-ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION
-WITH THE WORK OR THE USE OR OTHER DEALINGS IN THE WORK.
+1. Copyright and Related Rights. A Work made available under CC0 may be
+protected by copyright and related or neighboring rights ("Copyright and
+Related Rights"). Copyright and Related Rights include, but are not
+limited to, the following:
+
+  i. the right to reproduce, adapt, distribute, perform, display,
+     communicate, and translate a Work;
+ ii. moral rights retained by the original author(s) and/or performer(s);
+iii. publicity and privacy rights pertaining to a person's image or
+     likeness depicted in a Work;
+ iv. rights protecting against unfair competition in regards to a Work,
+     subject to the limitations in paragraph 4(a), below;
+  v. rights protecting the extraction, dissemination, use and reuse of data
+     in a Work;
+ vi. database rights (such as those arising under Directive 96/9/EC of the
+     European Parliament and of the Council of 11 March 1996 on the legal
+     protection of databases, and under any national implementation
+     thereof, including any amended or successor version of such
+     directive); and
+vii. other similar, equivalent or corresponding rights throughout the
+     world based on applicable law or treaty, and any national
+     implementations thereof.
+
+2. Waiver. To the greatest extent permitted by, but not in contravention
+of, applicable law, Affirmer hereby overtly, fully, permanently,
+irrevocably and unconditionally waives, abandons, and surrenders all of
+Affirmer's Copyright and Related Rights and associated claims and causes
+of action, whether now known or unknown (including existing as well as
+future claims and causes of action), in the Work (i) in all territories
+worldwide, (ii) for the maximum duration provided by applicable law or
+treaty (including future time extensions), (iii) in any current or future
+medium and for any number of copies, and (iv) for any purpose whatsoever,
+including without limitation commercial, advertising or promotional
+purposes (the "Waiver"). Affirmer makes the Waiver for the benefit of each
+member of the public at large and to the detriment of Affirmer's heirs and
+successors, fully intending that such Waiver shall not be subject to
+revocation, rescission, cancellation, termination, or any other legal or
+equitable action to disrupt the quiet enjoyment of the Work by the public
+as contemplated by Affirmer's express Statement of Purpose.
+
+3. Public License Fallback. Should any part of the Waiver for any reason
+be judged legally invalid or ineffective under applicable law, then the
+Waiver shall be preserved to the maximum extent permitted taking into
+account Affirmer's express Statement of Purpose. In addition, to the
+extent the Waiver is so judged Affirmer hereby grants to each affected
+person a royalty-free, non transferable, non sublicensable, non exclusive,
+irrevocable and unconditional license to exercise Affirmer's Copyright and
+Related Rights in the Work (i) in all territories worldwide, (ii) for the
+maximum duration provided by applicable law or treaty (including future
+time extensions), (iii) in any current or future medium and for any number
+of copies, and (iv) for any purpose whatsoever, including without
+limitation commercial, advertising or promotional purposes (the
+"License"). The License shall be deemed effective as of the date CC0 was
+applied by Affirmer to the Work. Should any part of the License for any
+reason be judged legally invalid or ineffective under applicable law, such
+partial invalidity or ineffectiveness shall not invalidate the remainder
+of the License, and in such case Affirmer hereby affirms that he or she
+will not (i) exercise any of his or her remaining Copyright and Related
+Rights in the Work or (ii) assert any associated claims and causes of
+action with respect to the Work, in either case contrary to Affirmer's
+express Statement of Purpose.
+
+4. Limitations and Disclaimers.
+
+ a. No trademark or patent rights held by Affirmer are waived, abandoned,
+    surrendered, licensed or otherwise affected by this document.
+ b. Affirmer offers the Work as-is and makes no representations or
+    warranties of any kind concerning the Work, express, implied,
+    statutory or otherwise, including without limitation warranties of
+    title, merchantability, fitness for a particular purpose, non
+    infringement, or the absence of latent or other defects, accuracy, or
+    the present or absence of errors, whether or not discoverable, all to
+    the greatest extent permissible under applicable law.
+ c. Affirmer disclaims responsibility for clearing rights of other persons
+    that may apply to the Work or any use thereof, including without
+    limitation any person's Copyright and Related Rights in the Work.
+    Further, Affirmer disclaims responsibility for obtaining any necessary
+    consents, permissions or other rights required for any use of the
+    Work.
+ d. Affirmer understands and acknowledges that Creative Commons is not a
+    party to this document and has no duty or obligation with respect to
+    this CC0 or use of the Work.
 
 --- Notice 49 ---
-Applies to: encoding-index-korean 1.20141219.5 (upstream rust-encoding CC0-1.0)
-
-CC0 1.0 Universal (Public Domain Dedication)
-
-Statement of Purpose
-
-The laws of most jurisdictions throughout the world automatically confer
-exclusive Copyright and Related Rights (defined below) upon the creator and
-subsequent owner(s) (each and all, an "owner") of an original work of
-authorship and/or a database (each, a "Work").
-
-Certain owners wish to permanently relinquish those rights to a Work for the
-purpose of contributing to a commons of creative, cultural and scientific works
-("Commons") that the public can reliably and without fear of later claims of
-infringement build upon, modify, incorporate in other works, reuse and
-redistribute as freely as possible in any form whatsoever and for any purposes,
-including without limitation commercial purposes.
-
-To the greatest extent permitted by, but not in contravention of, applicable
-law, Affirmer hereby overtly, fully, permanently, irrevocably and
-unconditionally waives, abandons, and surrenders all of Affirmer's Copyright
-and Related Rights and associated claims and causes of action, whether now
-known or unknown (including existing as well as future claims and causes of
-action), in the Work (i) in all territories worldwide, (ii) for the maximum
-duration provided by applicable law or treaty (including future time
-extensions), (iii) in any current or future medium and for any number of
-copies, and (iv) for any purpose whatsoever, including without limitation
-commercial, advertising or promotional purposes (the "Waiver").
-
-THE WORK IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
-IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
-FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
-AFFIRMER BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN
-ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION
-WITH THE WORK OR THE USE OR OTHER DEALINGS IN THE WORK.
-
---- Notice 50 ---
-Applies to: encoding-index-simpchinese 1.20141219.5 (upstream rust-encoding CC0-1.0)
-
-CC0 1.0 Universal (Public Domain Dedication)
-
-Statement of Purpose
-
-The laws of most jurisdictions throughout the world automatically confer
-exclusive Copyright and Related Rights (defined below) upon the creator and
-subsequent owner(s) (each and all, an "owner") of an original work of
-authorship and/or a database (each, a "Work").
-
-Certain owners wish to permanently relinquish those rights to a Work for the
-purpose of contributing to a commons of creative, cultural and scientific works
-("Commons") that the public can reliably and without fear of later claims of
-infringement build upon, modify, incorporate in other works, reuse and
-redistribute as freely as possible in any form whatsoever and for any purposes,
-including without limitation commercial purposes.
-
-To the greatest extent permitted by, but not in contravention of, applicable
-law, Affirmer hereby overtly, fully, permanently, irrevocably and
-unconditionally waives, abandons, and surrenders all of Affirmer's Copyright
-and Related Rights and associated claims and causes of action, whether now
-known or unknown (including existing as well as future claims and causes of
-action), in the Work (i) in all territories worldwide, (ii) for the maximum
-duration provided by applicable law or treaty (including future time
-extensions), (iii) in any current or future medium and for any number of
-copies, and (iv) for any purpose whatsoever, including without limitation
-commercial, advertising or promotional purposes (the "Waiver").
-
-THE WORK IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
-IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
-FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
-AFFIRMER BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN
-ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION
-WITH THE WORK OR THE USE OR OTHER DEALINGS IN THE WORK.
-
---- Notice 51 ---
-Applies to: encoding-index-singlebyte 1.20141219.5 (upstream rust-encoding CC0-1.0)
-
-CC0 1.0 Universal (Public Domain Dedication)
-
-Statement of Purpose
-
-The laws of most jurisdictions throughout the world automatically confer
-exclusive Copyright and Related Rights (defined below) upon the creator and
-subsequent owner(s) (each and all, an "owner") of an original work of
-authorship and/or a database (each, a "Work").
-
-Certain owners wish to permanently relinquish those rights to a Work for the
-purpose of contributing to a commons of creative, cultural and scientific works
-("Commons") that the public can reliably and without fear of later claims of
-infringement build upon, modify, incorporate in other works, reuse and
-redistribute as freely as possible in any form whatsoever and for any purposes,
-including without limitation commercial purposes.
-
-To the greatest extent permitted by, but not in contravention of, applicable
-law, Affirmer hereby overtly, fully, permanently, irrevocably and
-unconditionally waives, abandons, and surrenders all of Affirmer's Copyright
-and Related Rights and associated claims and causes of action, whether now
-known or unknown (including existing as well as future claims and causes of
-action), in the Work (i) in all territories worldwide, (ii) for the maximum
-duration provided by applicable law or treaty (including future time
-extensions), (iii) in any current or future medium and for any number of
-copies, and (iv) for any purpose whatsoever, including without limitation
-commercial, advertising or promotional purposes (the "Waiver").
-
-THE WORK IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
-IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
-FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
-AFFIRMER BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN
-ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION
-WITH THE WORK OR THE USE OR OTHER DEALINGS IN THE WORK.
-
---- Notice 52 ---
-Applies to: encoding-index-tradchinese 1.20141219.5 (upstream rust-encoding CC0-1.0)
-
-CC0 1.0 Universal (Public Domain Dedication)
-
-Statement of Purpose
-
-The laws of most jurisdictions throughout the world automatically confer
-exclusive Copyright and Related Rights (defined below) upon the creator and
-subsequent owner(s) (each and all, an "owner") of an original work of
-authorship and/or a database (each, a "Work").
-
-Certain owners wish to permanently relinquish those rights to a Work for the
-purpose of contributing to a commons of creative, cultural and scientific works
-("Commons") that the public can reliably and without fear of later claims of
-infringement build upon, modify, incorporate in other works, reuse and
-redistribute as freely as possible in any form whatsoever and for any purposes,
-including without limitation commercial purposes.
-
-To the greatest extent permitted by, but not in contravention of, applicable
-law, Affirmer hereby overtly, fully, permanently, irrevocably and
-unconditionally waives, abandons, and surrenders all of Affirmer's Copyright
-and Related Rights and associated claims and causes of action, whether now
-known or unknown (including existing as well as future claims and causes of
-action), in the Work (i) in all territories worldwide, (ii) for the maximum
-duration provided by applicable law or treaty (including future time
-extensions), (iii) in any current or future medium and for any number of
-copies, and (iv) for any purpose whatsoever, including without limitation
-commercial, advertising or promotional purposes (the "Waiver").
-
-THE WORK IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
-IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
-FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
-AFFIRMER BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN
-ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION
-WITH THE WORK OR THE USE OR OTHER DEALINGS IN THE WORK.
-
---- Notice 53 ---
-Applies to: encoding_index_tests 0.1.4 (upstream rust-encoding CC0-1.0)
-
-CC0 1.0 Universal (Public Domain Dedication)
-
-Statement of Purpose
-
-The laws of most jurisdictions throughout the world automatically confer
-exclusive Copyright and Related Rights (defined below) upon the creator and
-subsequent owner(s) (each and all, an "owner") of an original work of
-authorship and/or a database (each, a "Work").
-
-Certain owners wish to permanently relinquish those rights to a Work for the
-purpose of contributing to a commons of creative, cultural and scientific works
-("Commons") that the public can reliably and without fear of later claims of
-infringement build upon, modify, incorporate in other works, reuse and
-redistribute as freely as possible in any form whatsoever and for any purposes,
-including without limitation commercial purposes.
-
-To the greatest extent permitted by, but not in contravention of, applicable
-law, Affirmer hereby overtly, fully, permanently, irrevocably and
-unconditionally waives, abandons, and surrenders all of Affirmer's Copyright
-and Related Rights and associated claims and causes of action, whether now
-known or unknown (including existing as well as future claims and causes of
-action), in the Work (i) in all territories worldwide, (ii) for the maximum
-duration provided by applicable law or treaty (including future time
-extensions), (iii) in any current or future medium and for any number of
-copies, and (iv) for any purpose whatsoever, including without limitation
-commercial, advertising or promotional purposes (the "Waiver").
-
-THE WORK IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
-IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
-FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
-AFFIRMER BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN
-ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION
-WITH THE WORK OR THE USE OR OTHER DEALINGS IN THE WORK.
-
---- Notice 54 ---
 Applies to: equivalent 1.0.3 (LICENSE-MIT)
 
 Copyright (c) 2016--2023
@@ -3339,7 +3242,7 @@ OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
 IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
---- Notice 55 ---
+--- Notice 50 ---
 Applies to: flate2 1.1.11 (LICENSE-MIT)
 
 Copyright (c) 2014-2026 Alex Crichton
@@ -3368,7 +3271,7 @@ OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
 IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
---- Notice 56 ---
+--- Notice 51 ---
 Applies to: foldhash 0.2.0 (LICENSE)
 
 Copyright (c) 2024 Orson Peters
@@ -3391,7 +3294,7 @@ the following restrictions:
 
 3. This notice may not be removed or altered from any source distribution.
 
---- Notice 57 ---
+--- Notice 52 ---
 Applies to: generic-array 0.14.7 (LICENSE)
 
 The MIT License (MIT)
@@ -3416,7 +3319,7 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
---- Notice 58 ---
+--- Notice 53 ---
 Applies to: getrandom 0.4.3 (LICENSE-APACHE)
 
 Apache License
@@ -3621,7 +3524,7 @@ WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 See the License for the specific language governing permissions and
 limitations under the License.
 
---- Notice 59 ---
+--- Notice 54 ---
 Applies to: getrandom 0.4.3 (LICENSE-MIT)
 
 Copyright (c) 2018-2026 The rust-random Project Developers
@@ -3651,7 +3554,7 @@ OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
 IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
---- Notice 60 ---
+--- Notice 55 ---
 Applies to: half 2.7.1 (LICENSE-APACHE), miniz_oxide 0.9.1 (LICENSE-APACHE.md), pin-project-lite 0.2.18 (LICENSE-APACHE)
 
 Apache License
@@ -3831,7 +3734,7 @@ Apache License
 
    END OF TERMS AND CONDITIONS
 
---- Notice 61 ---
+--- Notice 56 ---
 Applies to: half 2.7.1 (LICENSE-MIT)
 
 MIT License
@@ -3854,7 +3757,7 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
---- Notice 62 ---
+--- Notice 57 ---
 Applies to: hashbrown 0.16.1 (LICENSE-MIT), hashbrown 0.17.2 (LICENSE-MIT)
 
 Copyright (c) 2016 Amanieu d'Antras
@@ -3883,7 +3786,7 @@ OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
 IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
---- Notice 63 ---
+--- Notice 58 ---
 Applies to: heck 0.5.0 (LICENSE-MIT)
 
 Copyright (c) 2015 The Rust Project Developers
@@ -3912,7 +3815,7 @@ OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
 IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
---- Notice 64 ---
+--- Notice 59 ---
 Applies to: indexmap 2.14.2 (LICENSE-MIT)
 
 Copyright (c) 2016--2017
@@ -3941,7 +3844,7 @@ OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
 IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
---- Notice 65 ---
+--- Notice 60 ---
 Applies to: is-terminal 0.4.17 (LICENSE-MIT-atty)
 
 Portions of this project are derived from atty, which bears the following
@@ -3968,7 +3871,7 @@ LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION
 OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION
 WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 
---- Notice 66 ---
+--- Notice 61 ---
 Applies to: is_ci 1.2.0 (LICENSE)
 
 The ISC License
@@ -3987,7 +3890,7 @@ WHATSOEVER RESULTING FROM LOSS OF USE, DATA OR PROFITS, WHETHER IN AN
 ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING OUT OF OR
 IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.Apache License
 
---- Notice 67 ---
+--- Notice 62 ---
 Applies to: jpeg-decoder 0.3.2 (LICENSE-MIT)
 
 MIT License
@@ -4012,13 +3915,13 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
---- Notice 68 ---
+--- Notice 63 ---
 Applies to: jpeg-encoder 0.6.1 (IJG-NOTICE)
 
 jpeg-encoder includes code derived from the Independent JPEG Group's software.
 This software is based in part on the work of the Independent JPEG Group.
 
---- Notice 69 ---
+--- Notice 64 ---
 Applies to: jpeg-encoder 0.6.1 (LICENSE-APACHE)
 
 Apache License
@@ -4223,7 +4126,7 @@ WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 See the License for the specific language governing permissions and
 limitations under the License.
 
---- Notice 70 ---
+--- Notice 65 ---
 Applies to: jpeg-encoder 0.6.1 (LICENSE-MIT)
 
 Copyright (c) 2021 Volker Ströbel <volkerstroebel@mysurdity.de>
@@ -4252,7 +4155,7 @@ OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
 IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
---- Notice 71 ---
+--- Notice 66 ---
 Applies to: libc 0.2.191 (LICENSE-MIT)
 
 Copyright (c) The Rust Project Developers
@@ -4281,7 +4184,7 @@ OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
 IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
---- Notice 72 ---
+--- Notice 67 ---
 Applies to: libm 0.2.16 (LICENSE.txt)
 
 rust-lang/libm as a whole is available for use under the MIT license:
@@ -4543,7 +4446,7 @@ have been licensed under extremely permissive terms.
 
 Copyright notices are retained in src/* files where relevant.
 
---- Notice 73 ---
+--- Notice 68 ---
 Applies to: lock_api 0.5.0 (LICENSE-MIT), parking_lot 0.13.0 (LICENSE-MIT), parking_lot_core 0.10.0 (LICENSE-MIT)
 
 Copyright (c) 2016 The Rust Project Developers
@@ -4572,7 +4475,7 @@ OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
 IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
---- Notice 74 ---
+--- Notice 69 ---
 Applies to: log 0.4.35 (LICENSE-MIT), num-bigint 0.4.8 (LICENSE-MIT), num-complex 0.4.6 (LICENSE-MIT), num-derive 0.4.2 (LICENSE-MIT), num-integer 0.1.47 (LICENSE-MIT), num-rational 0.4.2 (LICENSE-MIT), num-traits 0.2.19 (LICENSE-MIT)
 
 Copyright (c) 2014 The Rust Project Developers
@@ -4601,7 +4504,7 @@ OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
 IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
---- Notice 75 ---
+--- Notice 70 ---
 Applies to: matrixmultiply 0.3.11 (LICENSE-MIT)
 
 Copyright (c) 2016 - 2023 Ulrik Sverdrup "bluss"
@@ -4632,7 +4535,7 @@ OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
 IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
---- Notice 76 ---
+--- Notice 71 ---
 Applies to: memmap2 0.9.12 (LICENSE-APACHE)
 
 Apache License
@@ -4837,7 +4740,7 @@ WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 See the License for the specific language governing permissions and
 limitations under the License.
 
---- Notice 77 ---
+--- Notice 72 ---
 Applies to: memmap2 0.9.12 (LICENSE-MIT)
 
 Copyright (c) 2020 Yevhenii Reizner
@@ -4867,7 +4770,7 @@ OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
 IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
---- Notice 78 ---
+--- Notice 73 ---
 Applies to: metrics 0.24.6 (LICENSE)
 
 Copyright (c) 2021 Metrics Contributors
@@ -4890,7 +4793,7 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
---- Notice 79 ---
+--- Notice 74 ---
 Applies to: miniz_oxide 0.9.1 (LICENSE)
 
 MIT License
@@ -4919,7 +4822,7 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
---- Notice 80 ---
+--- Notice 75 ---
 Applies to: miniz_oxide 0.9.1 (LICENSE-MIT.md)
 
 MIT License
@@ -4947,7 +4850,7 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
---- Notice 81 ---
+--- Notice 76 ---
 Applies to: miniz_oxide 0.9.1 (LICENSE-ZLIB.md)
 
 Copyright 2013-2014 RAD Game Tools and Valve Software
@@ -4965,7 +4868,7 @@ Permission is granted to anyone to use this software for any purpose, including 
 
 3. This notice may not be removed or altered from any source distribution.
 
---- Notice 82 ---
+--- Notice 77 ---
 Applies to: nalgebra 0.33.3 (LICENSE), simba 0.9.1 (LICENSE)
 
 Apache License
@@ -5170,7 +5073,7 @@ Apache License
    See the License for the specific language governing permissions and
    limitations under the License.
 
---- Notice 83 ---
+--- Notice 78 ---
 Applies to: nalgebra-macros 0.2.2 (parent nalgebra LICENSE)
 
 Apache License
@@ -5375,7 +5278,7 @@ Apache License
    See the License for the specific language governing permissions and
    limitations under the License.
 
---- Notice 84 ---
+--- Notice 79 ---
 Applies to: ndarray 0.16.1 (LICENSE-MIT), ndarray 0.17.2 (LICENSE-MIT)
 
 Copyright (c) 2015 - 2021 Ulrik Sverdrup "bluss",
@@ -5406,7 +5309,7 @@ OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
 IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
---- Notice 85 ---
+--- Notice 80 ---
 Applies to: nifti 0.17.0 (LICENSE-APACHE)
 
 Apache License
@@ -5611,7 +5514,7 @@ Apache License
    See the License for the specific language governing permissions and
    limitations under the License.
 
---- Notice 86 ---
+--- Notice 81 ---
 Applies to: nifti 0.17.0 (LICENSE-MIT)
 
 Copyright (c) 2017 Eduardo Pinho
@@ -5640,7 +5543,7 @@ OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
 IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
---- Notice 87 ---
+--- Notice 82 ---
 Applies to: nom 8.0.0 (LICENSE)
 
 Copyright (c) 2014-2019 Geoffroy Couprie
@@ -5664,7 +5567,7 @@ LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION
 OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION
 WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 
---- Notice 88 ---
+--- Notice 83 ---
 Applies to: nom-language 0.1.0 (parent nom LICENSE)
 
 Copyright (c) 2014-2019 Geoffroy Couprie
@@ -5688,7 +5591,7 @@ LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION
 OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION
 WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 
---- Notice 89 ---
+--- Notice 84 ---
 Applies to: ntapi 0.4.3 (LICENSE-MIT)
 
 Permission is hereby granted, free of charge, to any person obtaining a copy
@@ -5709,7 +5612,7 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
---- Notice 90 ---
+--- Notice 85 ---
 Applies to: owo-colors 4.4.0 (LICENSE)
 
 MIT License
@@ -5734,7 +5637,7 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
---- Notice 91 ---
+--- Notice 86 ---
 Applies to: primal-check 0.3.4 (LICENSE-MIT)
 
 Copyright (c) 2014 Huon Wilson
@@ -5763,7 +5666,7 @@ OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
 IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
---- Notice 92 ---
+--- Notice 87 ---
 Applies to: quick-error 2.0.1 (LICENSE-MIT)
 
 Copyright (c) 2015 The quick-error Developers
@@ -5786,7 +5689,7 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
---- Notice 93 ---
+--- Notice 88 ---
 Applies to: rand 0.10.4 (LICENSE-APACHE)
 
 Apache License
@@ -5966,7 +5869,7 @@ TERMS AND CONDITIONS FOR USE, REPRODUCTION, AND DISTRIBUTION
 
 END OF TERMS AND CONDITIONS
 
---- Notice 94 ---
+--- Notice 89 ---
 Applies to: rand 0.10.4 (LICENSE-MIT)
 
 Copyright 2018 Developers of the Rand project
@@ -5996,7 +5899,7 @@ OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
 IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
---- Notice 95 ---
+--- Notice 90 ---
 Applies to: rand_core 0.10.1 (LICENSE-APACHE), rand_distr 0.6.0 (LICENSE-APACHE)
 
 Apache License
@@ -6187,7 +6090,7 @@ APPENDIX: How to apply the Apache License to your work.
    same "printed page" as the copyright notice for easier
    identification within third-party archives.
 
---- Notice 96 ---
+--- Notice 91 ---
 Applies to: rand_core 0.10.1 (LICENSE-MIT)
 
 Copyright (c) 2018-2026 The Rand Project Developers
@@ -6216,7 +6119,7 @@ OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
 IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
---- Notice 97 ---
+--- Notice 92 ---
 Applies to: rand_distr 0.6.0 (LICENSE-MIT)
 
 Copyright 2018 Developers of the Rand project
@@ -6245,7 +6148,7 @@ OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
 IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
---- Notice 98 ---
+--- Notice 93 ---
 Applies to: rapidhash 4.5.1 (LICENSE-APACHE)
 
 Apache License
@@ -6450,7 +6353,7 @@ WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 See the License for the specific language governing permissions and
 limitations under the License.
 
---- Notice 99 ---
+--- Notice 94 ---
 Applies to: rapidhash 4.5.1 (LICENSE-MIT)
 
 Copyright (c) 2024 Liam Gray <gmail@liamg.me>
@@ -6473,7 +6376,7 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
---- Notice 100 ---
+--- Notice 95 ---
 Applies to: rayon 1.10.0 (LICENSE-MIT), rayon-core 1.13.0 (LICENSE-MIT)
 
 Copyright (c) 2010 The Rust Project Developers
@@ -6502,7 +6405,7 @@ OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
 IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
---- Notice 101 ---
+--- Notice 96 ---
 Applies to: rgb 0.8.53 (LICENSE)
 
 MIT License
@@ -6527,7 +6430,7 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
---- Notice 102 ---
+--- Notice 97 ---
 Applies to: rustfft 6.4.1 (LICENSE-MIT), strength_reduce 0.2.4 (LICENSE-MIT)
 
 Copyright (c) 2015 The RustFFT Developers
@@ -6550,7 +6453,7 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
---- Notice 103 ---
+--- Notice 98 ---
 Applies to: safe-transmute 0.11.3 (LICENSE)
 
 The MIT License (MIT)
@@ -6575,7 +6478,7 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
---- Notice 104 ---
+--- Notice 99 ---
 Applies to: safe_arch 0.7.4 (LICENSE-MIT.md)
 
 MIT License
@@ -6588,7 +6491,7 @@ The above copyright notice and this permission notice (including the next paragr
 
 THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 
---- Notice 105 ---
+--- Notice 100 ---
 Applies to: safe_arch 0.7.4 (LICENSE-ZLIB.md), wide 0.7.33 (LICENSE-ZLIB.md)
 
 Copyright (c) 2020 Daniel "Lokathor" Gee.
@@ -6603,7 +6506,7 @@ Permission is granted to anyone to use this software for any purpose, including 
 
 3. This notice may not be removed or altered from any source distribution.
 
---- Notice 106 ---
+--- Notice 101 ---
 Applies to: same-file 1.0.6 (LICENSE-MIT), winapi-util 0.1.11 (LICENSE-MIT)
 
 The MIT License (MIT)
@@ -6628,7 +6531,7 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
 THE SOFTWARE.
 
---- Notice 107 ---
+--- Notice 102 ---
 Applies to: scopeguard 1.2.0 (LICENSE-MIT)
 
 Copyright (c) 2016-2019 Ulrik Sverdrup "bluss" and scopeguard developers
@@ -6657,7 +6560,7 @@ OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
 IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
---- Notice 108 ---
+--- Notice 103 ---
 Applies to: sha2 0.10.9 (LICENSE-MIT)
 
 Copyright (c) 2006-2009 Graydon Hoare
@@ -6688,7 +6591,7 @@ OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
 IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
---- Notice 109 ---
+--- Notice 104 ---
 Applies to: simd-adler32 0.3.10 (LICENSE.md)
 
 MIT License
@@ -6713,7 +6616,7 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
---- Notice 110 ---
+--- Notice 105 ---
 Applies to: smallvec 1.16.6 (LICENSE-MIT)
 
 Copyright (c) 2018 The Servo Project Developers
@@ -6742,7 +6645,7 @@ OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
 IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
---- Notice 111 ---
+--- Notice 106 ---
 Applies to: snafu 0.8.9 (LICENSE-APACHE), snafu-derive 0.8.9 (LICENSE-APACHE)
 
 Apache License
@@ -6947,7 +6850,7 @@ WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 See the License for the specific language governing permissions and
 limitations under the License.
 
---- Notice 112 ---
+--- Notice 107 ---
 Applies to: snafu 0.8.9 (LICENSE-MIT), snafu-derive 0.8.9 (LICENSE-MIT)
 
 Copyright (c) 2019- Jake Goulding
@@ -6976,7 +6879,7 @@ OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
 IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
---- Notice 113 ---
+--- Notice 108 ---
 Applies to: string-interner 0.20.0 (LICENSE-APACHE)
 
 APACHE License
@@ -6995,7 +6898,7 @@ WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 See the License for the specific language governing permissions and
 limitations under the License.
 
---- Notice 114 ---
+--- Notice 109 ---
 Applies to: string-interner 0.20.0 (LICENSE-MIT)
 
 MIT License
@@ -7020,7 +6923,7 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
---- Notice 115 ---
+--- Notice 110 ---
 Applies to: strsim 0.11.1 (LICENSE)
 
 The MIT License (MIT)
@@ -7047,7 +6950,7 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
---- Notice 116 ---
+--- Notice 111 ---
 Applies to: supports-color 2.1.0 (LICENSE), supports-color 3.0.2 (LICENSE)
 
 Apache License
@@ -7280,7 +7183,7 @@ governing permissions and
 
 limitations under the License.
 
---- Notice 117 ---
+--- Notice 112 ---
 Applies to: sysinfo 0.33.1 (LICENSE)
 
 The MIT License (MIT)
@@ -7305,7 +7208,7 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
---- Notice 118 ---
+--- Notice 113 ---
 Applies to: tar 0.4.46 (LICENSE-MIT)
 
 Copyright (c) The tar-rs Project Contributors
@@ -7334,7 +7237,7 @@ OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
 IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
---- Notice 119 ---
+--- Notice 114 ---
 Applies to: tempfile 3.27.0 (LICENSE-MIT)
 
 Copyright (c) 2015 Steven Allen
@@ -7363,7 +7266,7 @@ OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
 IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
---- Notice 120 ---
+--- Notice 115 ---
 Applies to: terminal_size 0.4.4 (LICENSE-MIT)
 
 Copyright (c) 2015 The terminal-size Developers
@@ -7386,7 +7289,7 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
---- Notice 121 ---
+--- Notice 116 ---
 Applies to: tracing 0.1.44 (LICENSE), tracing-attributes 0.1.31 (LICENSE), tracing-core 0.1.36 (LICENSE)
 
 Copyright (c) 2019 Tokio Contributors
@@ -7415,7 +7318,7 @@ OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
 IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
---- Notice 122 ---
+--- Notice 117 ---
 Applies to: tract-core 0.23.10 (LICENSE), tract-data 0.23.10 (LICENSE), tract-hir 0.23.10 (LICENSE), tract-linalg 0.23.10 (LICENSE), tract-nnef 0.23.10 (LICENSE), tract-onnx 0.23.10 (LICENSE), tract-onnx-opl 0.23.10 (LICENSE)
 
 ## License
@@ -7431,7 +7334,7 @@ Unless you explicitly state otherwise, any contribution intentionally submitted
 for inclusion in the work by you, as defined in the Apache-2.0 license, shall
 be dual licensed as above, without any additional terms or conditions.
 
---- Notice 123 ---
+--- Notice 118 ---
 Applies to: tract-extra 0.23.10 (parent tract LICENSE-MIT)
 
 Permission is hereby granted, free of charge, to any
@@ -7458,7 +7361,7 @@ OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
 IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
---- Notice 124 ---
+--- Notice 119 ---
 Applies to: transpose 0.2.3 (LICENSE-APACHE)
 
 Apache License
@@ -7663,7 +7566,7 @@ WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 See the License for the specific language governing permissions and
 limitations under the License.
 
---- Notice 125 ---
+--- Notice 120 ---
 Applies to: transpose 0.2.3 (LICENSE-MIT)
 
 Copyright (c) 2022 The transpose Developers
@@ -7692,7 +7595,7 @@ OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
 IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
---- Notice 126 ---
+--- Notice 121 ---
 Applies to: typenum 1.20.1 (LICENSE-APACHE)
 
 Apache License
@@ -7897,7 +7800,7 @@ WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 See the License for the specific language governing permissions and
 limitations under the License.
 
---- Notice 127 ---
+--- Notice 122 ---
 Applies to: typenum 1.20.1 (LICENSE-MIT)
 
 The MIT License (MIT)
@@ -7922,7 +7825,7 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
---- Notice 128 ---
+--- Notice 123 ---
 Applies to: unicode-ident 1.0.27 (LICENSE-UNICODE)
 
 UNICODE LICENSE V3
@@ -7965,7 +7868,7 @@ not be used in advertising or otherwise to promote the sale, use or other
 dealings in these Data Files or Software without prior written
 authorization of the copyright holder.
 
---- Notice 129 ---
+--- Notice 124 ---
 Applies to: utf8parse 0.2.2 (LICENSE-MIT)
 
 Copyright (c) 2016 Joe Wilm
@@ -7994,7 +7897,7 @@ OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
 IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
---- Notice 130 ---
+--- Notice 125 ---
 Applies to: uuid 1.29.3 (LICENSE-MIT)
 
 Copyright (c) 2014 The Rust Project Developers
@@ -8024,7 +7927,7 @@ OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
 IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
---- Notice 131 ---
+--- Notice 126 ---
 Applies to: winapi 0.3.9 (LICENSE-MIT)
 
 Copyright (c) 2015-2018 The winapi-rs Developers
@@ -8047,7 +7950,7 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
---- Notice 132 ---
+--- Notice 127 ---
 Applies to: windows 0.57.0 (license-apache-2.0), windows-core 0.57.0 (license-apache-2.0), windows-implement 0.57.0 (license-apache-2.0), windows-interface 0.57.0 (license-apache-2.0), windows-link 0.2.1 (license-apache-2.0), windows-result 0.1.2 (license-apache-2.0), windows-sys 0.61.2 (license-apache-2.0), windows-targets 0.52.6 (license-apache-2.0), windows_x86_64_msvc 0.52.6 (license-apache-2.0)
 
 Apache License
@@ -8252,7 +8155,7 @@ Apache License
    See the License for the specific language governing permissions and
    limitations under the License.
 
---- Notice 133 ---
+--- Notice 128 ---
 Applies to: windows 0.57.0 (license-mit), windows-core 0.57.0 (license-mit), windows-implement 0.57.0 (license-mit), windows-interface 0.57.0 (license-mit), windows-link 0.2.1 (license-mit), windows-result 0.1.2 (license-mit), windows-sys 0.61.2 (license-mit), windows-targets 0.52.6 (license-mit), windows_x86_64_msvc 0.52.6 (license-mit)
 
 MIT License
@@ -8277,7 +8180,7 @@ MIT License
     OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
     SOFTWARE
 
---- Notice 134 ---
+--- Notice 129 ---
 Applies to: winnow 0.7.15 (LICENSE-MIT)
 
 Permission is hereby granted, free of charge, to any person obtaining
@@ -8299,7 +8202,7 @@ LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION
 OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION
 WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 
---- Notice 135 ---
+--- Notice 130 ---
 Applies to: zerocopy 0.8.66 (LICENSE-APACHE), zerocopy-derive 0.8.66 (LICENSE-APACHE)
 
 Apache License
@@ -8504,7 +8407,7 @@ Apache License
    See the License for the specific language governing permissions and
    limitations under the License.
 
---- Notice 136 ---
+--- Notice 131 ---
 Applies to: zerocopy 0.8.66 (LICENSE-BSD), zerocopy-derive 0.8.66 (LICENSE-BSD)
 
 Copyright 2019 The Fuchsia Authors.
@@ -8532,7 +8435,7 @@ THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
 (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
 OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
---- Notice 137 ---
+--- Notice 132 ---
 Applies to: zerocopy 0.8.66 (LICENSE-MIT), zerocopy-derive 0.8.66 (LICENSE-MIT)
 
 Copyright 2023 The Fuchsia Authors
@@ -8561,7 +8464,7 @@ OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
 IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
---- Notice 138 ---
+--- Notice 133 ---
 Applies to: dicom-dictionary-std 0.9.0 (DCMTK-NOTICE)
 
 COPYRIGHT

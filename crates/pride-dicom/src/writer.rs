@@ -1529,7 +1529,7 @@ fn is_valid_sequence_variant(raw: &str) -> bool {
 
 fn scan_options_requires_trigger_time(raw: &str) -> bool {
     raw.split('\\')
-        .any(|part| matches!(part.trim(), "CG" | "PG"))
+        .any(|part| matches!(part.trim(), "CG" | "PPG"))
 }
 
 /// Strict Part 10 File Meta Information reader requiring the 128-byte preamble followed by `"DICM"`
@@ -1850,10 +1850,11 @@ pub fn validate_derived_classic_mr_files(
             }
         }
         // Type 2C conditions per DICOM PS3.3 Table C.8-4:
-        // - RepetitionTime required if ScanningSequence is not EP and SequenceVariant is not SK.
-        let is_ep_only = scanning_seq.split('\\').all(|p| p.trim() == "EP");
+        // - RepetitionTime required unless ScanningSequence is EP and SequenceVariant is not SK.
+        let is_ep = scanning_sequence_contains(&scanning_seq, "EP");
         let is_sk = seq_variant.split('\\').any(|p| p.trim() == "SK");
-        if !is_ep_only && !is_sk && inner.element(tags::REPETITION_TIME).is_err() {
+        let tr_exempt = is_ep && !is_sk;
+        if !tr_exempt && inner.element(tags::REPETITION_TIME).is_err() {
             return Err(DicomError::InvalidAttribute {
                 path: path.clone(),
                 attribute: "RepetitionTime",
@@ -4736,5 +4737,22 @@ mod tests {
         let bad_seq_path = dir.path().join("bad_seq.dcm");
         bad_seq.write_to_file(&bad_seq_path).unwrap();
         assert!(validate_derived_classic_mr_files(&[bad_seq_path], study_uid).is_err());
+
+        // Type 2C RepetitionTime is mandatory for EP + SK (only EP without SK is exempt).
+        let mut ep_sk_no_tr = derived.clone();
+        put_str(&mut ep_sk_no_tr, tags::SCANNING_SEQUENCE, VR::CS, "EP");
+        put_str(&mut ep_sk_no_tr, tags::SEQUENCE_VARIANT, VR::CS, "SK");
+        ep_sk_no_tr.remove_element(tags::REPETITION_TIME);
+        let ep_sk_path = dir.path().join("ep_sk_no_tr.dcm");
+        ep_sk_no_tr.write_to_file(&ep_sk_path).unwrap();
+        assert!(validate_derived_classic_mr_files(&[ep_sk_path], study_uid).is_err());
+
+        // Type 2C TriggerTime is mandatory when ScanOptions contains PPG (peripheral pulse gating).
+        let mut ppg_no_tt = derived.clone();
+        put_str(&mut ppg_no_tt, tags::SCAN_OPTIONS, VR::CS, "PPG");
+        ppg_no_tt.remove_element(tags::TRIGGER_TIME);
+        let ppg_path = dir.path().join("ppg_no_tt.dcm");
+        ppg_no_tt.write_to_file(&ppg_path).unwrap();
+        assert!(validate_derived_classic_mr_files(&[ppg_path], study_uid).is_err());
     }
 }

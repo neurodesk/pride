@@ -38,9 +38,10 @@ pub fn is_valid_derived_filename(name: &str) -> bool {
 /// Every file is first copied, flushed (`sync_all`), and size-verified in a private sibling staging
 /// directory so partial copies are never visible under final names in `output_dir`. Completed files
 /// are then exposed via atomic non-overwriting same-volume hard links (`fs::hard_link`), falling
-/// back to kernel-exclusive (`O_CREAT | O_EXCL`) verified copies only when the destination
-/// filesystem does not support hard links. Rollback removes only files created by this call and
-/// never deletes pre-existing files belonging to another writer.
+/// back to a kernel-enforced atomic no-replace rename (`MoveFileExW(..., 0)` on Windows;
+/// `renameat2(..., RENAME_NOREPLACE)` on Linux) only when the destination filesystem does not
+/// support hard links. Rollback removes only files created by this call and never deletes
+/// pre-existing files belonging to another writer.
 ///
 /// Originals remain intact inside `derived_dir` for post-job inspection.
 ///
@@ -212,29 +213,129 @@ fn expose_staged_file(staged: &Path, destination: &Path) -> Result<()> {
 }
 
 /// Atomically expose an already-completed, size-verified staged file on filesystems that do not
-/// support hard links (e.g. FAT32/exFAT/SMB) via a same-volume rename so PRIDE never observes a
-/// partially written destination file.
+/// support hard links (e.g. FAT32/exFAT/SMB) via a single kernel-enforced atomic no-replace rename
+/// (`MoveFileExW(..., 0)` on Windows; `renameat2(AT_FDCWD, ..., RENAME_NOREPLACE)` on Linux).
+/// Fails closed if the destination already exists or the filesystem lacks atomic no-replace rename.
 fn rename_no_replace_same_volume(staged: &Path, destination: &Path) -> Result<()> {
-    if fs::symlink_metadata(destination).is_ok() {
-        return Err(PrideError::DirectoryNotClean {
-            kind: "output DICOM file",
-            path: destination.to_path_buf(),
-        });
-    }
-    fs::rename(staged, destination).map_err(|err| {
-        if err.kind() == io::ErrorKind::AlreadyExists {
-            PrideError::DirectoryNotClean {
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::OsStrExt;
+
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn MoveFileExW(
+                lp_existing_file_name: *const u16,
+                lp_new_file_name: *const u16,
+                dw_flags: u32,
+            ) -> i32;
+        }
+
+        let src_wide: Vec<u16> = staged
+            .as_os_str()
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+        let dst_wide: Vec<u16> = destination
+            .as_os_str()
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+        // Flags = 0: same-volume atomic move WITHOUT MOVEFILE_REPLACE_EXISTING or MOVEFILE_COPY_ALLOWED.
+        // SAFETY: both pointers are valid NUL-terminated UTF-16 buffers alive for the duration of the call.
+        let ok = unsafe { MoveFileExW(src_wide.as_ptr(), dst_wide.as_ptr(), 0) };
+        if ok != 0 {
+            return Ok(());
+        }
+        let err = io::Error::last_os_error();
+        if err.kind() == io::ErrorKind::AlreadyExists
+            || matches!(err.raw_os_error(), Some(80 | 183))
+        {
+            return Err(PrideError::DirectoryNotClean {
                 kind: "output DICOM file",
                 path: destination.to_path_buf(),
-            }
-        } else {
-            PrideError::Io {
-                action: "atomically renaming staged DICOM into PRIDE output",
-                path: destination.to_path_buf(),
-                source: err,
-            }
+            });
         }
-    })
+        Err(PrideError::Io {
+            action: "atomically renaming staged DICOM into PRIDE output (no-replace)",
+            path: destination.to_path_buf(),
+            source: err,
+        })
+    }
+
+    #[cfg(target_os = "linux")]
+    {
+        use std::ffi::CString;
+        use std::os::unix::ffi::OsStrExt;
+
+        const AT_FDCWD: i32 = -100;
+        const RENAME_NOREPLACE: u32 = 1;
+
+        extern "C" {
+            fn renameat2(
+                olddirfd: i32,
+                oldpath: *const std::ffi::c_char,
+                newdirfd: i32,
+                newpath: *const std::ffi::c_char,
+                flags: u32,
+            ) -> i32;
+        }
+
+        let src_c = CString::new(staged.as_os_str().as_bytes()).map_err(|_| PrideError::Io {
+            action: "encoding staged DICOM path for atomic rename",
+            path: staged.to_path_buf(),
+            source: io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "path contains interior NUL byte",
+            ),
+        })?;
+        let dst_c =
+            CString::new(destination.as_os_str().as_bytes()).map_err(|_| PrideError::Io {
+                action: "encoding output DICOM path for atomic rename",
+                path: destination.to_path_buf(),
+                source: io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "path contains interior NUL byte",
+                ),
+            })?;
+        // SAFETY: both pointers are valid NUL-terminated C strings alive for the duration of the call.
+        let rc = unsafe {
+            renameat2(
+                AT_FDCWD,
+                src_c.as_ptr(),
+                AT_FDCWD,
+                dst_c.as_ptr(),
+                RENAME_NOREPLACE,
+            )
+        };
+        if rc == 0 {
+            return Ok(());
+        }
+        let err = io::Error::last_os_error();
+        if err.kind() == io::ErrorKind::AlreadyExists {
+            return Err(PrideError::DirectoryNotClean {
+                kind: "output DICOM file",
+                path: destination.to_path_buf(),
+            });
+        }
+        Err(PrideError::Io {
+            action: "atomically renaming staged DICOM into PRIDE output (RENAME_NOREPLACE)",
+            path: destination.to_path_buf(),
+            source: err,
+        })
+    }
+
+    #[cfg(not(any(windows, target_os = "linux")))]
+    {
+        let _ = staged;
+        Err(PrideError::Io {
+            action: "atomically renaming staged DICOM into PRIDE output (no-replace unsupported)",
+            path: destination.to_path_buf(),
+            source: io::Error::new(
+                io::ErrorKind::Unsupported,
+                "filesystem lacks hard links and platform lacks atomic no-replace rename",
+            ),
+        })
+    }
 }
 
 fn copy_exclusive_verified(source: &Path, destination: &Path) -> Result<()> {
@@ -367,5 +468,18 @@ mod tests {
         let err = copy_exclusive_verified(&src, &dst).unwrap_err();
         assert!(matches!(err, PrideError::DirectoryNotClean { .. }));
         assert_eq!(fs::read(&dst).unwrap(), b"existing-bytes");
+        // Atomic no-replace rename must succeed on a fresh destination and fail closed
+        // without overwriting an existing destination.
+        let src_rename = temp.path().join("staged_rename.dcm");
+        let dst_rename = temp.path().join("out_rename.dcm");
+        fs::write(&src_rename, b"new-bytes").unwrap();
+        fs::write(&dst_rename, b"other-writer").unwrap();
+        let rename_err = rename_no_replace_same_volume(&src_rename, &dst_rename).unwrap_err();
+        assert!(matches!(rename_err, PrideError::DirectoryNotClean { .. }));
+        assert_eq!(fs::read(&dst_rename).unwrap(), b"other-writer");
+        fs::remove_file(&dst_rename).unwrap();
+        rename_no_replace_same_volume(&src_rename, &dst_rename).unwrap();
+        assert_eq!(fs::read(&dst_rename).unwrap(), b"new-bytes");
+        assert!(!src_rename.exists());
     }
 }

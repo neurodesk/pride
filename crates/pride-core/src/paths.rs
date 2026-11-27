@@ -222,11 +222,15 @@ impl JobWorkspace {
         if let Some(work_parent) = work_dir.parent().filter(|p| !p.as_os_str().is_empty()) {
             reject_if_symlink(work_parent)?;
             let norm_work_parent = normalize_candidate_path(work_parent)?;
-            if paths_overlap(&canon_input, &norm_work_parent)
-                && norm_work_parent.starts_with(&canon_input)
+            if (paths_overlap(&canon_input, &norm_work_parent)
+                && path_starts_with_os(&norm_work_parent, &canon_input))
+                || (paths_overlap(&canon_output, &norm_work_parent)
+                    && path_starts_with_os(&norm_work_parent, &canon_output))
+                || (paths_overlap(&canon_bundle, &norm_work_parent)
+                    && path_starts_with_os(&norm_work_parent, &canon_bundle))
             {
                 return Err(PrideError::DirectoryNotClean {
-                    kind: "replay work parent inside input directory",
+                    kind: "replay work parent inside input, output, or bundle directory",
                     path: work_dir.to_path_buf(),
                 });
             }
@@ -349,24 +353,71 @@ fn normalize_candidate_path(path: &Path) -> Result<PathBuf> {
     Ok(resolved)
 }
 
-/// Return `true` when two canonical/normalized paths are equal or one is an ancestor of the other
-/// (using case-insensitive path comparison on Windows).
-pub fn paths_overlap(a: &Path, b: &Path) -> bool {
+/// Return `true` when `child` equals `parent` or resides inside `parent` using platform
+/// filesystem case semantics (Windows `CompareStringOrdinal` UTF-16 ordinal case-insensitive
+/// component comparison; exact byte comparison on Unix).
+fn path_starts_with_os(child: &Path, parent: &Path) -> bool {
     #[cfg(windows)]
     {
-        let norm = |p: &Path| -> PathBuf {
-            let s = p.to_string_lossy().to_ascii_lowercase();
-            let stripped = s.strip_prefix(r"\\?\").unwrap_or(&s);
-            PathBuf::from(stripped)
-        };
-        let na = norm(a);
-        let nb = norm(b);
-        na == nb || na.starts_with(&nb) || nb.starts_with(&na)
+        use std::os::windows::ffi::OsStrExt;
+
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn CompareStringOrdinal(
+                lp_string1: *const u16,
+                cch_count1: i32,
+                lp_string2: *const u16,
+                cch_count2: i32,
+                b_ignore_case: i32,
+            ) -> i32;
+        }
+        const CSTR_EQUAL: i32 = 2;
+
+        fn strip_verbatim_comps(p: &Path) -> Vec<Vec<u16>> {
+            let wide: Vec<u16> = p.as_os_str().encode_wide().collect();
+            let verbatim_prefix: [u16; 4] = [b'\\' as u16, b'\\' as u16, b'?' as u16, b'\\' as u16];
+            let slice = if wide.starts_with(&verbatim_prefix) {
+                &wide[4..]
+            } else {
+                &wide[..]
+            };
+            slice
+                .split(|&u| u == b'\\' as u16 || u == b'/' as u16)
+                .filter(|seg| !seg.is_empty())
+                .map(|seg| seg.to_vec())
+                .collect()
+        }
+
+        let child_comps = strip_verbatim_comps(child);
+        let parent_comps = strip_verbatim_comps(parent);
+        if child_comps.len() < parent_comps.len() {
+            return false;
+        }
+        for (c, p) in child_comps.iter().zip(parent_comps.iter()) {
+            let Ok(clen) = i32::try_from(c.len()) else {
+                return false;
+            };
+            let Ok(plen) = i32::try_from(p.len()) else {
+                return false;
+            };
+            // SAFETY: both slices have explicit lengths matching `clen` and `plen`.
+            let cmp = unsafe { CompareStringOrdinal(c.as_ptr(), clen, p.as_ptr(), plen, 1) };
+            if cmp != CSTR_EQUAL {
+                return false;
+            }
+        }
+        true
     }
     #[cfg(not(windows))]
     {
-        a == b || a.starts_with(b) || b.starts_with(a)
+        child.starts_with(parent)
     }
+}
+
+/// Return `true` when two canonical/normalized paths are equal or one is an ancestor of the other
+/// (using Windows `CompareStringOrdinal` UTF-16 case-insensitive comparison on Windows).
+pub fn paths_overlap(a: &Path, b: &Path) -> bool {
+    path_starts_with_os(a, b) || path_starts_with_os(b, a)
 }
 
 /// Refuse `path` if it exists and is a symbolic link.
