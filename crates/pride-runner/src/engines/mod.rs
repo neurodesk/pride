@@ -1,0 +1,143 @@
+//! App execution engines dispatched by `pride-runner run`.
+
+pub mod qsmxt;
+pub mod synthseg;
+
+use std::collections::BTreeMap;
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use anyhow::{bail, Context, Result};
+use pride_core::args::JobInvocation;
+use pride_core::manifest::{AppManifest, PinnedAsset};
+use pride_core::paths::JobWorkspace;
+use pride_dicom::catalog::DicomCatalog;
+use pride_dicom::probe::ProbeReport;
+
+/// Supported app IDs implemented in `pride-runner run`.
+pub const SUPPORTED_ENGINE_IDS: &[&str] = &["probe", "qsmxt", "synthseg"];
+
+/// Shared validated context passed to each app engine after PRIDE export and source-integrity
+/// preflight succeed.
+pub struct EngineContext<'a> {
+    pub manifest: &'a AppManifest,
+    pub bundle_dir: &'a Path,
+    pub workspace: &'a JobWorkspace,
+    pub export_dir: &'a Path,
+    pub catalog: &'a DicomCatalog,
+    pub probe_report: &'a ProbeReport,
+    pub invocation: &'a JobInvocation,
+    pub resolved_options: &'a BTreeMap<String, String>,
+}
+
+/// Return `true` when `app_id` has an implemented execution engine in `pride-runner`.
+pub fn is_supported_engine(app_id: &str) -> bool {
+    SUPPORTED_ENGINE_IDS.contains(&app_id)
+}
+
+/// Dispatch the app declared in `ctx.manifest` and return the list of published output paths
+/// (empty for Phase 0 `probe`, which writes only `dicom-probe.json` under `work_dir`).
+pub fn execute_engine(ctx: &EngineContext<'_>) -> Result<Vec<PathBuf>> {
+    match ctx.manifest.id.as_str() {
+        "probe" => {
+            let probe_path = ctx.workspace.work_dir.join("dicom-probe.json");
+            let probe_json = serde_json::to_string_pretty(ctx.probe_report)?;
+            fs::write(&probe_path, format!("{probe_json}\n"))
+                .with_context(|| format!("writing {}", probe_path.display()))?;
+            println!(
+                "Verified {} requested MR series (options: {:?}); de-identified probe written to {}",
+                ctx.probe_report.series.len(),
+                ctx.resolved_options,
+                probe_path.display()
+            );
+            Ok(Vec::new())
+        }
+        "qsmxt" => qsmxt::run(ctx),
+        "synthseg" => synthseg::run(ctx),
+        other => bail!(
+            "app engine '{other}' is not yet implemented in pride-runner (supported: {:?})",
+            SUPPORTED_ENGINE_IDS
+        ),
+    }
+}
+
+/// Resolve a declared [`PinnedAsset`] by `asset_id` inside `bundle_dir`, refusing symlinks and
+/// escaping paths. On non-Windows hosts (offline tests), falls back to the `.exe`-stripped sibling
+/// name when the Windows `.exe` filename is absent.
+pub fn resolve_bundled_asset(
+    manifest: &AppManifest,
+    bundle_dir: &Path,
+    asset_id: &str,
+) -> Result<PathBuf> {
+    let asset: &PinnedAsset = manifest
+        .assets
+        .iter()
+        .find(|a| a.id == asset_id)
+        .ok_or_else(|| {
+            anyhow::anyhow!(
+                "app manifest '{}' does not declare required asset '{asset_id}'",
+                manifest.id
+            )
+        })?;
+
+    let mut candidates = vec![bundle_dir.join(&asset.relative_path)];
+    #[cfg(not(windows))]
+    if let Some(stripped) = asset.relative_path.strip_suffix(".exe") {
+        candidates.push(bundle_dir.join(stripped));
+    }
+
+    let canon_bundle = fs::canonicalize(bundle_dir).with_context(|| {
+        format!(
+            "canonicalizing bundle directory '{}' for asset '{asset_id}'",
+            bundle_dir.display()
+        )
+    })?;
+
+    for candidate in candidates {
+        match fs::symlink_metadata(&candidate) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() {
+                    bail!(
+                        "refusing symbolic link for bundled asset '{asset_id}': {}",
+                        candidate.display()
+                    );
+                }
+                if !meta.file_type().is_file() {
+                    bail!(
+                        "bundled asset '{asset_id}' is not a regular file: {}",
+                        candidate.display()
+                    );
+                }
+                let canon_file = fs::canonicalize(&candidate).with_context(|| {
+                    format!(
+                        "canonicalizing bundled asset '{asset_id}' at {}",
+                        candidate.display()
+                    )
+                })?;
+                if !canon_file.starts_with(&canon_bundle) {
+                    bail!(
+                        "bundled asset '{asset_id}' escapes bundle root {}: {}",
+                        bundle_dir.display(),
+                        candidate.display()
+                    );
+                }
+                return Ok(canon_file);
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(err) => {
+                return Err(err).with_context(|| {
+                    format!(
+                        "inspecting bundled asset '{asset_id}' at {}",
+                        candidate.display()
+                    )
+                });
+            }
+        }
+    }
+
+    bail!(
+        "required bundled asset '{asset_id}' ({}) not found under {}",
+        asset.relative_path,
+        bundle_dir.display()
+    )
+}

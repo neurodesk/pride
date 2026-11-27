@@ -1514,6 +1514,9 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "clap",
+ "dicom",
+ "ndarray",
+ "nifti",
  "pride-core",
  "pride-dicom",
  "serde_json",

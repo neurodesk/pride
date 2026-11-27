@@ -585,14 +585,19 @@ fn open_log_no_symlink(log_path: &Path) -> Result<File> {
     }
 }
 
-/// Execute `program` with `args` using direct argument-vector spawning (never a shell),
-/// redirecting both stdout and stderr into `log_path`.
+/// Execute `program` with `args` and optional extra environment variables `envs` using direct
+/// argument-vector spawning (never a shell), redirecting both stdout and stderr into `log_path`,
+/// and returning the child's [`std::process::ExitStatus`].
 ///
 /// # Errors
-/// Returns [`PrideError::Io`] if the log file cannot be created (or is a symbolic link),
-/// [`PrideError::ProcessStart`] if spawning fails, or
-/// [`PrideError::ProcessFailed`] if the child exits non-zero.
-pub fn run_captured<P, I, S>(program: P, args: I, log_path: &Path) -> Result<()>
+/// Returns [`PrideError::Io`] if the log file cannot be created (or is a symbolic link), or
+/// [`PrideError::ProcessStart`] if spawning fails.
+pub fn run_captured_status<P, I, S>(
+    program: P,
+    args: I,
+    envs: &[(&OsStr, &OsStr)],
+    log_path: &Path,
+) -> Result<std::process::ExitStatus>
 where
     P: AsRef<OsStr>,
     I: IntoIterator<Item = S>,
@@ -608,17 +613,37 @@ where
         source,
     })?;
 
-    let status = Command::new(program_ref)
+    let mut command = Command::new(program_ref);
+    command
         .args(args)
         .stdin(Stdio::null())
         .stdout(Stdio::from(stdout_file))
-        .stderr(Stdio::from(stderr_file))
-        .status()
-        .map_err(|source| PrideError::ProcessStart {
-            program: program_label.clone(),
-            source,
-        })?;
+        .stderr(Stdio::from(stderr_file));
+    for &(key, val) in envs {
+        command.env(key, val);
+    }
 
+    command.status().map_err(|source| PrideError::ProcessStart {
+        program: program_label,
+        source,
+    })
+}
+
+/// Execute `program` with `args` using direct argument-vector spawning (never a shell),
+/// redirecting both stdout and stderr into `log_path`.
+///
+/// # Errors
+/// Returns [`PrideError::Io`] if the log file cannot be created (or is a symbolic link),
+/// [`PrideError::ProcessStart`] if spawning fails, or
+/// [`PrideError::ProcessFailed`] if the child exits non-zero.
+pub fn run_captured<P, I, S>(program: P, args: I, log_path: &Path) -> Result<()>
+where
+    P: AsRef<OsStr>,
+    I: IntoIterator<Item = S>,
+    S: AsRef<OsStr>,
+{
+    let program_label = program.as_ref().to_string_lossy().into_owned();
+    let status = run_captured_status(program, args, &[], log_path)?;
     if !status.success() {
         return Err(PrideError::ProcessFailed {
             program: program_label,

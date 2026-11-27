@@ -18,9 +18,9 @@ Philips PRIDE runs on restricted, offline Windows scanner hosts with older Visua
 | App | Runtime Tier | Status | Notes |
 | :--- | :--- | :--- | :--- |
 | `apps/probe` | Tier 1 (Native Rust) | **Ready for Phase 0** | Exports selected series via PRIDE and writes a de-identified `dicom-probe.json` (Classic vs Enhanced MR, EchoTime/TriggerTime/InversionTime, Philips `2005,100E` scaling per frame, `FrameOfReferenceUID`). |
-| `apps/synthseg` | Tier 2 (Portable ONNX) | Manifest + XML scaffolded | Migrates `stebo85/pride_synthseg` onto shared runner and `pride-dicom`. |
-| `apps/qsmxt` | Tier 1 (Native CLI) | Manifest + XML scaffolded | Migrates `jakobmeineke/qsmxtpride` onto shared per-slice `pride-dicom`. |
-| `apps/qiba-msk` | Tier 2 (Portable ONNX) + Tier 1 Rust fit | Manifest + XML scaffolded | QIBA MSK workflow: DOSMA `goyal_sagittal` ONNX on DESS + native Rust MAPSS T1rho/T2 fitting and compartment QC report. |
+| `apps/qsmxt` | Tier 1 (Native CLI) | **Engine implemented (Phase 1)** | Runs bundled `qsmxt.exe` + `dcm2niix.exe` (`dicom-convert` with strict `[Extra]` waiver & overwrite check → `validate` → `run`), verifies BIDS magnitude/phase provenance & subject binding, converts primary `*_Chimap.nii` directly to Classic MR unsigned ppm DICOM + RWVM, and publishes atomically. |
+| `apps/synthseg` | Tier 2 (Portable ONNX) | **Engine implemented (Phase 1)** | Runs bundled `dcm2niix.exe` → `synthseg.exe` (`--mode fast|default`), resamples labels onto the source T1w stack in physical LPS coordinates (nearest-neighbor), writes Classic MR label DICOMs, and publishes atomically. |
+| `apps/qiba-msk` | Tier 2 (Portable ONNX) + Tier 1 Rust fit | Manifest + XML scaffolded (Phase 2) | QIBA MSK workflow: DOSMA `goyal_sagittal` ONNX on DESS + native Rust MAPSS T1rho/T2 fitting and compartment QC report (pending Phase 0 scanner probe). |
 
 ## Build and Test
 

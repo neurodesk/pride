@@ -1,5 +1,7 @@
 //! Unified CLI entry point invoked by `perl/pride-launch.pl` (or directly in CI/offline tests).
 
+mod engines;
+
 use std::collections::BTreeSet;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -13,6 +15,8 @@ use pride_core::process::run_captured;
 use pride_dicom::probe::probe_directory;
 use pride_dicom::provenance::check_source_directory;
 use sysinfo::{MemoryRefreshKind, RefreshKind, System};
+
+use crate::engines::{execute_engine, is_supported_engine, EngineContext};
 
 #[derive(Debug, Parser)]
 #[command(
@@ -231,7 +235,7 @@ fn main() -> Result<()> {
         } => {
             let loaded = AppManifest::load(&manifest)?;
             // Fail fast BEFORE exporting if the requested app adapter is not yet implemented.
-            if loaded.id != "probe" {
+            if !is_supported_engine(&loaded.id) {
                 bail!(
                     "app engine '{}' declared in {} is not yet implemented in pride-runner; \
                      aborting before PRIDE export",
@@ -332,18 +336,26 @@ fn main() -> Result<()> {
                 }
             }
 
-            let probe_path = workspace.work_dir.join("dicom-probe.json");
-            let probe_json = serde_json::to_string_pretty(&probe_report)?;
-            fs::write(&probe_path, format!("{probe_json}\n"))
-                .with_context(|| format!("writing {}", probe_path.display()))?;
-
-            println!(
-                "Verified {} requested MR series (options: {:?}); de-identified probe written to {}",
-                probe_report.series.len(),
-                resolved_options,
-                probe_path.display()
-            );
-            println!("Probe-only package completed; no derived DICOM published.");
+            let ctx = EngineContext {
+                manifest: &loaded,
+                bundle_dir: &bundle_dir,
+                workspace: &workspace,
+                export_dir: &export_dir,
+                catalog: &catalog,
+                probe_report: &probe_report,
+                invocation: &invocation,
+                resolved_options: &resolved_options,
+            };
+            let published = execute_engine(&ctx)?;
+            if loaded.id == "probe" {
+                println!("Probe-only package completed; no derived DICOM published.");
+            } else {
+                println!(
+                    "App '{}' completed; published {} derived DICOM file(s).",
+                    loaded.id,
+                    published.len()
+                );
+            }
         }
     }
     Ok(())
