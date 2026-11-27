@@ -139,8 +139,10 @@ function Assert-MicrosoftAuthenticode([string]$FilePath) {
         throw "Authenticode signature check failed for ${FilePath}: Status=$($Sig.Status) ($($Sig.StatusMessage))"
     }
     $Subject = if ($Sig.SignerCertificate) { $Sig.SignerCertificate.Subject } else { '' }
-    if ($Subject -notmatch 'CN=Microsoft Corporation') {
-        throw "Unexpected Authenticode signer for ${FilePath}: '$Subject' (expected CN=Microsoft Corporation)"
+    $AllowedCn = $Subject -match '(^|,\s*)CN=(Microsoft Corporation|Microsoft Windows Software Compatibility Publisher|Microsoft Windows)(,|$)'
+    $AllowedOrg = $Subject -match '(^|,\s*)O=Microsoft Corporation(,|$)'
+    if (-not ($AllowedCn -and $AllowedOrg)) {
+        throw "Unexpected Authenticode signer for ${FilePath}: '$Subject' (expected a valid Microsoft Corporation Authenticode certificate)"
     }
 }
 
