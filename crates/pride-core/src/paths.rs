@@ -156,6 +156,142 @@ impl JobWorkspace {
             derived_dir,
         })
     }
+
+    /// Prepare an isolated workspace for offline `pride-runner replay` (using an existing exported
+    /// DICOM directory without invoking `PrideImportExport_win_cs.exe`).
+    ///
+    /// Preserves the same safety discipline as [`Self::prepare`]: refuses symbolic links, refuses
+    /// overlapping input/work/output/bundle paths, refuses pre-existing `work_dir`, and refuses
+    /// non-empty `output_dir`.
+    ///
+    /// # Errors
+    /// Returns [`PrideError::DirectoryNotClean`], [`PrideError::SymlinkRefused`], or [`PrideError::Io`].
+    pub fn prepare_replay(
+        input_dir: &Path,
+        work_dir: &Path,
+        output_dir: &Path,
+        bundle_dir: &Path,
+    ) -> Result<Self> {
+        for path in [input_dir, work_dir, output_dir, bundle_dir] {
+            reject_if_symlink(path)?;
+        }
+        let canon_input = canonicalize_dir(input_dir, "replay input directory")?;
+        let canon_bundle = canonicalize_dir(bundle_dir, "replay bundle directory")?;
+        if !canon_input.is_dir() {
+            return Err(PrideError::Io {
+                action: "validating replay input directory",
+                path: input_dir.to_path_buf(),
+                source: std::io::Error::new(
+                    ErrorKind::NotFound,
+                    "replay input path is not a directory",
+                ),
+            });
+        }
+        let norm_work = normalize_candidate_path(work_dir)?;
+        let norm_output = normalize_candidate_path(output_dir)?;
+        if paths_overlap(&canon_input, &norm_output)
+            || paths_overlap(&canon_input, &norm_work)
+            || paths_overlap(&norm_output, &norm_work)
+            || paths_overlap(&canon_bundle, &norm_work)
+            || paths_overlap(&canon_bundle, &norm_output)
+        {
+            return Err(PrideError::DirectoryNotClean {
+                kind: "overlapping replay input/work/output/bundle path",
+                path: work_dir.to_path_buf(),
+            });
+        }
+        if output_dir.exists() {
+            ensure_empty_dir(output_dir)?;
+        } else {
+            fs::create_dir_all(output_dir).map_err(|source| PrideError::Io {
+                action: "creating replay output directory",
+                path: output_dir.to_path_buf(),
+                source,
+            })?;
+        }
+        let canon_output = canonicalize_dir(output_dir, "replay output directory")?;
+        if paths_overlap(&canon_input, &canon_output) || paths_overlap(&canon_bundle, &canon_output)
+        {
+            return Err(PrideError::DirectoryNotClean {
+                kind: "overlapping replay input/output/bundle path",
+                path: canon_output,
+            });
+        }
+        ensure_empty_dir(&canon_output)?;
+
+        if let Some(work_parent) = work_dir.parent().filter(|p| !p.as_os_str().is_empty()) {
+            reject_if_symlink(work_parent)?;
+            let norm_work_parent = normalize_candidate_path(work_parent)?;
+            if path_starts_with_os(&norm_work_parent, &canon_input)
+                || path_starts_with_os(&norm_work_parent, &canon_output)
+                || path_starts_with_os(&norm_work_parent, &canon_bundle)
+            {
+                return Err(PrideError::DirectoryNotClean {
+                    kind: "replay work parent inside input, output, or bundle directory",
+                    path: work_dir.to_path_buf(),
+                });
+            }
+            fs::create_dir_all(work_parent).map_err(|source| PrideError::Io {
+                action: "creating replay work parent directory",
+                path: work_parent.to_path_buf(),
+                source,
+            })?;
+            let canon_work_parent =
+                canonicalize_dir(work_parent, "canonicalizing replay work parent")?;
+            if let Some(work_name) = work_dir.file_name() {
+                let candidate_work = canon_work_parent.join(work_name);
+                if paths_overlap(&canon_input, &candidate_work)
+                    || paths_overlap(&canon_output, &candidate_work)
+                    || paths_overlap(&canon_bundle, &candidate_work)
+                {
+                    return Err(PrideError::DirectoryNotClean {
+                        kind: "overlapping replay input/work/output/bundle path",
+                        path: candidate_work,
+                    });
+                }
+            }
+        }
+        match fs::create_dir(work_dir) {
+            Ok(()) => {}
+            Err(err) if err.kind() == ErrorKind::AlreadyExists => {
+                return Err(PrideError::DirectoryNotClean {
+                    kind: "work directory",
+                    path: work_dir.to_path_buf(),
+                });
+            }
+            Err(source) => {
+                return Err(PrideError::Io {
+                    action: "reserving replay work directory",
+                    path: work_dir.to_path_buf(),
+                    source,
+                });
+            }
+        }
+        let canon_work = canonicalize_dir(work_dir, "replay work directory")?;
+        if paths_overlap(&canon_input, &canon_work)
+            || paths_overlap(&canon_output, &canon_work)
+            || paths_overlap(&canon_bundle, &canon_work)
+        {
+            let _ = fs::remove_dir(&canon_work);
+            return Err(PrideError::DirectoryNotClean {
+                kind: "overlapping replay input/work/output/bundle path",
+                path: canon_work,
+            });
+        }
+        let derived_dir = canon_work.join("derived-dicom");
+        fs::create_dir(&derived_dir).map_err(|source| PrideError::Io {
+            action: "creating replay derived staging directory",
+            path: derived_dir.clone(),
+            source,
+        })?;
+
+        Ok(Self {
+            input_dir: canon_input,
+            output_dir: canon_output,
+            work_dir: canon_work,
+            derived_dir,
+        })
+    }
 }
 
 fn canonicalize_dir(path: &Path, action: &'static str) -> Result<PathBuf> {
@@ -165,6 +301,158 @@ fn canonicalize_dir(path: &Path, action: &'static str) -> Result<PathBuf> {
         path: path.to_path_buf(),
         source,
     })
+}
+
+fn normalize_candidate_path(path: &Path) -> Result<PathBuf> {
+    if path
+        .components()
+        .any(|c| matches!(c, std::path::Component::ParentDir))
+    {
+        return Err(PrideError::DirectoryNotClean {
+            kind: "replay path must not contain '..' parent traversal components",
+            path: path.to_path_buf(),
+        });
+    }
+    if path.exists() {
+        return canonicalize_dir(path, "canonicalizing replay directory");
+    }
+    let abs = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .map_err(|source| PrideError::Io {
+                action: "reading current directory",
+                path: path.to_path_buf(),
+                source,
+            })?
+            .join(path)
+    };
+    let mut existing = abs.clone();
+    let mut tail = Vec::new();
+    while !existing.exists() {
+        let Some(name) = existing.file_name() else {
+            break;
+        };
+        tail.push(name.to_os_string());
+        let Some(parent) = existing.parent() else {
+            break;
+        };
+        existing = parent.to_path_buf();
+    }
+    let mut resolved = if existing.exists() {
+        canonicalize_dir(&existing, "canonicalizing replay ancestor directory")?
+    } else {
+        existing
+    };
+    for part in tail.into_iter().rev() {
+        resolved.push(part);
+    }
+    Ok(resolved)
+}
+
+/// Return `true` when `child` equals `parent` or resides inside `parent` using platform
+/// filesystem case semantics (Windows `CompareStringOrdinal` UTF-16 ordinal case-insensitive
+/// component comparison; exact byte comparison on Unix).
+fn path_starts_with_os(child: &Path, parent: &Path) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::OsStrExt;
+
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn CompareStringOrdinal(
+                lp_string1: *const u16,
+                cch_count1: i32,
+                lp_string2: *const u16,
+                cch_count2: i32,
+                b_ignore_case: i32,
+            ) -> i32;
+        }
+        const CSTR_EQUAL: i32 = 2;
+
+        fn normalize_windows_components(p: &Path) -> Vec<Vec<u16>> {
+            let wide: Vec<u16> = p.as_os_str().encode_wide().collect();
+            let verbatim_unc: [u16; 8] = [
+                b'\\' as u16,
+                b'\\' as u16,
+                b'?' as u16,
+                b'\\' as u16,
+                b'U' as u16,
+                b'N' as u16,
+                b'C' as u16,
+                b'\\' as u16,
+            ];
+            let verbatim_unc_lower: [u16; 8] = [
+                b'\\' as u16,
+                b'\\' as u16,
+                b'?' as u16,
+                b'\\' as u16,
+                b'u' as u16,
+                b'n' as u16,
+                b'c' as u16,
+                b'\\' as u16,
+            ];
+            let verbatim_prefix: [u16; 4] = [b'\\' as u16, b'\\' as u16, b'?' as u16, b'\\' as u16];
+            let unc_prefix: [u16; 2] = [b'\\' as u16, b'\\' as u16];
+
+            let (is_unc, slice) = if wide.len() >= 8
+                && wide[..8]
+                    .iter()
+                    .zip(verbatim_unc.iter().zip(verbatim_unc_lower.iter()))
+                    .all(|(&c, (&u, &l))| c == u || c == l)
+            {
+                (true, &wide[8..])
+            } else if wide.starts_with(&verbatim_prefix) {
+                (false, &wide[4..])
+            } else if wide.starts_with(&unc_prefix) {
+                (true, &wide[2..])
+            } else {
+                (false, &wide[..])
+            };
+
+            let mut out = Vec::new();
+            if is_unc {
+                out.push(vec![b'U' as u16, b'N' as u16, b'C' as u16]);
+            }
+            for seg in slice
+                .split(|&u| u == b'\\' as u16 || u == b'/' as u16)
+                .filter(|seg| !seg.is_empty())
+            {
+                out.push(seg.to_vec());
+            }
+            out
+        }
+
+        let child_comps = normalize_windows_components(child);
+        let parent_comps = normalize_windows_components(parent);
+        if child_comps.len() < parent_comps.len() {
+            return false;
+        }
+        for (c, p) in child_comps.iter().zip(parent_comps.iter()) {
+            let Ok(clen) = i32::try_from(c.len()) else {
+                return false;
+            };
+            let Ok(plen) = i32::try_from(p.len()) else {
+                return false;
+            };
+            // SAFETY: both slices have explicit lengths matching `clen` and `plen`.
+            let cmp = unsafe { CompareStringOrdinal(c.as_ptr(), clen, p.as_ptr(), plen, 1) };
+            if cmp != CSTR_EQUAL {
+                return false;
+            }
+        }
+        true
+    }
+    #[cfg(not(windows))]
+    {
+        child.starts_with(parent)
+    }
+}
+
+/// Return `true` when two canonical/normalized paths are equal or one is an ancestor of the other
+/// (using Windows `CompareStringOrdinal` UTF-16 case-insensitive comparison on Windows).
+pub fn paths_overlap(a: &Path, b: &Path) -> bool {
+    path_starts_with_os(a, b) || path_starts_with_os(b, a)
 }
 
 /// Refuse `path` if it exists and is a symbolic link.
@@ -334,5 +622,51 @@ mod tests {
         assert_eq!(found, temp.path().join("DICOM_1234"));
         fs::create_dir_all(temp.path().join("DICOM_5678")).unwrap();
         assert!(discover_export_dir(temp.path()).is_err());
+    }
+
+    #[test]
+    fn prepare_replay_rejects_overlapping_or_dirty_directories_and_creates_clean_workspace() {
+        let temp = tempfile::tempdir().unwrap();
+        let input = temp.path().join("dicom_in");
+        let bundle = temp.path().join("bundle");
+        let output = temp.path().join("dicom_out");
+        let work = temp.path().join("work_dir");
+        fs::create_dir_all(&input).unwrap();
+        fs::create_dir_all(&bundle).unwrap();
+
+        // Overlapping output inside input must be rejected.
+        assert!(JobWorkspace::prepare_replay(&input, &work, &input.join("out"), &bundle).is_err());
+        // Overlapping work inside bundle must be rejected.
+        assert!(
+            JobWorkspace::prepare_replay(&input, &bundle.join("work"), &output, &bundle).is_err()
+        );
+        // Unresolved `..` traversal trying to escape into input (`missing/../dicom_in/work`)
+        // must be rejected BEFORE creating any directory inside `dicom_in`.
+        let traversal_work = temp
+            .path()
+            .join("missing")
+            .join("..")
+            .join("dicom_in")
+            .join("work");
+        assert!(JobWorkspace::prepare_replay(&input, &traversal_work, &output, &bundle).is_err());
+        assert!(!input.join("work").exists());
+        // Clean disjoint directories succeed.
+        let ws = JobWorkspace::prepare_replay(&input, &work, &output, &bundle).unwrap();
+        assert!(ws.derived_dir.is_dir());
+        assert!(ws.output_dir.is_dir());
+        // Re-running against an existing work directory must fail closed.
+        assert!(JobWorkspace::prepare_replay(&input, &work, &output, &bundle).is_err());
+
+        #[cfg(windows)]
+        {
+            assert!(paths_overlap(
+                Path::new(r"\\server\share\study"),
+                Path::new(r"\\?\UNC\SERVER\Share\study\work")
+            ));
+            assert!(paths_overlap(
+                Path::new(r"C:\replay\É"),
+                Path::new(r"\\?\c:\replay\é\out")
+            ));
+        }
     }
 }

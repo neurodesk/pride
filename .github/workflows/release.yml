@@ -1,0 +1,200 @@
+name: Release Bundles
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Release tag to publish (e.g. v0.1.0); leave empty to build and verify without publishing'
+        required: false
+        default: ''
+
+permissions:
+  contents: read
+
+env:
+  SERVERCORE: mcr.microsoft.com/windows/servercore:ltsc2022
+
+jobs:
+  verify-source:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ inputs.tag != '' && format('refs/tags/{0}', inputs.tag) || '' }}
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        with:
+          components: rustfmt, clippy
+      - run: cargo fmt --all --check
+      - run: cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
+      - run: cargo test --workspace --all-features --locked
+      - run: |
+          perl -c perl/pride-launch.pl
+          prove tests/perl_trampoline.t
+
+  build-and-verify:
+    needs: verify-source
+    runs-on: windows-2022
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ inputs.tag != '' && format('refs/tags/{0}', inputs.tag) || '' }}
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+      - name: Run Windows unit tests
+        shell: pwsh
+        run: |
+          cargo test --workspace --all-features --locked
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Build statically linked pride-runner.exe
+        shell: pwsh
+        run: |
+          cargo build --release --locked
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Run PowerShell bundle-script regression tests
+        shell: pwsh
+        run: ./tests/bundle-scripts.ps1 -RunnerExe target\release\pride-runner.exe
+
+      - name: Stage strictly pinned Microsoft VC++ 14.44.35211.0 x64 runtime DLLs
+        shell: pwsh
+        run: ./scripts/export-vc-runtime.ps1 -FromPinnedRedist -OutDir dist\vc-runtime -Force
+
+      - name: Assemble and verify probe, qsmxt, and synthseg offline Windows bundles
+        shell: pwsh
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
+        run: |
+          $Tag = if ($env:GITHUB_REF_TYPE -eq 'tag') { $env:GITHUB_REF_NAME } elseif (-not [string]::IsNullOrWhiteSpace($env:INPUT_TAG)) { $env:INPUT_TAG } else { 'dev' }
+          if ($Tag -ne 'dev' -and $Tag -notmatch '^v[0-9A-Za-z._-]+$') {
+              throw "Invalid release tag format: $Tag"
+          }
+          New-Item -ItemType Directory -Force dist\release | Out-Null
+
+          # 1. Phase 0 Probe
+          $ProbeZip = "dist\release\neurodesk-pride-probe-$Tag-windows-x64.zip"
+          ./scripts/build-bundle.ps1 -App probe -OutDir dist\probe -Zip $ProbeZip -Force
+          ./scripts/verify-bundle.ps1 -Bundle dist\probe
+          Expand-Archive -LiteralPath $ProbeZip -DestinationPath dist\check-probe -Force
+          ./scripts/verify-bundle.ps1 -Bundle dist\check-probe
+          & dist\check-probe\inlineNeurodeskProbe\pride-runner.exe self-check --manifest dist\check-probe\inlineNeurodeskProbe\app.toml
+          if ($LASTEXITCODE -ne 0) { throw 'Extracted probe self-check failed' }
+
+          # 2. QSMxT (Tier 1 native CLI)
+          $QsmZip = "dist\release\neurodesk-pride-qsmxt-$Tag-windows-x64.zip"
+          ./scripts/build-bundle.ps1 -App qsmxt -OutDir dist\qsmxt -Zip $QsmZip -Force
+          ./scripts/verify-bundle.ps1 -Bundle dist\qsmxt
+          Expand-Archive -LiteralPath $QsmZip -DestinationPath C:\e2e\qsmxt-bundle -Force
+          ./scripts/verify-bundle.ps1 -Bundle C:\e2e\qsmxt-bundle
+          & C:\e2e\qsmxt-bundle\inlineQSMxTPride\pride-runner.exe self-check --manifest C:\e2e\qsmxt-bundle\inlineQSMxTPride\app.toml
+          if ($LASTEXITCODE -ne 0) { throw 'Extracted qsmxt self-check failed' }
+
+          # 3. SynthSeg (Tier 2 portable ONNX + strictly pinned app-local VC++ 14.44.35211.0 DLLs)
+          # Note: Standard 8 GiB private windows-2022 runners have <8192 MiB free RAM, so CI passes
+          # -SkipRamCheck during build/container verification while scanner installs still enforce
+          # min_free_ram_mib = 8192 by default.
+          $SynthSegZip = "dist\release\neurodesk-pride-synthseg-$Tag-windows-x64.zip"
+          ./scripts/build-bundle.ps1 -App synthseg -OutDir dist\synthseg `
+              -VcRuntimeDir dist\vc-runtime `
+              -VcRuntimeChecksums apps\synthseg\vc-runtime-14.44.35211.0.sha256 `
+              -SkipRamCheck -Zip $SynthSegZip -Force
+          ./scripts/verify-bundle.ps1 -Bundle dist\synthseg
+          Expand-Archive -LiteralPath $SynthSegZip -DestinationPath C:\e2e\synthseg-bundle -Force
+          ./scripts/verify-bundle.ps1 -Bundle C:\e2e\synthseg-bundle
+
+          # Emit SHA-256 sidecar checksum files for every release ZIP.
+          Get-ChildItem -LiteralPath dist\release -Filter '*.zip' | ForEach-Object {
+              $Hash = (Get-FileHash -LiteralPath $_.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
+              Set-Content -LiteralPath ($_.FullName + '.sha256') -Value "$Hash  $($_.Name)" -Encoding ASCII
+          }
+
+      - name: Verify QSMxT and SynthSeg bundles in clean Windows Server Core containers
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force C:\e2e | Out-Null
+          $Vc19Path = 'C:\e2e\vc_redist_2019.x64.exe'
+          $Vc19ExpectedSha256 = '6AFAE68A783F11292149175844AED0E2CE3F247BC0250F6CB18C931295B3F399'
+          Invoke-WebRequest -Uri https://aka.ms/vs/16/release/vc_redist.x64.exe -OutFile $Vc19Path
+          $Vc19ActualSha256 = (Get-FileHash -LiteralPath $Vc19Path -Algorithm SHA256).Hash.ToUpperInvariant()
+          if ($Vc19ActualSha256 -ne $Vc19ExpectedSha256) {
+              throw "SHA-256 mismatch for VC++ 2019 test installer: expected $Vc19ExpectedSha256, got $Vc19ActualSha256"
+          }
+          $Vc19Ver = (Get-Item -LiteralPath $Vc19Path).VersionInfo.FileVersion
+          Write-Host "Downloaded & SHA-256 verified VC++ 2019 installer version: $Vc19Ver"
+          if (-not $Vc19Ver.StartsWith('14.29.')) { throw "Expected VC++ 2019 14.29 installer, got $Vc19Ver" }
+
+          docker pull $env:SERVERCORE
+          if ($LASTEXITCODE -ne 0) { throw "docker pull failed with exit code $LASTEXITCODE" }
+
+          Write-Host "=== Running Windows Server Core container verification: qsmxt (none) ==="
+          docker run --rm `
+              -v C:\e2e:C:\e2e `
+              -v "${env:GITHUB_WORKSPACE}:C:\repo:ro" `
+              $env:SERVERCORE powershell -NoProfile -ExecutionPolicy Bypass `
+              -File C:\repo\tests\e2e\in-container.ps1 -App qsmxt -SystemRuntime none -Bundle C:\e2e\qsmxt-bundle
+          if ($LASTEXITCODE -ne 0) {
+              throw "Windows Server Core container verification (qsmxt/none) failed with exit code $LASTEXITCODE"
+          }
+
+          foreach ($Runtime in @('none', 'vc2019')) {
+              Write-Host "=== Running Windows Server Core container verification: synthseg ($Runtime) ==="
+              docker run --rm `
+                  -v C:\e2e:C:\e2e `
+                  -v "${env:GITHUB_WORKSPACE}:C:\repo:ro" `
+                  $env:SERVERCORE powershell -NoProfile -ExecutionPolicy Bypass `
+                  -File C:\repo\tests\e2e\in-container.ps1 -App synthseg -SystemRuntime $Runtime -Bundle C:\e2e\synthseg-bundle -SkipRamCheck
+              if ($LASTEXITCODE -ne 0) {
+                  throw "Windows Server Core container verification (synthseg/$Runtime) failed with exit code $LASTEXITCODE"
+              }
+          }
+
+      - name: Upload verified release bundles for publish job
+        if: github.ref_type == 'tag' || inputs.tag != ''
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: release-bundles
+          path: dist/release/*
+          if-no-files-found: error
+          retention-days: 1
+
+  publish-release:
+    needs: build-and-verify
+    if: github.ref_type == 'tag' || inputs.tag != ''
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Download verified release bundles
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: release-bundles
+          path: release-bundles
+
+      - name: Re-verify bundle SHA-256 sidecars and publish GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          INPUT_TAG: ${{ inputs.tag }}
+        run: |
+          set -euo pipefail
+          TAG="${GITHUB_REF_NAME}"
+          if [ "${GITHUB_REF_TYPE}" != "tag" ]; then
+            TAG="${INPUT_TAG}"
+          fi
+          if ! [[ "$TAG" =~ ^v[0-9A-Za-z._-]+$ ]]; then
+            echo "Invalid release tag format: $TAG" >&2
+            exit 1
+          fi
+          (cd release-bundles && sha256sum -c ./*.sha256)
+          if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            echo "GitHub Release $TAG already exists; refusing to overwrite published release assets" >&2
+            exit 1
+          fi
+          gh release create "$TAG" release-bundles/* \
+            --verify-tag \
+            --repo "$GITHUB_REPOSITORY" \
+            --title "Neurodesk PRIDE $TAG" \
+            --generate-notes

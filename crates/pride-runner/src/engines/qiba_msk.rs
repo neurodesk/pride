@@ -16,25 +16,29 @@
 
 use std::ffi::OsStr;
 use std::fs;
+use std::io::{Cursor, Read};
 use std::path::{Path, PathBuf};
 
 use anyhow::{bail, Context, Result};
 use ndarray::Array3;
-use pride_core::manifest::{InputRoleSpec, OutputSeriesSpec};
+use pride_core::manifest::{sha256_reader, AppManifest, InputRoleSpec, OutputSeriesSpec};
 use pride_core::process::run_captured;
-use pride_core::publish::publish_derived_dicoms;
+use pride_core::publish::publish_derived_dicoms_with_validator;
 use pride_core::roles::{assign_input_roles, SeriesRoleCandidate};
+use pride_dicom::catalog::DicomCatalog;
 use pride_dicom::grid::NiftiVolume;
 use pride_dicom::pixels::{
     assemble_dess_rss_volume, assemble_multi_contrast_volume, estimate_series_contrast_count,
     SingleVolume, StackGeometry,
 };
 use pride_dicom::writer::{
-    write_burned_in_classic_report, write_cell_exact_classic_series, DerivedOutputMode,
+    validate_derived_classic_mr_files, write_burned_in_classic_report,
+    write_cell_exact_classic_series, DerivedOutputMode,
 };
 use pride_qiba::align::{project_labels_for_identity, AlignmentMode};
-use pride_qiba::compartments::{compute_compartment_stats, LabelSchema};
+use pride_qiba::compartments::{compute_compartment_stats, KneeLaterality, LabelSchema};
 use pride_qiba::fit::{fit_relaxation_volume, RelaxationFitConfig};
+use pride_qiba::onnx::segment_dess_onnx;
 use pride_qiba::report::{render_qc_report_512, QibaMetricsReport, REPORT_HEIGHT, REPORT_WIDTH};
 
 use super::{resolve_bundled_asset, EngineContext};
@@ -72,8 +76,9 @@ const T2_DERIVATION: &str =
 const QC_IMAGE_TYPE: &str = "DERIVED\\SECONDARY\\OTHER";
 const QC_DERIVATION: &str = "QIBA MSK burned-in cartilage T1rho/T2 quantitative QC report";
 
-/// Trait boundary for DESS cartilage segmentation (portable CPU ONNX CLI in production;
-/// deterministic in-memory segmenters in cross-platform unit/integration tests).
+/// Trait boundary for DESS cartilage segmentation (pure-Rust in-process `tract-onnx` by default,
+/// optional portable CPU ONNX CLI when `qiba-seg-cli` is declared, and deterministic in-memory
+/// segmenters in cross-platform unit/integration tests).
 pub trait CartilageSegmenter {
     /// Segment `dess_volume` (`(columns, rows, slices)`) and return an integer label map of the
     /// exact same 3D shape (`0` = background, positive values = cartilage labels).
@@ -86,6 +91,83 @@ pub trait CartilageSegmenter {
         work_dir: &Path,
         seg_model: &str,
     ) -> Result<Array3<u16>>;
+
+    /// Compartment label schema produced by this segmenter (defaults to [`LabelSchema::generic`]).
+    fn label_schema(&self) -> LabelSchema {
+        LabelSchema::generic()
+    }
+}
+
+/// Pure-Rust in-process [`CartilageSegmenter`] powered by `pride-qiba::onnx` (`tract-onnx`),
+/// requiring zero external executables or Visual C++ runtime DLLs.
+pub struct OnnxCartilageSegmenter {
+    model_bytes: Vec<u8>,
+}
+
+impl OnnxCartilageSegmenter {
+    /// Construct an in-process ONNX segmenter from pre-loaded model bytes.
+    pub fn new(model_bytes: Vec<u8>) -> Self {
+        Self { model_bytes }
+    }
+
+    /// Load and SHA-256-verify `dosma-goyal-sagittal-onnx` from `ctx.bundle_dir`.
+    ///
+    /// # Errors
+    /// Returns an error if the ONNX asset is missing, escapes `bundle_dir`, or fails SHA-256
+    /// verification.
+    pub fn from_bundle(ctx: &EngineContext<'_>) -> Result<Self> {
+        let asset = ctx
+            .manifest
+            .assets
+            .iter()
+            .find(|a| a.id == ASSET_DOSMA_MODEL)
+            .ok_or_else(|| {
+                anyhow::anyhow!(
+                    "app manifest '{}' does not declare required asset '{ASSET_DOSMA_MODEL}'",
+                    ctx.manifest.id
+                )
+            })?;
+        let canon_bundle =
+            AppManifest::validate_bundle_root(ctx.bundle_dir).with_context(|| {
+                format!(
+                    "validating bundle root {} for '{ASSET_DOSMA_MODEL}'",
+                    ctx.bundle_dir.display()
+                )
+            })?;
+        let (model_path, mut file) = ctx
+            .manifest
+            .open_confined_file(&canon_bundle, &asset.relative_path)
+            .with_context(|| format!("opening bundled ONNX asset '{ASSET_DOSMA_MODEL}'"))?;
+        let mut model_bytes = Vec::new();
+        file.read_to_end(&mut model_bytes)
+            .with_context(|| format!("reading ONNX model {}", model_path.display()))?;
+        if let Some(expected_sha) = asset.file_sha256.as_deref() {
+            let actual_sha = sha256_reader(&mut Cursor::new(&model_bytes), &model_path)?;
+            if !actual_sha.eq_ignore_ascii_case(expected_sha) {
+                bail!(
+                    "SHA-256 mismatch for ONNX asset '{ASSET_DOSMA_MODEL}' ({}): expected {expected_sha}, got {actual_sha}",
+                    model_path.display()
+                );
+            }
+        }
+        Ok(Self::new(model_bytes))
+    }
+}
+
+impl CartilageSegmenter for OnnxCartilageSegmenter {
+    fn segment_dess(
+        &self,
+        dess_volume: &SingleVolume,
+        _work_dir: &Path,
+        _seg_model: &str,
+    ) -> Result<Array3<u16>> {
+        segment_dess_onnx(dess_volume, &self.model_bytes)
+            .context("running pure-Rust tract-onnx DESS cartilage segmentation")
+    }
+
+    fn label_schema(&self) -> LabelSchema {
+        LabelSchema::dosma_knee()
+    }
 }
 
 /// Production [`CartilageSegmenter`] invoking the bundle-confined portable CPU ONNX CLI
@@ -148,6 +230,10 @@ impl CartilageSegmenter for CliCartilageSegmenter {
 
         load_validated_cli_labels(&labels_nifti, &dess_volume.geometry)
     }
+
+    fn label_schema(&self) -> LabelSchema {
+        LabelSchema::dosma_knee()
+    }
 }
 
 fn load_validated_cli_labels(
@@ -193,7 +279,14 @@ fn load_validated_cli_labels(
     let labels = Array3::from_shape_fn((nx, ny, nz), |(c, r, k)| {
         let v = label_vol.voxel(c, r, k);
         if v.is_finite() && v > 0.0 {
-            v.round().clamp(0.0, f32::from(u16::MAX)) as u16
+            let id = v.round().clamp(0.0, f32::from(u16::MAX)) as u16;
+            // Suppress non-cartilage classes (> 4, e.g. meniscus/bone) identically to the
+            // in-process DOSMA ONNX decoder so they can never contaminate cartilage maps.
+            if id <= 4 {
+                id
+            } else {
+                0
+            }
         } else {
             0
         }
@@ -201,14 +294,137 @@ fn load_validated_cli_labels(
     Ok(labels)
 }
 
-/// Execute the QIBA MSK PRIDE workflow using the bundled portable ONNX CLI segmenter.
+/// Execute the QIBA MSK PRIDE workflow.
+///
+/// Uses [`CliCartilageSegmenter`] when the manifest declares `qiba-seg-cli`, and defaults to the
+/// pure-Rust in-process [`OnnxCartilageSegmenter`] (`tract-onnx`) otherwise.
 ///
 /// # Errors
-/// Returns an error if bundled assets are missing, inputs fail role/timing/geometry validation,
-/// segmentation/fitting fails, or DICOM export/publication fails.
+/// Returns an error if bundled assets are missing, inputs fail role/timing/geometry/laterality
+/// validation, segmentation/fitting fails, or DICOM export/publication fails.
 pub fn run(ctx: &EngineContext<'_>) -> Result<Vec<PathBuf>> {
-    let segmenter = CliCartilageSegmenter::from_bundle(ctx)?;
-    run_with_segmenter(ctx, &segmenter)
+    if ctx
+        .manifest
+        .assets
+        .iter()
+        .any(|asset| asset.id == ASSET_QIBA_SEG_CLI)
+    {
+        let segmenter = CliCartilageSegmenter::from_bundle(ctx)?;
+        run_with_segmenter(ctx, &segmenter)
+    } else {
+        let segmenter = OnnxCartilageSegmenter::from_bundle(ctx)?;
+        run_with_segmenter(ctx, &segmenter)
+    }
+}
+
+/// Validate knee laterality consistency across EVERY series in `catalog` and the explicit
+/// `laterality_opt` (`"auto"`, `"left"`, or `"right"`), failing closed on bilateral (`B`),
+/// unpaired (`U`), unrecognized DICOM codes, intra-frame `ImageLaterality` vs `Laterality`
+/// contradictions, cross-series `L` vs `R` contradictions, or explicit-vs-metadata conflicts.
+///
+/// Returns `Ok(Some(side))` when unilateral laterality is established and consistent, or
+/// `Ok(None)` when `laterality_opt == "auto"` and no series specifies laterality (allowed because
+/// the multi-class DOSMA schema natively separates medial and lateral tibial cartilage).
+fn validate_catalog_laterality_consistency(
+    catalog: &DicomCatalog,
+    laterality_opt: &str,
+) -> Result<Option<KneeLaterality>> {
+    let explicit = match laterality_opt {
+        "left" => Some(KneeLaterality::Left),
+        "right" => Some(KneeLaterality::Right),
+        "auto" => None,
+        other => bail!("unsupported QIBA MSK laterality option '{other}'"),
+    };
+
+    let mut dicom_side: Option<KneeLaterality> = None;
+    let mut desc_side: Option<KneeLaterality> = None;
+
+    for (uid, frames) in &catalog.series {
+        for frame in frames {
+            // Check BOTH ImageLaterality (0020,0062) and series Laterality (0020,0060) separately
+            // so an intra-frame conflict (e.g. ImageLaterality='L' vs Laterality='R') or bilateral
+            // code ('B') is never hidden.
+            let img_side = match frame.image_laterality.as_deref() {
+                Some(raw) => KneeLaterality::parse_dicom_code(raw)
+                    .with_context(|| format!("invalid ImageLaterality in series '{uid}'"))?,
+                None => None,
+            };
+            let ser_side = match frame.series_laterality.as_deref() {
+                Some(raw) => KneeLaterality::parse_dicom_code(raw)
+                    .with_context(|| format!("invalid Laterality in series '{uid}'"))?,
+                None => None,
+            };
+            if let (Some(img), Some(ser)) = (img_side, ser_side) {
+                if img != ser {
+                    bail!(
+                        "intra-frame laterality contradiction in series '{uid}': \
+                         ImageLaterality={img:?} vs Laterality={ser:?}"
+                    );
+                }
+            }
+            for side in [img_side, ser_side].into_iter().flatten() {
+                if let Some(prev) = dicom_side {
+                    if prev != side {
+                        bail!(
+                            "contradictory DICOM ImageLaterality/Laterality across exported \
+                             series (saw both {prev:?} and {side:?} in series '{uid}'); \
+                             refusing to mix left/right knees"
+                        );
+                    }
+                } else {
+                    dicom_side = Some(side);
+                }
+            }
+
+            for text in [
+                frame.series_description.as_deref(),
+                frame.protocol_name.as_deref(),
+            ]
+            .into_iter()
+            .flatten()
+            {
+                if let Some(side) = KneeLaterality::parse_description_hint(text)
+                    .with_context(|| format!("parsing laterality hint in series '{uid}'"))?
+                {
+                    if let Some(prev) = desc_side {
+                        if prev != side {
+                            bail!(
+                                "contradictory left/right series description hints across exported \
+                                 series (saw both {prev:?} and {side:?} in series '{uid}')"
+                            );
+                        }
+                    } else {
+                        desc_side = Some(side);
+                    }
+                }
+            }
+        }
+    }
+
+    if let (Some(dcm), Some(desc)) = (dicom_side, desc_side) {
+        if dcm != desc {
+            bail!(
+                "DICOM ImageLaterality/Laterality ({dcm:?}) contradicts series description hint \
+                 ({desc:?}); refusing to guess knee side"
+            );
+        }
+    }
+
+    if explicit.is_none() && dicom_side.is_none() && desc_side.is_none() {
+        return Ok(None);
+    }
+
+    let dicom_str = dicom_side.map(|s| match s {
+        KneeLaterality::Left => "L",
+        KneeLaterality::Right => "R",
+    });
+    let desc_str = desc_side.map(|s| match s {
+        KneeLaterality::Left => "left",
+        KneeLaterality::Right => "right",
+    });
+    let resolved = KneeLaterality::resolve(laterality_opt, dicom_str, desc_str)
+        .context("resolving consistent QIBA MSK knee laterality")?;
+    Ok(Some(resolved))
 }
 
 /// Execute the QIBA MSK PRIDE workflow with a caller-provided [`CartilageSegmenter`].
@@ -236,6 +452,15 @@ pub fn run_with_segmenter(
         .unwrap_or("for-identity");
     let _alignment_mode =
         AlignmentMode::parse(registration_raw).context("parsing QIBA MSK registration option")?;
+    let laterality_opt = ctx
+        .resolved_options
+        .get("laterality")
+        .map(String::as_str)
+        .unwrap_or("auto");
+    // Enforce cross-series / intra-frame knee laterality consistency BEFORE any segmenter runs
+    // (covering both OnnxCartilageSegmenter and CliCartilageSegmenter).
+    let _resolved_laterality =
+        validate_catalog_laterality_consistency(ctx.catalog, laterality_opt)?;
 
     // 1. Deterministic one-to-one role assignment using hint specificity + slice contrast counts.
     let candidates: Vec<SeriesRoleCandidate> = ctx
@@ -331,7 +556,7 @@ pub fn run_with_segmenter(
     )
     .context("fitting MAPSS T1rho relaxation map")?;
 
-    let label_schema = LabelSchema::generic();
+    let label_schema = segmenter.label_schema();
     let t1rho_compartments = compute_compartment_stats(
         &t1rho_proj.labels,
         &t1rho_fit.t_map_ms,
@@ -489,9 +714,20 @@ pub fn run_with_segmenter(
     )
     .context("writing S04 QIBA MSK burned-in QC report DICOM")?;
 
-    // 8. Atomically publish derived DICOMs into PRIDE output directory.
-    let published = publish_derived_dicoms(&ctx.workspace.derived_dir, &ctx.workspace.output_dir)
-        .context("publishing QIBA MSK derived DICOM series to PRIDE output")?;
+    // 8. Validate staged Classic MR DICOMs and atomically publish into PRIDE output directory.
+    let expected_study_uid = t1rho_frames
+        .first()
+        .map(|f| f.study_instance_uid.clone())
+        .ok_or_else(|| anyhow::anyhow!("MAPSS T1rho series has no frames"))?;
+    let published = publish_derived_dicoms_with_validator(
+        &ctx.workspace.derived_dir,
+        &ctx.workspace.output_dir,
+        |staged| {
+            validate_derived_classic_mr_files(staged, &expected_study_uid)
+                .map_err(|err| err.to_string())
+        },
+    )
+    .context("publishing QIBA MSK derived DICOM series to PRIDE output")?;
     println!(
         "Published {} QIBA MSK derived DICOM image(s) (seg_model={seg_model}, registration={registration_raw}, valid_t1rho={}/{}) to {}; metrics in {}",
         published.len(),
@@ -1214,5 +1450,89 @@ mod tests {
         assert!(seg_bad
             .segment_dess(&dess, &work_bad, "goyal_sagittal")
             .is_err());
+    }
+
+    #[test]
+    fn qiba_msk_in_process_onnx_segmenter_runs_end_to_end_and_rejects_contradictory_laterality() {
+        let temp = tempfile::tempdir().unwrap();
+        let bundle = temp.path().join("bundle");
+        let input_root = temp.path().join("input");
+        let output_root = temp.path().join("output");
+        fs::create_dir_all(bundle.join("models")).unwrap();
+        fs::create_dir_all(&input_root).unwrap();
+        fs::create_dir_all(&output_root).unwrap();
+
+        let model_bytes = pride_qiba::onnx::build_synthetic_test_onnx_model();
+        let model_path = bundle.join("models").join("goyal_sagittal.onnx");
+        fs::write(&model_path, &model_bytes).unwrap();
+        let model_sha = pride_core::manifest::sha256_file(&model_path).unwrap();
+
+        let env = PrideEnvironment {
+            input_root,
+            output_root,
+            exporter: temp.path().join("unused_exporter"),
+        };
+        let workspace = JobWorkspace::prepare(&env, "job-qiba-onnx", "qiba-msk-work").unwrap();
+        let export_dir = workspace.input_dir.join("DICOM_0001");
+        fs::create_dir_all(&export_dir).unwrap();
+
+        let (_unused_labels, uid_list) =
+            build_synthetic_qiba_fixture(&export_dir, false, "2.25.9910", "2.25.9910", false);
+        let (catalog, probe_report) = probe_directory(&export_dir, false).unwrap();
+
+        let mut manifest = load_qiba_manifest();
+        manifest.assets[0].file_sha256 = Some(model_sha);
+
+        // `laterality=auto` succeeds when DICOM laterality is absent (multi-class DOSMA separates
+        // medial/lateral tibial cartilage natively without centroid splitting).
+        let inv_auto = JobInvocation::parse("job-qiba-onnx", &uid_list, &[]).unwrap();
+        let opts_auto = manifest.resolve_options(&inv_auto).unwrap();
+        let ctx_auto = EngineContext {
+            manifest: &manifest,
+            bundle_dir: &bundle,
+            workspace: &workspace,
+            export_dir: &export_dir,
+            catalog: &catalog,
+            probe_report: &probe_report,
+            invocation: &inv_auto,
+            resolved_options: &opts_auto,
+        };
+        let published = run(&ctx_auto).unwrap();
+        assert_eq!(published.len(), 5);
+
+        // Contradictory DICOM ImageLaterality across series must fail closed even if explicit option is set.
+        let mut mixed_catalog = catalog.clone();
+        if let Some(frames) = mixed_catalog.series.get_mut("2.25.9501") {
+            for f in frames {
+                f.image_laterality = Some("L".to_string());
+            }
+        }
+        if let Some(frames) = mixed_catalog.series.get_mut("2.25.9502") {
+            for f in frames {
+                f.image_laterality = Some("R".to_string());
+            }
+        }
+        assert!(validate_catalog_laterality_consistency(&mixed_catalog, "left").is_err());
+        assert!(validate_catalog_laterality_consistency(&mixed_catalog, "auto").is_err());
+
+        // Intra-frame ImageLaterality ('L') vs series Laterality ('R') must fail closed.
+        let mut intra_conflict = catalog.clone();
+        if let Some(frames) = intra_conflict.series.get_mut("2.25.9501") {
+            for f in frames {
+                f.image_laterality = Some("L".to_string());
+                f.series_laterality = Some("R".to_string());
+            }
+        }
+        assert!(validate_catalog_laterality_consistency(&intra_conflict, "auto").is_err());
+
+        // Bilateral ('B') DICOM laterality must fail closed even with an explicit option.
+        let mut bilateral = catalog.clone();
+        if let Some(frames) = bilateral.series.get_mut("2.25.9501") {
+            for f in frames {
+                f.image_laterality = Some("B".to_string());
+            }
+        }
+        assert!(validate_catalog_laterality_consistency(&bilateral, "auto").is_err());
+        assert!(validate_catalog_laterality_consistency(&bilateral, "left").is_err());
     }
 }

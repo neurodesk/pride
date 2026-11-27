@@ -5,9 +5,14 @@ edition.workspace = true
 license.workspace = true
 description = "Pure-Rust QIBA MSK cartilage alignment, mono-exponential T1rho/T2 fitting, compartment statistics, and burned-in QC report renderer"
 
+[features]
+default = []
+test-helpers = []
+
 [dependencies]
 ndarray = { workspace = true }
 pride-dicom = { path = "../pride-dicom" }
 serde = { workspace = true }
 serde_json = { workspace = true }
 thiserror = { workspace = true }
+tract-onnx = { workspace = true }

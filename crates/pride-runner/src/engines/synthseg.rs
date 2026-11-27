@@ -7,10 +7,12 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{bail, Context, Result};
 use pride_core::process::run_captured;
-use pride_core::publish::publish_derived_dicoms;
+use pride_core::publish::publish_derived_dicoms_with_validator;
 use pride_dicom::catalog::MrStorageKind;
 use pride_dicom::grid::NiftiVolume;
-use pride_dicom::writer::{write_derived_classic_series, DerivedOutputMode};
+use pride_dicom::writer::{
+    validate_derived_classic_mr_files, write_derived_classic_series, DerivedOutputMode,
+};
 
 use super::{resolve_bundled_asset, EngineContext};
 
@@ -75,7 +77,9 @@ pub fn run(ctx: &EngineContext<'_>) -> Result<Vec<PathBuf>> {
     .context("converting T1w DICOM to NIfTI with dcm2niix")?;
 
     let input_nifti = find_single_nifti(&nifti_dir)?;
-    let labels_nifti = ctx.workspace.work_dir.join("synthseg_labels.nii.gz");
+    let synthseg_out_dir = ctx.workspace.work_dir.join("synthseg-output");
+    fs::create_dir_all(&synthseg_out_dir)
+        .with_context(|| format!("creating {}", synthseg_out_dir.display()))?;
     let synthseg_log = ctx.workspace.work_dir.join("synthseg.log");
     let mode_opt = ctx
         .resolved_options
@@ -83,19 +87,24 @@ pub fn run(ctx: &EngineContext<'_>) -> Result<Vec<PathBuf>> {
         .map(String::as_str)
         .unwrap_or("fast");
 
+    // Pinned neurodesk/webapps synthseg CLI contract (`packages/synthseg/bin/synthseg.js`):
+    // positional `<input.nii(.gz)> <output-dir> --no-ct --offline --mode <fast|default>`,
+    // emitting `<input-stem>_synthseg.nii.gz` inside `<output-dir>`.
     run_captured(
         &synthseg_exe,
         [
-            OsStr::new("--input"),
             input_nifti.as_os_str(),
-            OsStr::new("--output"),
-            labels_nifti.as_os_str(),
+            synthseg_out_dir.as_os_str(),
+            OsStr::new("--no-ct"),
+            OsStr::new("--offline"),
             OsStr::new("--mode"),
             OsStr::new(mode_opt),
         ],
         &synthseg_log,
     )
     .context("running SynthSeg inference")?;
+
+    let labels_nifti = resolve_synthseg_output_nifti(&input_nifti, &synthseg_out_dir)?;
 
     let label_volume = NiftiVolume::read(&labels_nifti)
         .with_context(|| format!("reading SynthSeg output {}", labels_nifti.display()))?;
@@ -127,8 +136,20 @@ pub fn run(ctx: &EngineContext<'_>) -> Result<Vec<PathBuf>> {
         )
     })?;
 
-    let published = publish_derived_dicoms(&ctx.workspace.derived_dir, &ctx.workspace.output_dir)
-        .context("publishing SynthSeg derived DICOM series to PRIDE output")?;
+    let expected_study_uid = frames
+        .first()
+        .map(|f| f.study_instance_uid.clone())
+        .ok_or_else(|| anyhow::anyhow!("SynthSeg input series has no frames"))?;
+
+    let published = publish_derived_dicoms_with_validator(
+        &ctx.workspace.derived_dir,
+        &ctx.workspace.output_dir,
+        |staged| {
+            validate_derived_classic_mr_files(staged, &expected_study_uid)
+                .map_err(|err| err.to_string())
+        },
+    )
+    .context("publishing SynthSeg derived DICOM series to PRIDE output")?;
     println!(
         "Published {} SynthSeg derived DICOM image(s) (mode={mode_opt}) to {}; originals retained in {}",
         published.len(),
@@ -136,6 +157,44 @@ pub fn run(ctx: &EngineContext<'_>) -> Result<Vec<PathBuf>> {
         ctx.workspace.derived_dir.display()
     );
     Ok(published)
+}
+
+fn resolve_synthseg_output_nifti(input_nifti: &Path, output_dir: &Path) -> Result<PathBuf> {
+    let input_name = input_nifti
+        .file_name()
+        .and_then(|n| n.to_str())
+        .ok_or_else(|| {
+            anyhow::anyhow!("invalid SynthSeg input filename: {}", input_nifti.display())
+        })?;
+    let stem = input_name
+        .strip_suffix(".nii.gz")
+        .or_else(|| input_name.strip_suffix(".nii"))
+        .unwrap_or(input_name);
+    let expected = output_dir.join(format!("{stem}_synthseg.nii.gz"));
+    match fs::symlink_metadata(&expected) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() {
+                bail!(
+                    "refusing symbolic link for SynthSeg output: {}",
+                    expected.display()
+                );
+            }
+            if !meta.file_type().is_file() {
+                bail!(
+                    "expected SynthSeg output is not a regular file: {}",
+                    expected.display()
+                );
+            }
+            Ok(expected)
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => bail!(
+            "expected SynthSeg output {} not found under {}",
+            expected.display(),
+            output_dir.display()
+        ),
+        Err(err) => Err(err)
+            .with_context(|| format!("inspecting expected SynthSeg output {}", expected.display())),
+    }
 }
 
 fn find_single_nifti(dir: &Path) -> Result<PathBuf> {
@@ -330,7 +389,7 @@ mod tests {
         fs::write(
             &synthseg,
             format!(
-                "#!/bin/sh\nset -eu\n[ \"$5\" = \"--mode\" ] && [ \"$6\" = \"default\" ]\ncp \"{}\" \"$4\"\n",
+                "#!/bin/sh\nset -eu\n[ -f \"$1\" ] && [ -d \"$2\" ] && [ \"$3\" = \"--no-ct\" ] && [ \"$4\" = \"--offline\" ] && [ \"$5\" = \"--mode\" ] && [ \"$6\" = \"default\" ]\ncp \"{}\" \"$2/input_synthseg.nii.gz\"\n",
                 template_nii.display()
             ),
         )

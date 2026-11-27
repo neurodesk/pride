@@ -1,0 +1,17 @@
+# Keep line endings consistent across Linux and Windows checkouts so pinned SHA-256
+# manifests (e.g. apps/qsmxt/pipeline-default.toml) never drift under core.autocrlf=true.
+*.toml text eol=lf
+*.xml text eol=lf
+*.pl text eol=lf
+*.t text eol=lf
+*.sh text eol=lf
+*.py text eol=lf
+*.rs text eol=lf
+*.md text eol=lf
+*.yml text eol=lf
+*.ps1 text eol=lf
+*.txt text eol=lf
+*.sha256 text eol=lf
+LICENSE text eol=lf
+NOTICE text eol=lf
+THIRD_PARTY_NOTICES.txt text eol=lf

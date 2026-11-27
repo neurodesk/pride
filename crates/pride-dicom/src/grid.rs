@@ -223,9 +223,20 @@ impl NiftiVolume {
         {
             return None;
         }
-        let x = voxel[0].clamp(0.0, (nx - 1) as f64);
-        let y = voxel[1].clamp(0.0, (ny - 1) as f64);
-        let z = voxel[2].clamp(0.0, (nz - 1) as f64);
+        // Snap coordinates within floating-point roundoff (<= 1e-5 voxel) of an integer grid index
+        // so on-grid voxels never pick up a spurious weight from an adjacent NaN/background voxel.
+        let snap = |v: f64, limit: usize| -> f64 {
+            let c = v.clamp(0.0, (limit - 1) as f64);
+            let r = c.round();
+            if (c - r).abs() <= 1e-5 {
+                r
+            } else {
+                c
+            }
+        };
+        let x = snap(voxel[0], nx);
+        let y = snap(voxel[1], ny);
+        let z = snap(voxel[2], nz);
 
         let x0 = x.floor() as usize;
         let y0 = y.floor() as usize;
@@ -473,5 +484,25 @@ mod tests {
         assert!((aff[0][0] - 1.0).abs() < 1e-6);
         assert!((aff[1][1] - 2.0).abs() < 1e-6);
         assert!((aff[2][2] - 3.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn trilinear_snaps_on_grid_roundoff_so_valid_voxel_adjacent_to_nan_survives() {
+        let mut data = Array3::from_elem((3, 3, 3), f32::NAN);
+        data[[1, 1, 1]] = 42.75_f32;
+        let ox = 101.234_f64;
+        let oy = -57.891_f64;
+        let oz = 13.777_f64;
+        let sp = 0.43_f64;
+        let dz = 3.3_f64;
+        let affine_ras = [
+            [-sp, 0.0, 0.0, -ox],
+            [0.0, -sp, 0.0, -oy],
+            [0.0, 0.0, dz, oz],
+            [0.0, 0.0, 0.0, 1.0],
+        ];
+        let vol = NiftiVolume::from_array(data, affine_ras).unwrap();
+        let lps = [ox + sp, oy + sp, oz + dz];
+        assert_eq!(vol.sample_trilinear_lps(lps), Some(42.75_f32));
     }
 }

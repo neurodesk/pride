@@ -1,0 +1,23 @@
+neurodesk-pride
+Copyright 2026 Neurodesk Contributors
+
+This product includes software developed by the Neurodesk project
+(https://www.neurodesk.org/).
+
+Third-party Rust dependencies linked into `pride-runner` are documented with
+full verbatim license notices in `THIRD_PARTY_NOTICES.txt`.
+
+Third-party executables, model weights, and runtime redistributables packaged
+into offline Philips PRIDE deployment bundles retain their own licenses and
+notices; see each app's `app.toml` manifest, bundled `*.LICENSE` / `NOTICE`
+files, and `BUNDLE-MANIFEST.txt`.
+
+Corresponding Source Notice (QSMxT, GPL-3.0-only):
+Offline `apps/qsmxt` deployment bundles package the unmodified upstream Windows
+binary `qsmxt.exe` from QSMxT v9.22.0 (licensed under GPL-3.0-only, bundled
+with `qsmxt.LICENSE`). The exact corresponding source code is publicly
+available at:
+  https://github.com/QSMxT/QSMxT/tree/v9.22.0
+  https://github.com/QSMxT/QSMxT/archive/refs/tags/v9.22.0.tar.gz
+and Neurodesk will provide a copy of the corresponding source on request in
+accordance with Section 6 of the GNU General Public License v3.0.

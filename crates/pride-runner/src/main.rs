@@ -2,8 +2,9 @@
 
 mod engines;
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
+use std::io::Read;
 use std::path::{Path, PathBuf};
 
 use anyhow::{bail, Context, Result};
@@ -12,11 +13,14 @@ use pride_core::args::JobInvocation;
 use pride_core::manifest::{sha256_reader, AppManifest};
 use pride_core::paths::{discover_export_dir, JobWorkspace, PrideEnvironment};
 use pride_core::process::run_captured;
+use pride_dicom::catalog::DicomCatalog;
 use pride_dicom::probe::probe_directory;
 use pride_dicom::provenance::check_source_directory;
 use sysinfo::{MemoryRefreshKind, RefreshKind, System};
 
 use crate::engines::{execute_engine, is_supported_engine, EngineContext};
+
+const PACKAGE_MANIFEST_FILENAME: &str = "PACKAGE-MANIFEST.txt";
 
 #[derive(Debug, Parser)]
 #[command(
@@ -69,6 +73,12 @@ enum Command {
         /// Optional log file path for external self-check output.
         #[arg(long)]
         log: Option<PathBuf>,
+        /// Skip available RAM budget check (intended ONLY for constrained CI containers, never production PRIDE runs).
+        #[arg(long, default_value_t = false)]
+        skip_ram_check: bool,
+        /// Allow missing PACKAGE-MANIFEST.txt (intended ONLY for local development against unbundled source checkouts; ignored when synthseg/app is present and never available in `run`).
+        #[arg(long, default_value_t = false)]
+        allow_missing_package_manifest: bool,
     },
 
     /// Validate an exported DICOM directory for single-patient, single-study, and Enhanced MR
@@ -116,6 +126,37 @@ enum Command {
         #[arg(trailing_var_arg = true)]
         options: Vec<String>,
     },
+
+    /// Replay a pre-exported DICOM directory offline on a workstation without PrideImportExport.
+    Replay {
+        /// Path to app.toml.
+        #[arg(long)]
+        manifest: PathBuf,
+        /// Directory containing deployed bundle files (defaults to manifest parent directory).
+        #[arg(long)]
+        bundle_dir: Option<PathBuf>,
+        /// Existing directory containing pre-exported DICOM files.
+        #[arg(long)]
+        input_dir: PathBuf,
+        /// Empty or non-existent directory where derived DICOMs will be published.
+        #[arg(long)]
+        output_dir: PathBuf,
+        /// Optional non-existent work directory (defaults to `<output_dir>.work`).
+        #[arg(long)]
+        work_dir: Option<PathBuf>,
+        /// Optional comma-separated SeriesInstanceUID list (defaults to all MR series discovered in input_dir).
+        #[arg(long)]
+        series_uids: Option<String>,
+        /// Skip available RAM budget check (for constrained test environments).
+        #[arg(long, default_value_t = false)]
+        skip_ram_check: bool,
+        /// Allow missing PACKAGE-MANIFEST.txt (intended ONLY for local development against unbundled source checkouts; ignored when synthseg/app is present).
+        #[arg(long, default_value_t = false)]
+        allow_missing_package_manifest: bool,
+        /// Optional key=value command arguments matching app.toml options.
+        #[arg(trailing_var_arg = true)]
+        options: Vec<String>,
+    },
 }
 
 fn main() -> Result<()> {
@@ -157,10 +198,18 @@ fn main() -> Result<()> {
             manifest,
             bundle_dir,
             log,
+            skip_ram_check,
+            allow_missing_package_manifest,
         } => {
             let loaded = AppManifest::load(&manifest)?;
             let root = resolve_bundle_dir(&manifest, bundle_dir.as_deref());
-            run_self_check(&loaded, &root, log.as_deref())?;
+            run_self_check(
+                &loaded,
+                &root,
+                log.as_deref(),
+                skip_ram_check,
+                !allow_missing_package_manifest,
+            )?;
             println!("Self-check passed for {} {}", loaded.id, loaded.version);
         }
         Command::CheckSource {
@@ -265,7 +314,7 @@ fn main() -> Result<()> {
             let workspace =
                 JobWorkspace::prepare(&env, &invocation.guid, &loaded.pride.work_dir_name)?;
             let self_check_log = workspace.work_dir.join("self-check.log");
-            run_self_check(&loaded, &bundle_dir, Some(&self_check_log))?;
+            run_self_check(&loaded, &bundle_dir, Some(&self_check_log), false, true)?;
 
             let export_log = workspace.work_dir.join("pride-export.log");
             run_captured(
@@ -282,59 +331,8 @@ fn main() -> Result<()> {
             .context("exporting source DICOM via PrideImportExport")?;
 
             let export_dir = discover_export_dir(&workspace.input_dir)?;
-            check_source_directory(&export_dir, loaded.inputs.allow_enhanced_mr).with_context(
-                || {
-                    format!(
-                        "source integrity preflight failed for exported directory {}",
-                        export_dir.display()
-                    )
-                },
-            )?;
-            let (catalog, probe_report) = probe_directory(&export_dir, false)?;
-            if !catalog.unreadable_files.is_empty() {
-                bail!(
-                    "exported directory {} contains {} unreadable file(s) (first: {})",
-                    export_dir.display(),
-                    catalog.unreadable_files.len(),
-                    catalog.unreadable_files[0].display()
-                );
-            }
-            if !catalog.malformed_mr_files.is_empty() {
-                let (path, reason) = &catalog.malformed_mr_files[0];
-                bail!(
-                    "exported directory {} contains {} malformed MR file(s) (first: {}: {})",
-                    export_dir.display(),
-                    catalog.malformed_mr_files.len(),
-                    path.display(),
-                    reason
-                );
-            }
-            if catalog.series.is_empty() {
-                bail!(
-                    "PRIDE export {} produced zero readable MR series",
-                    export_dir.display()
-                );
-            }
-            let requested_set: BTreeSet<&str> =
-                invocation.series_uids.iter().map(String::as_str).collect();
-            for requested_uid in &requested_set {
-                if !catalog.series.contains_key(*requested_uid) {
-                    bail!(
-                        "requested SeriesInstanceUID '{}' was not found among exported MR series in {}",
-                        requested_uid,
-                        export_dir.display()
-                    );
-                }
-            }
-            for exported_uid in catalog.series.keys() {
-                if !requested_set.contains(exported_uid.as_str()) {
-                    bail!(
-                        "PRIDE export {} contained unrequested MR SeriesInstanceUID '{}'",
-                        export_dir.display(),
-                        exported_uid
-                    );
-                }
-            }
+            let (catalog, probe_report) =
+                validate_and_probe_export(&loaded, &invocation, &export_dir)?;
 
             let ctx = EngineContext {
                 manifest: &loaded,
@@ -357,8 +355,233 @@ fn main() -> Result<()> {
                 );
             }
         }
+        Command::Replay {
+            manifest,
+            bundle_dir,
+            input_dir,
+            output_dir,
+            work_dir,
+            series_uids,
+            skip_ram_check,
+            allow_missing_package_manifest,
+            options,
+        } => {
+            let loaded = AppManifest::load(&manifest)?;
+            if !is_supported_engine(&loaded.id) {
+                bail!(
+                    "app engine '{}' declared in {} is not yet implemented in pride-runner",
+                    loaded.id,
+                    manifest.display()
+                );
+            }
+            let resolved_bundle = resolve_bundle_dir(&manifest, bundle_dir.as_deref());
+            let canon_bundle_dir = AppManifest::validate_bundle_root(&resolved_bundle)
+                .with_context(|| format!("validating bundle root {}", resolved_bundle.display()))?;
+
+            // Run preflight self-check BEFORE creating work/output directories so a failed
+            // self-check never leaves a stale `.work` directory blocking the next attempt.
+            run_self_check(
+                &loaded,
+                &canon_bundle_dir,
+                None,
+                skip_ram_check,
+                !allow_missing_package_manifest,
+            )?;
+
+            let resolved_work_dir = match work_dir {
+                Some(path) => path,
+                None => {
+                    let mut os = output_dir.as_os_str().to_os_string();
+                    os.push(".work");
+                    PathBuf::from(os)
+                }
+            };
+            let workspace = JobWorkspace::prepare_replay(
+                &input_dir,
+                &resolved_work_dir,
+                &output_dir,
+                &canon_bundle_dir,
+            )?;
+
+            let (initial_catalog, _) = probe_directory(&workspace.input_dir, false)?;
+            reject_unreadable_or_malformed(&workspace.input_dir, &initial_catalog)?;
+            let raw_series_uids = match series_uids {
+                Some(raw) => raw,
+                None => {
+                    if initial_catalog.series.is_empty() {
+                        bail!(
+                            "replay input {} contains zero readable MR series",
+                            workspace.input_dir.display()
+                        );
+                    }
+                    initial_catalog
+                        .series
+                        .keys()
+                        .cloned()
+                        .collect::<Vec<_>>()
+                        .join(",")
+                }
+            };
+            let invocation = JobInvocation::parse("replay_job", &raw_series_uids, &options)?;
+            let resolved_options = loaded.resolve_options(&invocation)?;
+
+            let effective_export_dir = materialize_replay_input_if_subset(
+                &workspace.input_dir,
+                &workspace.work_dir,
+                &initial_catalog,
+                &invocation,
+            )?;
+            let (catalog, probe_report) =
+                validate_and_probe_export(&loaded, &invocation, &effective_export_dir)?;
+
+            let ctx = EngineContext {
+                manifest: &loaded,
+                bundle_dir: &canon_bundle_dir,
+                workspace: &workspace,
+                export_dir: &effective_export_dir,
+                catalog: &catalog,
+                probe_report: &probe_report,
+                invocation: &invocation,
+                resolved_options: &resolved_options,
+            };
+            let published = execute_engine(&ctx)?;
+            if loaded.id == "probe" {
+                println!("Replay probe completed; no derived DICOM published.");
+            } else {
+                println!(
+                    "Replay '{}' completed; published {} derived DICOM file(s).",
+                    loaded.id,
+                    published.len()
+                );
+            }
+        }
     }
     Ok(())
+}
+
+fn reject_unreadable_or_malformed(dir: &Path, catalog: &DicomCatalog) -> Result<()> {
+    if !catalog.unreadable_files.is_empty() {
+        bail!(
+            "directory {} contains {} unreadable file(s) (first: {})",
+            dir.display(),
+            catalog.unreadable_files.len(),
+            catalog.unreadable_files[0].display()
+        );
+    }
+    if !catalog.malformed_mr_files.is_empty() {
+        let (path, reason) = &catalog.malformed_mr_files[0];
+        bail!(
+            "directory {} contains {} malformed MR file(s) (first: {}: {})",
+            dir.display(),
+            catalog.malformed_mr_files.len(),
+            path.display(),
+            reason
+        );
+    }
+    Ok(())
+}
+
+fn materialize_replay_input_if_subset(
+    input_dir: &Path,
+    work_dir: &Path,
+    initial_catalog: &DicomCatalog,
+    invocation: &JobInvocation,
+) -> Result<PathBuf> {
+    reject_unreadable_or_malformed(input_dir, initial_catalog)?;
+    let requested_set: BTreeSet<&str> = invocation.series_uids.iter().map(String::as_str).collect();
+    let needs_subset_materialization = initial_catalog
+        .series
+        .keys()
+        .any(|uid| !requested_set.contains(uid.as_str()));
+    if !needs_subset_materialization {
+        return Ok(input_dir.to_path_buf());
+    }
+    let subset_dir = work_dir.join("replay-input");
+    fs::create_dir(&subset_dir)
+        .with_context(|| format!("creating replay subset input {}", subset_dir.display()))?;
+    let mut copied_paths: BTreeSet<PathBuf> = BTreeSet::new();
+    let mut idx = 0usize;
+    for uid in &invocation.series_uids {
+        let frames = initial_catalog.series.get(uid).with_context(|| {
+            format!(
+                "requested replay SeriesInstanceUID '{}' not found under {}",
+                uid,
+                input_dir.display()
+            )
+        })?;
+        for frame in frames {
+            if copied_paths.insert(frame.path.clone()) {
+                idx += 1;
+                let dst = subset_dir.join(format!("R_{idx:06}.dcm"));
+                fs::copy(&frame.path, &dst).with_context(|| {
+                    format!(
+                        "copying selected replay DICOM {} -> {}",
+                        frame.path.display(),
+                        dst.display()
+                    )
+                })?;
+            }
+        }
+    }
+    Ok(subset_dir)
+}
+
+fn validate_and_probe_export(
+    loaded: &AppManifest,
+    invocation: &JobInvocation,
+    export_dir: &Path,
+) -> Result<(DicomCatalog, pride_dicom::probe::ProbeReport)> {
+    check_source_directory(export_dir, loaded.inputs.allow_enhanced_mr).with_context(|| {
+        format!(
+            "source integrity preflight failed for exported directory {}",
+            export_dir.display()
+        )
+    })?;
+    let (catalog, probe_report) = probe_directory(export_dir, false)?;
+    if !catalog.unreadable_files.is_empty() {
+        bail!(
+            "exported directory {} contains {} unreadable file(s) (first: {})",
+            export_dir.display(),
+            catalog.unreadable_files.len(),
+            catalog.unreadable_files[0].display()
+        );
+    }
+    if !catalog.malformed_mr_files.is_empty() {
+        let (path, reason) = &catalog.malformed_mr_files[0];
+        bail!(
+            "exported directory {} contains {} malformed MR file(s) (first: {}: {})",
+            export_dir.display(),
+            catalog.malformed_mr_files.len(),
+            path.display(),
+            reason
+        );
+    }
+    if catalog.series.is_empty() {
+        bail!(
+            "PRIDE export {} produced zero readable MR series",
+            export_dir.display()
+        );
+    }
+    let requested_set: BTreeSet<&str> = invocation.series_uids.iter().map(String::as_str).collect();
+    for requested_uid in &requested_set {
+        if !catalog.series.contains_key(*requested_uid) {
+            bail!(
+                "requested SeriesInstanceUID '{}' was not found among exported MR series in {}",
+                requested_uid,
+                export_dir.display()
+            );
+        }
+    }
+    for exported_uid in catalog.series.keys() {
+        if !requested_set.contains(exported_uid.as_str()) {
+            bail!(
+                "PRIDE export {} contained unrequested MR SeriesInstanceUID '{}'",
+                export_dir.display(),
+                exported_uid
+            );
+        }
+    }
+    Ok((catalog, probe_report))
 }
 
 fn resolve_bundle_dir(manifest: &Path, explicit: Option<&Path>) -> PathBuf {
@@ -376,12 +599,18 @@ fn run_self_check(
     manifest: &AppManifest,
     bundle_dir: &Path,
     log_path: Option<&Path>,
+    skip_ram_check: bool,
+    require_package_manifest: bool,
 ) -> Result<()> {
     // Always validate bundle_dir itself (not a symlink, existing directory), even for manifests
     // with no external assets or self-check commands such as `probe`.
     let canon_bundle_dir = AppManifest::validate_bundle_root(bundle_dir)
         .with_context(|| format!("validating bundle root {}", bundle_dir.display()))?;
-    check_available_memory(manifest.self_check.min_free_ram_mib)?;
+    if !skip_ram_check {
+        check_available_memory(manifest.self_check.min_free_ram_mib)?;
+    }
+
+    verify_package_manifest(manifest, &canon_bundle_dir, require_package_manifest)?;
 
     for asset in &manifest.assets {
         let (asset_path, mut asset_file) = manifest
@@ -394,15 +623,42 @@ fn run_self_check(
                 asset_path.display()
             );
         };
-        let actual_sha = sha256_reader(&mut asset_file, &asset_path)?;
-        if !actual_sha.eq_ignore_ascii_case(expected_sha) {
-            bail!(
-                "SHA-256 mismatch for asset '{}' ({}): expected {}, got {}",
-                asset.id,
-                asset_path.display(),
-                expected_sha,
-                actual_sha
-            );
+        let is_onnx = Path::new(&asset.relative_path)
+            .extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("onnx"));
+        if is_onnx {
+            let mut model_bytes = Vec::new();
+            asset_file
+                .read_to_end(&mut model_bytes)
+                .with_context(|| format!("reading ONNX model {}", asset_path.display()))?;
+            let actual_sha = sha256_reader(&mut std::io::Cursor::new(&model_bytes), &asset_path)?;
+            if !actual_sha.eq_ignore_ascii_case(expected_sha) {
+                bail!(
+                    "SHA-256 mismatch for asset '{}' ({}): expected {}, got {}",
+                    asset.id,
+                    asset_path.display(),
+                    expected_sha,
+                    actual_sha
+                );
+            }
+            pride_qiba::onnx::validate_onnx_model(&model_bytes).with_context(|| {
+                format!(
+                    "validating pinned ONNX model '{}' ({})",
+                    asset.id,
+                    asset_path.display()
+                )
+            })?;
+        } else {
+            let actual_sha = sha256_reader(&mut asset_file, &asset_path)?;
+            if !actual_sha.eq_ignore_ascii_case(expected_sha) {
+                bail!(
+                    "SHA-256 mismatch for asset '{}' ({}): expected {}, got {}",
+                    asset.id,
+                    asset_path.display(),
+                    expected_sha,
+                    actual_sha
+                );
+            }
         }
     }
 
@@ -937,6 +1193,180 @@ fn check_available_memory(min_free_ram_mib: u64) -> Result<()> {
     Ok(())
 }
 
+/// Verify the package-local `PACKAGE-MANIFEST.txt` covering every deployed file in
+/// `canon_bundle_dir` (including nested runtime trees such as `synthseg/` DLLs, `.node` bindings,
+/// `.onnx` weights, and app-local VC++ DLLs).
+fn verify_package_manifest(
+    manifest: &AppManifest,
+    canon_bundle_dir: &Path,
+    require_package_manifest: bool,
+) -> Result<()> {
+    let manifest_path = canon_bundle_dir.join(PACKAGE_MANIFEST_FILENAME);
+    let manifest_exists = match fs::symlink_metadata(&manifest_path) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || !meta.is_file() {
+                bail!(
+                    "{PACKAGE_MANIFEST_FILENAME} must be a regular non-symlink file: {}",
+                    manifest_path.display()
+                );
+            }
+            true
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => false,
+        Err(err) => {
+            return Err(err).with_context(|| {
+                format!("inspecting package manifest {}", manifest_path.display())
+            });
+        }
+    };
+
+    if !manifest_exists {
+        if require_package_manifest || canon_bundle_dir.join("synthseg").join("app").is_dir() {
+            bail!(
+                "deployed bundle at {} requires {PACKAGE_MANIFEST_FILENAME} for full-tree \
+                 runtime integrity verification",
+                canon_bundle_dir.display()
+            );
+        }
+        return Ok(());
+    }
+
+    let (_, mut manifest_file) = manifest
+        .open_confined_file(canon_bundle_dir, PACKAGE_MANIFEST_FILENAME)
+        .context("opening PACKAGE-MANIFEST.txt")?;
+    let mut text = String::new();
+    manifest_file
+        .read_to_string(&mut text)
+        .with_context(|| format!("reading {}", manifest_path.display()))?;
+
+    let mut entries: BTreeMap<String, String> = BTreeMap::new();
+    let mut in_table = false;
+    for raw_line in text.lines() {
+        let line = raw_line.trim_end_matches('\r');
+        if line == "SHA-256  path" {
+            in_table = true;
+            continue;
+        }
+        if !in_table || line.trim().is_empty() {
+            continue;
+        }
+        let Some((hash, rel_raw)) = line.split_once("  ") else {
+            bail!("malformed entry in {PACKAGE_MANIFEST_FILENAME}: {line}");
+        };
+        if hash.len() != 64 || !hash.bytes().all(|b| b.is_ascii_hexdigit()) {
+            bail!("invalid SHA-256 digest in {PACKAGE_MANIFEST_FILENAME}: {hash}");
+        }
+        let rel = rel_raw.replace('\\', "/");
+        if rel.is_empty()
+            || rel.starts_with('/')
+            || rel.contains(':')
+            || rel
+                .split('/')
+                .any(|s| s.is_empty() || s == "." || s == "..")
+        {
+            bail!("unsafe relative path in {PACKAGE_MANIFEST_FILENAME}: {rel_raw}");
+        }
+        if rel.eq_ignore_ascii_case(PACKAGE_MANIFEST_FILENAME) {
+            bail!("{PACKAGE_MANIFEST_FILENAME} must not list itself");
+        }
+        let key = if cfg!(windows) {
+            rel.to_ascii_lowercase()
+        } else {
+            rel.clone()
+        };
+        if entries.insert(key, hash.to_ascii_lowercase()).is_some() {
+            bail!("duplicate entry in {PACKAGE_MANIFEST_FILENAME}: {rel_raw}");
+        }
+
+        let (file_path, mut file) = manifest
+            .open_confined_file(canon_bundle_dir, &rel)
+            .with_context(|| {
+                format!("opening file '{rel}' listed in {PACKAGE_MANIFEST_FILENAME}")
+            })?;
+        let actual_sha = sha256_reader(&mut file, &file_path)?;
+        if !actual_sha.eq_ignore_ascii_case(hash) {
+            bail!(
+                "SHA-256 mismatch for '{rel}' listed in {PACKAGE_MANIFEST_FILENAME}: \
+                 expected {hash}, got {actual_sha}"
+            );
+        }
+    }
+
+    if entries.is_empty() {
+        bail!("{PACKAGE_MANIFEST_FILENAME} contains zero file entries");
+    }
+
+    let mut actual_files = Vec::new();
+    collect_files_no_symlinks(canon_bundle_dir, &mut actual_files)?;
+    let mut observed_keys: BTreeSet<String> = BTreeSet::new();
+    for path in actual_files {
+        let rel_path = path.strip_prefix(canon_bundle_dir).with_context(|| {
+            format!(
+                "computing relative path for {} under {}",
+                path.display(),
+                canon_bundle_dir.display()
+            )
+        })?;
+        let rel_str = rel_path
+            .components()
+            .map(|c| c.as_os_str().to_string_lossy().into_owned())
+            .collect::<Vec<_>>()
+            .join("/");
+        if rel_str.eq_ignore_ascii_case(PACKAGE_MANIFEST_FILENAME) {
+            continue;
+        }
+        let key = if cfg!(windows) {
+            rel_str.to_ascii_lowercase()
+        } else {
+            rel_str.clone()
+        };
+        if !entries.contains_key(&key) {
+            bail!(
+                "unexpected file '{rel_str}' present in bundle directory but not listed in \
+                 {PACKAGE_MANIFEST_FILENAME}"
+            );
+        }
+        observed_keys.insert(key);
+    }
+
+    if observed_keys.len() != entries.len() {
+        bail!(
+            "{PACKAGE_MANIFEST_FILENAME} listed {} file(s), but bundle tree contained {}",
+            entries.len(),
+            observed_keys.len()
+        );
+    }
+    Ok(())
+}
+
+fn collect_files_no_symlinks(dir: &Path, out: &mut Vec<PathBuf>) -> Result<()> {
+    let mut stack = vec![dir.to_path_buf()];
+    while let Some(current) = stack.pop() {
+        for entry in fs::read_dir(&current)
+            .with_context(|| format!("reading directory {}", current.display()))?
+            .collect::<std::io::Result<Vec<_>>>()
+            .with_context(|| format!("listing directory {}", current.display()))?
+        {
+            let path = entry.path();
+            let meta = fs::symlink_metadata(&path)
+                .with_context(|| format!("inspecting {}", path.display()))?;
+            if meta.file_type().is_symlink() {
+                bail!(
+                    "refusing symbolic link in bundle directory: {}",
+                    path.display()
+                );
+            }
+            if meta.is_dir() {
+                stack.push(path);
+            } else if meta.is_file() {
+                out.push(path);
+            }
+        }
+    }
+    out.sort();
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -955,11 +1385,12 @@ mod tests {
             "/../../apps/probe/app.toml"
         )))
         .unwrap();
-        assert!(run_self_check(&manifest, &real_dir, None).is_ok());
-        assert!(run_self_check(&manifest, &link_dir, None).is_err());
+        assert!(run_self_check(&manifest, &real_dir, None, false, false).is_ok());
+        assert!(run_self_check(&manifest, &real_dir, None, false, true).is_err());
+        assert!(run_self_check(&manifest, &link_dir, None, false, false).is_err());
         // Trailing separator must NOT bypass symlink detection on Unix.
         let link_with_slash = PathBuf::from(format!("{}/", link_dir.display()));
-        assert!(run_self_check(&manifest, &link_with_slash, None).is_err());
+        assert!(run_self_check(&manifest, &link_with_slash, None, false, false).is_err());
     }
 
     #[cfg(unix)]
@@ -995,7 +1426,7 @@ mod tests {
         .unwrap();
         let manifest = AppManifest::load(&manifest_path).unwrap();
         let log_path = temp.path().join("sc_bin.log");
-        run_self_check(&manifest, &bundle, Some(&log_path)).unwrap();
+        run_self_check(&manifest, &bundle, Some(&log_path), false, false).unwrap();
 
         // Executable #!/bin/sh scripts must also succeed through the immutable 0700 staging path.
         let script_path = bundle.join("check.sh");
@@ -1028,7 +1459,7 @@ mod tests {
         .unwrap();
         let script_manifest = AppManifest::load(&manifest_path).unwrap();
         let script_log = temp.path().join("sc_script.log");
-        run_self_check(&script_manifest, &bundle, Some(&script_log)).unwrap();
+        run_self_check(&script_manifest, &bundle, Some(&script_log), false, false).unwrap();
         let log_body = fs::read_to_string(&script_log).unwrap();
         assert!(log_body.contains("ok"));
         assert!(log_body.contains("700"));
@@ -1112,7 +1543,7 @@ mod tests {
         )
         .unwrap();
         let manifest = AppManifest::load(&manifest_path).unwrap();
-        run_self_check(&manifest, &bundle, None).unwrap();
+        run_self_check(&manifest, &bundle, None, false, false).unwrap();
         assert_eq!(fs::read_to_string(&victim).unwrap(), "do-not-truncate");
     }
 
@@ -1248,7 +1679,7 @@ mod tests {
         )
         .unwrap();
         let manifest = AppManifest::load(&manifest_path).unwrap();
-        run_self_check(&manifest, &bundle, None).unwrap();
+        run_self_check(&manifest, &bundle, None, false, false).unwrap();
     }
 
     #[test]
@@ -1297,5 +1728,171 @@ mod tests {
         );
         assert!(!msg_3.contains('\u{FFFD}'));
         assert!(!msg_3.contains('\u{2003}'));
+    }
+
+    #[test]
+    fn self_check_verifies_package_manifest_and_onnx_preflight() {
+        let temp = tempfile::tempdir().unwrap();
+        let bundle = temp.path().join("bundle");
+        fs::create_dir_all(bundle.join("models")).unwrap();
+
+        let model_bytes = pride_qiba::onnx::build_synthetic_test_onnx_model();
+        let model_path = bundle.join("models").join("test.onnx");
+        fs::write(&model_path, &model_bytes).unwrap();
+        let model_sha = pride_core::manifest::sha256_file(&model_path).unwrap();
+
+        let manifest_path = bundle.join("app.toml");
+        fs::write(
+            &manifest_path,
+            format!(
+                "id = \"qiba-msk\"\n\
+                 version = \"0.1.0\"\n\
+                 runtime_tier = \"portable-onnx\"\n\
+                 [pride]\n\
+                 package_name = \"Test QIBA\"\n\
+                 install_dir = \"inlineTestQiba\"\n\
+                 entrypoint = \"pride-launch.pl\"\n\
+                 work_dir_name = \"qiba-work\"\n\
+                 [inputs]\n\
+                 min_series = 1\n\
+                 max_series = 2\n\
+                 [self_check]\n\
+                 min_free_ram_mib = 1\n\
+                 [[assets]]\n\
+                 id = \"dosma-goyal-sagittal-onnx\"\n\
+                 relative_path = \"models/test.onnx\"\n\
+                 file_sha256 = \"{model_sha}\"\n"
+            ),
+        )
+        .unwrap();
+        let app_sha = pride_core::manifest::sha256_file(&manifest_path).unwrap();
+
+        let pkg_manifest = bundle.join(PACKAGE_MANIFEST_FILENAME);
+        fs::write(
+            &pkg_manifest,
+            format!(
+                "Package: Test QIBA\n\nSHA-256  path\n{app_sha}  app.toml\n{model_sha}  models/test.onnx\n"
+            ),
+        )
+        .unwrap();
+
+        let manifest = AppManifest::load(&manifest_path).unwrap();
+        // Valid PACKAGE-MANIFEST.txt + valid ONNX model passes self-check.
+        run_self_check(&manifest, &bundle, None, true, true).unwrap();
+
+        // Extra unlisted file in bundle must fail closed.
+        let extra = bundle.join("unlisted.dll");
+        fs::write(&extra, b"extra").unwrap();
+        assert!(run_self_check(&manifest, &bundle, None, true, true).is_err());
+        fs::remove_file(&extra).unwrap();
+
+        // Tampered file listed in PACKAGE-MANIFEST.txt must fail closed.
+        fs::write(&model_path, b"corrupted-onnx").unwrap();
+        assert!(run_self_check(&manifest, &bundle, None, true, true).is_err());
+        fs::write(&model_path, &model_bytes).unwrap();
+
+        // Missing PACKAGE-MANIFEST.txt fails when required (deployed Run/SelfCheck default),
+        // and STILL fails even with allow_missing when synthseg/app/ is present.
+        fs::remove_file(&pkg_manifest).unwrap();
+        assert!(run_self_check(&manifest, &bundle, None, true, true).is_err());
+        fs::create_dir_all(bundle.join("synthseg").join("app")).unwrap();
+        assert!(run_self_check(&manifest, &bundle, None, true, false).is_err());
+    }
+
+    #[test]
+    fn replay_subset_materialization_isolates_only_selected_series() {
+        let temp = tempfile::tempdir().unwrap();
+        let input = temp.path().join("in");
+        let work = temp.path().join("work");
+        fs::create_dir_all(&input).unwrap();
+        fs::create_dir_all(&work).unwrap();
+
+        let s1_path = input.join("s1.dcm");
+        let s2_path = input.join("s2.dcm");
+        fs::write(&s1_path, b"dummy-s1").unwrap();
+        fs::write(&s2_path, b"dummy-s2").unwrap();
+
+        let make_frame = |path: PathBuf, uid: &str| pride_dicom::catalog::FrameRecord {
+            path,
+            frame_index: 0,
+            storage_kind: pride_dicom::catalog::MrStorageKind::ClassicMr,
+            sop_class_uid: pride_dicom::CLASSIC_MR_IMAGE_STORAGE.to_string(),
+            sop_instance_uid: format!("{uid}.1"),
+            study_instance_uid: "2.25.1".to_string(),
+            series_instance_uid: uid.to_string(),
+            frame_of_reference_uid: Some("2.25.9".to_string()),
+            series_number: Some(1),
+            series_description: None,
+            protocol_name: None,
+            image_type: None,
+            image_laterality: None,
+            series_laterality: None,
+            rows: Some(2),
+            columns: Some(2),
+            position_lps: Some([0.0, 0.0, 0.0]),
+            orientation_lps: Some([1.0, 0.0, 0.0, 0.0, 1.0, 0.0]),
+            pixel_spacing_mm: Some([1.0, 1.0]),
+            slice_thickness_mm: Some(1.0),
+            echo_time_ms: Some(5.0),
+            echo_number: Some(1),
+            repetition_time_ms: None,
+            flip_angle_deg: None,
+            trigger_time_ms: None,
+            inversion_time_ms: None,
+            temporal_position: None,
+            in_stack_position_number: None,
+            intensity_scaling: pride_dicom::philips::PhilipsIntensityScaling {
+                rescale_slope: 1.0,
+                rescale_intercept: 0.0,
+                scale_slope: None,
+                scale_intercept: None,
+            },
+        };
+
+        let mut catalog = DicomCatalog {
+            root: input.clone(),
+            skipped_non_mr_files: 0,
+            unreadable_files: Vec::new(),
+            malformed_mr_files: Vec::new(),
+            series: BTreeMap::new(),
+        };
+        catalog.series.insert(
+            "2.25.100".to_string(),
+            vec![make_frame(s1_path, "2.25.100")],
+        );
+        catalog.series.insert(
+            "2.25.200".to_string(),
+            vec![make_frame(s2_path, "2.25.200")],
+        );
+
+        // Selecting all series reuses input_dir directly.
+        let inv_all = JobInvocation::parse("replay_job", "2.25.100,2.25.200", &[]).unwrap();
+        let all_dir =
+            materialize_replay_input_if_subset(&input, &work, &catalog, &inv_all).unwrap();
+        assert_eq!(all_dir, input);
+
+        // Selecting a strict subset materializes ONLY the chosen series files into work/replay-input.
+        let inv_sub = JobInvocation::parse("replay_job", "2.25.100", &[]).unwrap();
+        let sub_dir =
+            materialize_replay_input_if_subset(&input, &work, &catalog, &inv_sub).unwrap();
+        assert_eq!(sub_dir, work.join("replay-input"));
+        let copied: Vec<PathBuf> = fs::read_dir(&sub_dir)
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .collect();
+        assert_eq!(copied.len(), 1);
+        assert_eq!(fs::read(&copied[0]).unwrap(), b"dummy-s1");
+
+        // Any malformed or unreadable file in the source directory MUST fail closed before subset
+        // materialization so an incomplete selected series can never silently pass as truncated.
+        let mut malformed_catalog = catalog.clone();
+        malformed_catalog.malformed_mr_files.push((
+            input.join("corrupt.dcm"),
+            "truncated pixel data".to_string(),
+        ));
+        assert!(
+            materialize_replay_input_if_subset(&input, &work, &malformed_catalog, &inv_sub)
+                .is_err()
+        );
     }
 }

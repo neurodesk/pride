@@ -109,6 +109,10 @@ pub enum PrideError {
         actual: u64,
     },
 
+    /// Pre-exposure validation of staged derived DICOM files failed.
+    #[error("staged derived DICOM failed validation before publication: {detail}")]
+    PublishValidationFailed { detail: String },
+
     /// Filesystem I/O failure with path context.
     #[error("{action} '{path}': {source}")]
     Io {

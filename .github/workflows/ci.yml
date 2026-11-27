@@ -3,16 +3,16 @@ name: CI
 on:
   push:
     branches: [main]
-    tags: ['v*']
   pull_request:
-  workflow_dispatch:
 
 jobs:
   rust-and-perl:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
         with:
           components: rustfmt, clippy
       - run: cargo fmt --all --check
@@ -27,7 +27,7 @@ jobs:
             cargo run --locked -p pride-runner -- check-xml --manifest "$manifest" --xml "$xml"
           done
           python3 - <<'PY'
-          import json, re, subprocess, sys
+          import hashlib, json, re, subprocess, sys
           tree = subprocess.check_output([
               "cargo", "tree", "--locked", "-p", "pride-runner",
               "--target", "x86_64-pc-windows-msvc", "--edges", "normal",
@@ -53,8 +53,11 @@ jobs:
           covered_with_body = set()
           resolved_dcmtk = {(n, v) for n, v in resolved if n == "dicom-dictionary-std"}
           resolved_ijg = {(n, v) for n, v in resolved if n == "jpeg-encoder"}
+          resolved_cc0 = {(n, v) for n, v in resolved if n.startswith("encoding-index-") or n == "encoding_index_tests"}
+          CANONICAL_CC0_SHA256 = "6d489af6292662d9e36d34ce49423784984a5f6e41d7b58f49b01264df59fa03"
           covered_dcmtk = set()
           covered_ijg = set()
+          covered_cc0 = set()
           for idx, sec in enumerate(sections, 1):
               lines = sec.splitlines()
               if not lines or not lines[0].startswith("Applies to: "):
@@ -63,27 +66,36 @@ jobs:
               body = "\n".join(lines[1:]).strip()
               if len(body) < 40:
                   sys.exit(f"Notice {idx} has empty or trivially short body ({len(body)} chars)")
+              body_lower = body.lower()
+              if "no standalone license file" in body_lower or (
+                  "is distributed under the" in body_lower and len(body) < 300
+              ):
+                  sys.exit(f"Notice {idx} contains a reference-only placeholder instead of full license text")
               section_crates = set(
                   re.findall(r"(?:^|, )([A-Za-z0-9_-]+) ([^\s]+) \(", applies)
               )
               if not section_crates:
                   sys.exit(f"Notice {idx} has unparseable 'Applies to:' header: {applies!r}")
+              body_sha256 = hashlib.sha256(body.replace("\r\n", "\n").encode("utf-8")).hexdigest()
               for pair in section_crates:
                   covered_with_body.add(pair)
                   if pair in resolved_dcmtk and "OFFIS" in body and "DCMTK" in body:
                       covered_dcmtk.add(pair)
                   if pair in resolved_ijg and "Independent JPEG Group" in body:
                       covered_ijg.add(pair)
+                  if pair in resolved_cc0 and body_sha256 == CANONICAL_CC0_SHA256:
+                      covered_cc0.add(pair)
           missing_summary = sorted(f"{n} {v}" for n, v in resolved if (n, v) not in summary_crates)
           missing_notice = sorted(f"{n} {v}" for n, v in resolved if (n, v) not in covered_with_body)
           dcmtk_ok = bool(resolved_dcmtk) and resolved_dcmtk.issubset(covered_dcmtk)
           ijg_ok = bool(resolved_ijg) and resolved_ijg.issubset(covered_ijg)
-          if missing_summary or missing_notice or not dcmtk_ok or not ijg_ok:
+          cc0_ok = (not resolved_cc0) or resolved_cc0.issubset(covered_cc0)
+          if missing_summary or missing_notice or not dcmtk_ok or not ijg_ok or not cc0_ok:
               sys.exit(
                   f"THIRD_PARTY_NOTICES.txt check failed — missing_summary={missing_summary}, "
-                  f"missing_notice={missing_notice}, dcmtk_ok={dcmtk_ok}, ijg_ok={ijg_ok}"
+                  f"missing_notice={missing_notice}, dcmtk_ok={dcmtk_ok}, ijg_ok={ijg_ok}, cc0_ok={cc0_ok}"
               )
-          print(f"Verified all {len(resolved)} feature-resolved Windows crates, {len(sections)} non-empty notices, DCMTK/OFFIS, and jpeg-encoder IJG attribution")
+          print(f"Verified all {len(resolved)} feature-resolved Windows crates, {len(sections)} non-empty notices, DCMTK/OFFIS, jpeg-encoder IJG, and canonical CC0-1.0 digest")
           PY
       - name: Check Perl trampoline syntax and tests
         run: |
@@ -93,13 +105,18 @@ jobs:
   windows-probe-bundle:
     runs-on: windows-2022
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
         with:
           components: clippy
       - run: cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
       - run: cargo build --release --locked
       - run: cargo test --workspace --all-features --locked
+      - name: Run bundle-script regression tests
+        shell: pwsh
+        run: ./tests/bundle-scripts.ps1 -RunnerExe target\release\pride-runner.exe
       - name: Assemble, extract, and verify Phase 0 scanner probe bundle
         shell: pwsh
         run: |
@@ -109,10 +126,3 @@ jobs:
           ./scripts/verify-bundle.ps1 -Bundle dist\extracted
           & dist\extracted\inlineNeurodeskProbe\pride-runner.exe self-check --manifest dist\extracted\inlineNeurodeskProbe\app.toml
           if ($LASTEXITCODE -ne 0) { throw 'Extracted bundle self-check failed' }
-      - name: Upload Windows probe bundle artifact (tags and manual runs)
-        if: startsWith(github.ref, 'refs/tags/') || github.event_name == 'workflow_dispatch'
-        uses: actions/upload-artifact@v4
-        with:
-          name: neurodesk-pride-probe-windows-x64
-          path: dist/probe
-          retention-days: 1
