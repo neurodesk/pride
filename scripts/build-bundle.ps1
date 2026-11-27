@@ -149,11 +149,17 @@ function Assert-ValidParityFixture([string]$FixturePath, [string]$ExpectedModelS
     if ([string]::IsNullOrWhiteSpace($RawText)) {
         throw "DOSMA parity fixture is empty: $FixturePath"
     }
+    if (-not $RawText.TrimStart().StartsWith('{')) {
+        throw "DOSMA parity fixture '$FixturePath' must be a JSON object"
+    }
     try {
         $Doc = $RawText | ConvertFrom-Json -ErrorAction Stop
     }
     catch {
         throw "DOSMA parity fixture '$FixturePath' is not valid JSON: $($_.Exception.Message)"
+    }
+    if ($null -eq $Doc -or $Doc -is [Array] -or $Doc -is [string] -or $Doc -is [ValueType]) {
+        throw "DOSMA parity fixture '$FixturePath' must be a JSON object"
     }
     $Props = @($Doc.PSObject.Properties.Name)
     foreach ($Required in @('schema_version', 'model_sha256', 'status', 'rust_tract_onnx_verified', 'min_cartilage_dice')) {
@@ -161,22 +167,30 @@ function Assert-ValidParityFixture([string]$FixturePath, [string]$ExpectedModelS
             throw "DOSMA parity fixture '$FixturePath' is missing required field '$Required'"
         }
     }
-    if ([int]$Doc.schema_version -lt 1) {
-        throw "DOSMA parity fixture '$FixturePath' has invalid schema_version '$($Doc.schema_version)'"
+    $SchemaVer = $Doc.schema_version
+    if (($SchemaVer -isnot [int] -and $SchemaVer -isnot [long]) -or $SchemaVer -lt 1) {
+        throw "DOSMA parity fixture '$FixturePath' schema_version must be an integer >= 1, got '$SchemaVer'"
     }
-    $FixtureSha = [string]$Doc.model_sha256
-    if ($FixtureSha -notmatch '^[0-9A-Fa-f]{64}$' -or -not [String]::Equals($FixtureSha, $ExpectedModelSha256, [StringComparison]::OrdinalIgnoreCase)) {
+    $FixtureSha = $Doc.model_sha256
+    if ($FixtureSha -isnot [string] -or $FixtureSha -notmatch '^[0-9A-Fa-f]{64}$' `
+        -or -not [String]::Equals($FixtureSha, $ExpectedModelSha256, [StringComparison]::OrdinalIgnoreCase)) {
         throw "DOSMA parity fixture '$FixturePath' model_sha256 '$FixtureSha' does not match expected model SHA-256 '$ExpectedModelSha256'"
     }
-    if (-not [String]::Equals([string]$Doc.status, 'passed', [StringComparison]::Ordinal)) {
-        throw "DOSMA parity fixture '$FixturePath' status must be 'passed', got '$($Doc.status)'"
+    $Status = $Doc.status
+    if ($Status -isnot [string] -or -not [String]::Equals($Status, 'passed', [StringComparison]::Ordinal)) {
+        throw "DOSMA parity fixture '$FixturePath' status must be literal string 'passed', got '$Status'"
     }
-    if ($Doc.rust_tract_onnx_verified -ne $true) {
-        throw "DOSMA parity fixture '$FixturePath' must record rust_tract_onnx_verified = true"
+    $RustVerified = $Doc.rust_tract_onnx_verified
+    if ($RustVerified -isnot [bool] -or -not $RustVerified) {
+        throw "DOSMA parity fixture '$FixturePath' must record literal boolean rust_tract_onnx_verified = true"
     }
-    $MinDice = [double]$Doc.min_cartilage_dice
-    if ([double]::IsNaN($MinDice) -or [double]::IsInfinity($MinDice) -or $MinDice -lt 0.99) {
-        throw "DOSMA parity fixture '$FixturePath' min_cartilage_dice ($MinDice) is below required threshold 0.99"
+    $RawDice = $Doc.min_cartilage_dice
+    if ($RawDice -isnot [double] -and $RawDice -isnot [decimal] -and $RawDice -isnot [int] -and $RawDice -isnot [long]) {
+        throw "DOSMA parity fixture '$FixturePath' min_cartilage_dice must be a JSON number, got '$RawDice'"
+    }
+    $MinDice = [double]$RawDice
+    if ([double]::IsNaN($MinDice) -or [double]::IsInfinity($MinDice) -or $MinDice -lt 0.99 -or $MinDice -gt 1.0) {
+        throw "DOSMA parity fixture '$FixturePath' min_cartilage_dice ($MinDice) must lie in [0.99, 1.0]"
     }
 }
 

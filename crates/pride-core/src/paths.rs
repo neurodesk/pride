@@ -222,12 +222,9 @@ impl JobWorkspace {
         if let Some(work_parent) = work_dir.parent().filter(|p| !p.as_os_str().is_empty()) {
             reject_if_symlink(work_parent)?;
             let norm_work_parent = normalize_candidate_path(work_parent)?;
-            if (paths_overlap(&canon_input, &norm_work_parent)
-                && path_starts_with_os(&norm_work_parent, &canon_input))
-                || (paths_overlap(&canon_output, &norm_work_parent)
-                    && path_starts_with_os(&norm_work_parent, &canon_output))
-                || (paths_overlap(&canon_bundle, &norm_work_parent)
-                    && path_starts_with_os(&norm_work_parent, &canon_bundle))
+            if path_starts_with_os(&norm_work_parent, &canon_input)
+                || path_starts_with_os(&norm_work_parent, &canon_output)
+                || path_starts_with_os(&norm_work_parent, &canon_bundle)
             {
                 return Err(PrideError::DirectoryNotClean {
                     kind: "replay work parent inside input, output, or bundle directory",
@@ -373,23 +370,61 @@ fn path_starts_with_os(child: &Path, parent: &Path) -> bool {
         }
         const CSTR_EQUAL: i32 = 2;
 
-        fn strip_verbatim_comps(p: &Path) -> Vec<Vec<u16>> {
+        fn normalize_windows_components(p: &Path) -> Vec<Vec<u16>> {
             let wide: Vec<u16> = p.as_os_str().encode_wide().collect();
+            let verbatim_unc: [u16; 8] = [
+                b'\\' as u16,
+                b'\\' as u16,
+                b'?' as u16,
+                b'\\' as u16,
+                b'U' as u16,
+                b'N' as u16,
+                b'C' as u16,
+                b'\\' as u16,
+            ];
+            let verbatim_unc_lower: [u16; 8] = [
+                b'\\' as u16,
+                b'\\' as u16,
+                b'?' as u16,
+                b'\\' as u16,
+                b'u' as u16,
+                b'n' as u16,
+                b'c' as u16,
+                b'\\' as u16,
+            ];
             let verbatim_prefix: [u16; 4] = [b'\\' as u16, b'\\' as u16, b'?' as u16, b'\\' as u16];
-            let slice = if wide.starts_with(&verbatim_prefix) {
-                &wide[4..]
+            let unc_prefix: [u16; 2] = [b'\\' as u16, b'\\' as u16];
+
+            let (is_unc, slice) = if wide.len() >= 8
+                && wide[..8]
+                    .iter()
+                    .zip(verbatim_unc.iter().zip(verbatim_unc_lower.iter()))
+                    .all(|(&c, (&u, &l))| c == u || c == l)
+            {
+                (true, &wide[8..])
+            } else if wide.starts_with(&verbatim_prefix) {
+                (false, &wide[4..])
+            } else if wide.starts_with(&unc_prefix) {
+                (true, &wide[2..])
             } else {
-                &wide[..]
+                (false, &wide[..])
             };
-            slice
+
+            let mut out = Vec::new();
+            if is_unc {
+                out.push(vec![b'U' as u16, b'N' as u16, b'C' as u16]);
+            }
+            for seg in slice
                 .split(|&u| u == b'\\' as u16 || u == b'/' as u16)
                 .filter(|seg| !seg.is_empty())
-                .map(|seg| seg.to_vec())
-                .collect()
+            {
+                out.push(seg.to_vec());
+            }
+            out
         }
 
-        let child_comps = strip_verbatim_comps(child);
-        let parent_comps = strip_verbatim_comps(parent);
+        let child_comps = normalize_windows_components(child);
+        let parent_comps = normalize_windows_components(parent);
         if child_comps.len() < parent_comps.len() {
             return false;
         }
@@ -621,5 +656,17 @@ mod tests {
         assert!(ws.output_dir.is_dir());
         // Re-running against an existing work directory must fail closed.
         assert!(JobWorkspace::prepare_replay(&input, &work, &output, &bundle).is_err());
+
+        #[cfg(windows)]
+        {
+            assert!(paths_overlap(
+                Path::new(r"\\server\share\study"),
+                Path::new(r"\\?\UNC\SERVER\Share\study\work")
+            ));
+            assert!(paths_overlap(
+                Path::new(r"C:\replay\É"),
+                Path::new(r"\\?\c:\replay\é\out")
+            ));
+        }
     }
 }

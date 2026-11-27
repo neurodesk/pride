@@ -246,9 +246,15 @@ fn rename_no_replace_same_volume(staged: &Path, destination: &Path) -> Result<()
         if ok != 0 {
             return Ok(());
         }
+        const ERROR_FILE_EXISTS: i32 = 80;
+        const ERROR_ALREADY_EXISTS: i32 = 183;
+
         let err = io::Error::last_os_error();
         if err.kind() == io::ErrorKind::AlreadyExists
-            || matches!(err.raw_os_error(), Some(80 | 183))
+            || matches!(
+                err.raw_os_error(),
+                Some(ERROR_FILE_EXISTS | ERROR_ALREADY_EXISTS)
+            )
         {
             return Err(PrideError::DirectoryNotClean {
                 kind: "output DICOM file",
@@ -469,17 +475,30 @@ mod tests {
         assert!(matches!(err, PrideError::DirectoryNotClean { .. }));
         assert_eq!(fs::read(&dst).unwrap(), b"existing-bytes");
         // Atomic no-replace rename must succeed on a fresh destination and fail closed
-        // without overwriting an existing destination.
+        // without overwriting an existing destination on Windows/Linux, and fail with Unsupported
+        // on platforms lacking atomic no-replace rename.
         let src_rename = temp.path().join("staged_rename.dcm");
         let dst_rename = temp.path().join("out_rename.dcm");
         fs::write(&src_rename, b"new-bytes").unwrap();
         fs::write(&dst_rename, b"other-writer").unwrap();
-        let rename_err = rename_no_replace_same_volume(&src_rename, &dst_rename).unwrap_err();
-        assert!(matches!(rename_err, PrideError::DirectoryNotClean { .. }));
-        assert_eq!(fs::read(&dst_rename).unwrap(), b"other-writer");
-        fs::remove_file(&dst_rename).unwrap();
-        rename_no_replace_same_volume(&src_rename, &dst_rename).unwrap();
-        assert_eq!(fs::read(&dst_rename).unwrap(), b"new-bytes");
-        assert!(!src_rename.exists());
+        #[cfg(any(windows, target_os = "linux"))]
+        {
+            let rename_err = rename_no_replace_same_volume(&src_rename, &dst_rename).unwrap_err();
+            assert!(matches!(rename_err, PrideError::DirectoryNotClean { .. }));
+            assert_eq!(fs::read(&dst_rename).unwrap(), b"other-writer");
+            fs::remove_file(&dst_rename).unwrap();
+            rename_no_replace_same_volume(&src_rename, &dst_rename).unwrap();
+            assert_eq!(fs::read(&dst_rename).unwrap(), b"new-bytes");
+            assert!(!src_rename.exists());
+        }
+        #[cfg(not(any(windows, target_os = "linux")))]
+        {
+            let rename_err = rename_no_replace_same_volume(&src_rename, &dst_rename).unwrap_err();
+            assert!(matches!(
+                rename_err,
+                PrideError::Io { ref source, .. } if source.kind() == io::ErrorKind::Unsupported
+            ));
+            assert_eq!(fs::read(&dst_rename).unwrap(), b"other-writer");
+        }
     }
 }

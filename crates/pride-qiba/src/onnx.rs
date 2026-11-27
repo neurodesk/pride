@@ -275,8 +275,25 @@ pub fn segment_dess_onnx(dess_rss: &SingleVolume, model_bytes: &[u8]) -> Result<
             detail: format!("building runnable ONNX plan: {err}"),
         })?;
 
-    // Reorient to canonical DOSMA sagittal order, bicubic-resize every slice to `(net_h, net_w)`
-    // with reflected borders + source-range clipping, then whiten across the resized 3D volume.
+    // Reorient to canonical DOSMA sagittal order, compute full-volume clipping bounds across all
+    // slices (matching DOSMA's 3D `skimage.transform.resize(..., clip=True)`), bicubic-resize
+    // every slice to `(net_h, net_w)`, then whiten across the resized 3D volume.
+    let (mut vol_min, mut vol_max) = (f64::INFINITY, f64::NEG_INFINITY);
+    for &raw in &dess_rss.data {
+        let vf = if raw.is_finite() { f64::from(raw) } else { 0.0 };
+        if vf < vol_min {
+            vol_min = vf;
+        }
+        if vf > vol_max {
+            vol_max = vf;
+        }
+    }
+    let clip_bounds = if vol_min.is_finite() && vol_max.is_finite() {
+        Some((vol_min, vol_max))
+    } else {
+        None
+    };
+
     let mut resized_slices: Vec<Vec<f32>> = Vec::with_capacity(num_slices);
     for s in 0..num_slices {
         let mut slice_2d = vec![0.0_f32; native_h * native_w];
@@ -290,7 +307,7 @@ pub fn segment_dess_onnx(dess_rss: &SingleVolume, model_bytes: &[u8]) -> Result<
         let resized = if (net_h, net_w) == (native_h, native_w) {
             slice_2d
         } else {
-            resize_bicubic(&slice_2d, native_h, native_w, net_h, net_w)
+            resize_bicubic(&slice_2d, native_h, native_w, net_h, net_w, clip_bounds)
         };
         resized_slices.push(resized);
     }
@@ -346,6 +363,10 @@ pub fn segment_dess_onnx(dess_rss: &SingleVolume, model_bytes: &[u8]) -> Result<
             }
         }
     }
+
+    // Match DOSMA `StanfordQDessBoneUNet2DSagittal.__postprocess_volume__`: keep only the
+    // largest 26-connected 3D component for each cartilage label (`1..=4`).
+    keep_largest_connected_component_per_label(&mut raw_labels);
 
     Ok(raw_labels)
 }
@@ -686,26 +707,43 @@ fn resample_1d_bspline3_mirror(line: &[f64], dst_len: usize) -> Vec<f64> {
 
 /// 2D slice resize matching `skimage.transform.resize(img, (dh, dw), order=3, mode='reflect',
 /// clip=True, preserve_range=True, anti_aliasing=True-when-downsampling)`.
-fn resize_bicubic(src: &[f32], sh: usize, sw: usize, dh: usize, dw: usize) -> Vec<f32> {
+///
+/// When `clip_bounds` is `Some((min, max))`, cubic overshoot is clipped against those full-volume
+/// bounds (matching DOSMA's 3D `skimage.transform.resize` call); otherwise it falls back to the
+/// slice's own finite range.
+fn resize_bicubic(
+    src: &[f32],
+    sh: usize,
+    sw: usize,
+    dh: usize,
+    dw: usize,
+    clip_bounds: Option<(f64, f64)>,
+) -> Vec<f32> {
     let mut dst = vec![0.0_f32; dh * dw];
     if sh == 0 || sw == 0 || dh == 0 || dw == 0 {
         return dst;
     }
-    let (mut src_min, mut src_max) = (f64::INFINITY, f64::NEG_INFINITY);
-    for &v in src {
-        if v.is_finite() {
-            let vf = f64::from(v);
-            if vf < src_min {
-                src_min = vf;
+    let (src_min, src_max) = match clip_bounds {
+        Some((lo, hi)) if lo.is_finite() && hi.is_finite() && lo <= hi => (lo, hi),
+        _ => {
+            let (mut lo, mut hi) = (f64::INFINITY, f64::NEG_INFINITY);
+            for &v in src {
+                if v.is_finite() {
+                    let vf = f64::from(v);
+                    if vf < lo {
+                        lo = vf;
+                    }
+                    if vf > hi {
+                        hi = vf;
+                    }
+                }
             }
-            if vf > src_max {
-                src_max = vf;
+            if !lo.is_finite() || !hi.is_finite() {
+                return dst;
             }
+            (lo, hi)
         }
-    }
-    if !src_min.is_finite() || !src_max.is_finite() {
-        return dst;
-    }
+    };
 
     // Separable 2D resize: first along columns (width sw -> dw), then along rows (height sh -> dh).
     let mut horiz = vec![0.0_f64; sh * dw];
@@ -752,6 +790,82 @@ fn resize_nearest_u16(src: &[u16], sh: usize, sw: usize, dh: usize, dw: usize) -
         }
     }
     dst
+}
+
+/// Retain only the largest 26-connected 3D component for each DOSMA cartilage label (`1..=4`),
+/// zeroing smaller detached islands.
+///
+/// Matches DOSMA `StanfordQDessBoneUNet2DSagittal.__postprocess_volume__` (which calls
+/// `skimage.measure.label` with default `connectivity = mask.ndim = 3`, i.e. 26-connectivity).
+fn keep_largest_connected_component_per_label(labels: &mut Array3<u16>) {
+    let (nx, ny, nz) = labels.dim();
+    let total = nx.saturating_mul(ny).saturating_mul(nz);
+    if total == 0 {
+        return;
+    }
+
+    let flat_index = |x: usize, y: usize, z: usize| -> usize { (x * ny + y) * nz + z };
+    let mut visited = vec![false; total];
+    // Mutually exclusive cartilage labels 1..=4 map to slots 0..4.
+    let mut best: [Vec<[usize; 3]>; 4] = [Vec::new(), Vec::new(), Vec::new(), Vec::new()];
+    let mut stack: Vec<[usize; 3]> = Vec::new();
+
+    for x in 0..nx {
+        for y in 0..ny {
+            for z in 0..nz {
+                let lbl = labels[[x, y, z]];
+                if !(DOSMA_PATELLAR_CARTILAGE..=DOSMA_LATERAL_TIBIAL_CARTILAGE).contains(&lbl) {
+                    continue;
+                }
+                let start_idx = flat_index(x, y, z);
+                if visited[start_idx] {
+                    continue;
+                }
+
+                visited[start_idx] = true;
+                stack.clear();
+                stack.push([x, y, z]);
+                let mut component: Vec<[usize; 3]> = Vec::new();
+
+                while let Some([cx, cy, cz]) = stack.pop() {
+                    component.push([cx, cy, cz]);
+                    let x_lo = cx.saturating_sub(1);
+                    let x_hi = (cx + 1).min(nx - 1);
+                    let y_lo = cy.saturating_sub(1);
+                    let y_hi = (cy + 1).min(ny - 1);
+                    let z_lo = cz.saturating_sub(1);
+                    let z_hi = (cz + 1).min(nz - 1);
+
+                    for nx_i in x_lo..=x_hi {
+                        for ny_i in y_lo..=y_hi {
+                            for nz_i in z_lo..=z_hi {
+                                if nx_i == cx && ny_i == cy && nz_i == cz {
+                                    continue;
+                                }
+                                let nidx = flat_index(nx_i, ny_i, nz_i);
+                                if !visited[nidx] && labels[[nx_i, ny_i, nz_i]] == lbl {
+                                    visited[nidx] = true;
+                                    stack.push([nx_i, ny_i, nz_i]);
+                                }
+                            }
+                        }
+                    }
+                }
+
+                let slot = usize::from(lbl - 1);
+                if component.len() > best[slot].len() {
+                    for [px, py, pz] in best[slot].drain(..) {
+                        labels[[px, py, pz]] = 0;
+                    }
+                    best[slot] = component;
+                } else {
+                    for [px, py, pz] in component {
+                        labels[[px, py, pz]] = 0;
+                    }
+                }
+            }
+        }
+    }
 }
 
 /// Build a tiny valid 6-channel NCHW ONNX protobuf model (`(1, 1, 8, 8) -> (1, 6, 8, 8)`) using an
@@ -1110,7 +1224,7 @@ mod tests {
 
         // Exact upstream skimage.transform.resize([0, 1], (4,), order=3, mode='reflect') golden check:
         // yields [0.15625, 0.15625, 0.84375, 0.84375].
-        let up = resize_bicubic(&[0.0_f32, 1.0_f32], 1, 2, 1, 4);
+        let up = resize_bicubic(&[0.0_f32, 1.0_f32], 1, 2, 1, 4, None);
         let expected = [0.15625_f32, 0.15625, 0.84375, 0.84375];
         for (a, e) in up.iter().zip(expected.iter()) {
             assert!((a - e).abs() < 1e-6, "got {up:?}, expected {expected:?}");
@@ -1121,12 +1235,81 @@ mod tests {
         let checker: Vec<f32> = (0..16)
             .map(|i| if i % 2 == 0 { 0.0 } else { 1.0 })
             .collect();
-        let down = resize_bicubic(&checker, 1, 16, 1, 4);
+        let down = resize_bicubic(&checker, 1, 16, 1, 4, None);
         for &v in &down {
             assert!(
                 (v - 0.5).abs() < 0.15,
                 "expected antialiased downsample near 0.5, got {down:?}"
             );
         }
+    }
+
+    #[test]
+    fn bicubic_resize_clips_to_full_volume_bounds_across_slices() {
+        // Multi-slice golden check matching DOSMA's full-volume `skimage.transform.resize`:
+        // Slice 0 is [1, 2, 2] upsampled 1x3 -> 1x6; Slice 1 is filled with 3.0 so the volume
+        // range is [1.0, 3.0]. The cubic overshoot (2.10546875) must be preserved when clipped
+        // against the full volume [1.0, 3.0], whereas per-slice clipping clamps it to 2.0.
+        let slice0 = [1.0_f32, 2.0_f32, 2.0_f32];
+        let per_slice = resize_bicubic(&slice0, 1, 3, 1, 6, None);
+        let per_slice_max = per_slice.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+        assert!(
+            (per_slice_max - 2.0).abs() < 1e-6,
+            "per-slice clip should cap at 2.0, got {per_slice:?}"
+        );
+
+        let full_vol = resize_bicubic(&slice0, 1, 3, 1, 6, Some((1.0, 3.0)));
+        let full_vol_max = full_vol.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+        assert!(
+            (f64::from(full_vol_max) - 2.105_468_75_f64).abs() < 1e-6,
+            "full-volume clip [1, 3] must preserve cubic overshoot 2.10546875, got {full_vol:?}"
+        );
+    }
+
+    #[test]
+    fn connected_component_filter_keeps_largest_3d_island_per_cartilage_label() {
+        let mut labels = Array3::<u16>::zeros((8, 8, 6));
+
+        // Main femoral cartilage (label 2): 8-voxel 2x2x2 block + 1 diagonally (26-connected)
+        // touching voxel at (3, 3, 3) => 9-voxel single component.
+        for x in 1..=2 {
+            for y in 1..=2 {
+                for z in 1..=2 {
+                    labels[[x, y, z]] = DOSMA_FEMORAL_CARTILAGE;
+                }
+            }
+        }
+        labels[[3, 3, 3]] = DOSMA_FEMORAL_CARTILAGE;
+
+        // Detached smaller femoral cartilage island (2 voxels) far away at (6..=7, 6, 4).
+        labels[[6, 6, 4]] = DOSMA_FEMORAL_CARTILAGE;
+        labels[[7, 6, 4]] = DOSMA_FEMORAL_CARTILAGE;
+
+        // Independent patellar cartilage (label 1): 4-voxel main component + detached 1-voxel speck.
+        for x in 0..4 {
+            labels[[x, 7, 0]] = DOSMA_PATELLAR_CARTILAGE;
+        }
+        labels[[7, 0, 5]] = DOSMA_PATELLAR_CARTILAGE;
+
+        keep_largest_connected_component_per_label(&mut labels);
+
+        // Main 9-voxel femoral component (including 26-connected diagonal neighbor) survives.
+        for x in 1..=2 {
+            for y in 1..=2 {
+                for z in 1..=2 {
+                    assert_eq!(labels[[x, y, z]], DOSMA_FEMORAL_CARTILAGE);
+                }
+            }
+        }
+        assert_eq!(labels[[3, 3, 3]], DOSMA_FEMORAL_CARTILAGE);
+        // Detached femoral island is pruned to 0.
+        assert_eq!(labels[[6, 6, 4]], 0);
+        assert_eq!(labels[[7, 6, 4]], 0);
+
+        // Main 4-voxel patellar component survives; detached 1-voxel speck is pruned.
+        for x in 0..4 {
+            assert_eq!(labels[[x, 7, 0]], DOSMA_PATELLAR_CARTILAGE);
+        }
+        assert_eq!(labels[[7, 0, 5]], 0);
     }
 }
