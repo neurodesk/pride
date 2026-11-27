@@ -97,6 +97,13 @@ const STALE_STANDARD_TAGS: &[Tag] = &[
     tags::LOSSY_IMAGE_COMPRESSION_RATIO,
     tags::LOSSY_IMAGE_COMPRESSION_METHOD,
     tags::NUMBER_OF_FRAMES,
+    tags::SHARED_FUNCTIONAL_GROUPS_SEQUENCE,
+    tags::PER_FRAME_FUNCTIONAL_GROUPS_SEQUENCE,
+    Tag(0x0008, 0x9205), // PixelPresentation (Enhanced MR only)
+    Tag(0x0008, 0x9206), // VolumetricProperties (Enhanced MR only)
+    Tag(0x0008, 0x9207), // VolumeBasedCalculationTechnique (Enhanced MR only)
+    Tag(0x0008, 0x9208), // ComplexImageComponent (Enhanced MR only)
+    Tag(0x0008, 0x9209), // AcquisitionContrast (Enhanced MR only)
     tags::EXTENDED_OFFSET_TABLE,
     tags::EXTENDED_OFFSET_TABLE_LENGTHS,
     tags::ENCAPSULATED_PIXEL_DATA_VALUE_TOTAL_LENGTH,
@@ -1436,23 +1443,36 @@ pub fn write_burned_in_classic_report(
     Ok(out_path)
 }
 
-/// Ensure mandatory Classic MR Image Module Type 1/2 attributes and Type 2 `SliceThickness` are
-/// present on a derived Classic MR dataset without clobbering existing valid source values.
+/// Ensure mandatory Classic MR Image Module Type 1/2/2C attributes and Type 2 `SliceThickness` are
+/// present on a derived Classic MR dataset without clobbering existing valid source values or
+/// fabricating unknown acquisition parameters.
 fn ensure_classic_mr_required_tags(object: &mut InMemDicomObject) {
     if read_trimmed_str(object, tags::MODALITY).is_none() {
         put_str(object, tags::MODALITY, VR::CS, "MR");
     }
-    if read_trimmed_str(object, tags::SCANNING_SEQUENCE).is_none() {
-        put_str(object, tags::SCANNING_SEQUENCE, VR::CS, "RM");
-    }
-    if read_trimmed_str(object, tags::SEQUENCE_VARIANT).is_none() {
+    let scanning_seq = read_trimmed_str(object, tags::SCANNING_SEQUENCE)
+        .filter(|s| is_valid_scanning_sequence(s))
+        .unwrap_or_else(|| {
+            put_str(object, tags::SCANNING_SEQUENCE, VR::CS, "RM");
+            "RM".to_string()
+        });
+    if read_trimmed_str(object, tags::SEQUENCE_VARIANT)
+        .filter(|s| is_valid_sequence_variant(s))
+        .is_none()
+    {
         put_str(object, tags::SEQUENCE_VARIANT, VR::CS, "NONE");
     }
     if object.element(tags::SCAN_OPTIONS).is_err() {
         put_str(object, tags::SCAN_OPTIONS, VR::CS, "");
     }
-    if read_trimmed_str(object, tags::MR_ACQUISITION_TYPE).is_none() {
-        put_str(object, tags::MR_ACQUISITION_TYPE, VR::CS, "3D");
+    // MRAcquisitionType (0018,0023) is Type 2: preserve valid source values ("2D"/"3D"),
+    // otherwise emit empty Type 2 rather than fabricating an acquisition dimensionality.
+    match read_trimmed_str(object, tags::MR_ACQUISITION_TYPE).as_deref() {
+        Some("2D" | "3D") => {}
+        _ => put_str(object, tags::MR_ACQUISITION_TYPE, VR::CS, ""),
+    }
+    if object.element(tags::ECHO_TIME).is_err() {
+        put_str(object, tags::ECHO_TIME, VR::DS, "");
     }
     if object.element(tags::ECHO_TRAIN_LENGTH).is_err() {
         put_str(object, tags::ECHO_TRAIN_LENGTH, VR::IS, "");
@@ -1460,9 +1480,56 @@ fn ensure_classic_mr_required_tags(object: &mut InMemDicomObject) {
     if object.element(tags::REPETITION_TIME).is_err() {
         put_str(object, tags::REPETITION_TIME, VR::DS, "");
     }
+    if scanning_sequence_contains(&scanning_seq, "IR")
+        && object.element(tags::INVERSION_TIME).is_err()
+    {
+        put_str(object, tags::INVERSION_TIME, VR::DS, "");
+    }
+    if let Some(opts) = read_trimmed_str(object, tags::SCAN_OPTIONS) {
+        if scan_options_requires_trigger_time(&opts) && object.element(tags::TRIGGER_TIME).is_err()
+        {
+            put_str(object, tags::TRIGGER_TIME, VR::DS, "");
+        }
+    }
     if object.element(tags::SLICE_THICKNESS).is_err() {
         put_str(object, tags::SLICE_THICKNESS, VR::DS, "");
     }
+}
+
+fn is_valid_scanning_sequence(raw: &str) -> bool {
+    let mut count = 0usize;
+    for part in raw.split('\\') {
+        let trimmed = part.trim();
+        if !matches!(trimmed, "SE" | "IR" | "GR" | "EP" | "RM") {
+            return false;
+        }
+        count += 1;
+    }
+    count > 0
+}
+
+fn scanning_sequence_contains(raw: &str, token: &str) -> bool {
+    raw.split('\\').any(|part| part.trim() == token)
+}
+
+fn is_valid_sequence_variant(raw: &str) -> bool {
+    let mut count = 0usize;
+    for part in raw.split('\\') {
+        let trimmed = part.trim();
+        if !matches!(
+            trimmed,
+            "SK" | "MTC" | "SS" | "TRSS" | "SP" | "MP" | "OSP" | "NONE"
+        ) {
+            return false;
+        }
+        count += 1;
+    }
+    count > 0
+}
+
+fn scan_options_requires_trigger_time(raw: &str) -> bool {
+    raw.split('\\')
+        .any(|part| matches!(part.trim(), "CG" | "PG"))
 }
 
 /// Strict Part 10 File Meta Information reader requiring the 128-byte preamble followed by `"DICM"`
@@ -1690,6 +1757,33 @@ pub fn validate_derived_classic_mr_files(
                 });
             }
         }
+        let scanning_seq = read_trimmed_str(inner, tags::SCANNING_SEQUENCE).unwrap_or_default();
+        if !is_valid_scanning_sequence(&scanning_seq) {
+            return Err(DicomError::InvalidAttribute {
+                path: path.clone(),
+                attribute: "ScanningSequence",
+                detail: format!(
+                    "invalid DICOM PS3.3 C.8.3 ScanningSequence value '{scanning_seq}'"
+                ),
+            });
+        }
+        let seq_variant = read_trimmed_str(inner, tags::SEQUENCE_VARIANT).unwrap_or_default();
+        if !is_valid_sequence_variant(&seq_variant) {
+            return Err(DicomError::InvalidAttribute {
+                path: path.clone(),
+                attribute: "SequenceVariant",
+                detail: format!("invalid DICOM PS3.3 C.8.3 SequenceVariant value '{seq_variant}'"),
+            });
+        }
+        if let Some(acq_type) = read_trimmed_str(inner, tags::MR_ACQUISITION_TYPE) {
+            if !matches!(acq_type.as_str(), "2D" | "3D") {
+                return Err(DicomError::InvalidAttribute {
+                    path: path.clone(),
+                    attribute: "MRAcquisitionType",
+                    detail: format!("invalid MRAcquisitionType '{acq_type}' (expected 2D or 3D)"),
+                });
+            }
+        }
 
         let ipp = read_fixed_floats::<3>(inner, tags::IMAGE_POSITION_PATIENT).ok_or_else(|| {
             DicomError::InvalidAttribute {
@@ -1743,8 +1837,8 @@ pub fn validate_derived_classic_mr_files(
         for (tag, attr_name) in [
             (tags::SCAN_OPTIONS, "ScanOptions"),
             (tags::MR_ACQUISITION_TYPE, "MRAcquisitionType"),
+            (tags::ECHO_TIME, "EchoTime"),
             (tags::ECHO_TRAIN_LENGTH, "EchoTrainLength"),
-            (tags::REPETITION_TIME, "RepetitionTime"),
             (tags::SLICE_THICKNESS, "SliceThickness"),
         ] {
             if inner.element(tag).is_err() {
@@ -1752,6 +1846,41 @@ pub fn validate_derived_classic_mr_files(
                     path: path.clone(),
                     attribute: attr_name,
                     detail: "missing mandatory Type 2 Classic MR attribute".to_string(),
+                });
+            }
+        }
+        // Type 2C conditions per DICOM PS3.3 Table C.8-4:
+        // - RepetitionTime required if ScanningSequence is not EP and SequenceVariant is not SK.
+        let is_ep_only = scanning_seq.split('\\').all(|p| p.trim() == "EP");
+        let is_sk = seq_variant.split('\\').any(|p| p.trim() == "SK");
+        if !is_ep_only && !is_sk && inner.element(tags::REPETITION_TIME).is_err() {
+            return Err(DicomError::InvalidAttribute {
+                path: path.clone(),
+                attribute: "RepetitionTime",
+                detail: "missing conditional Type 2C RepetitionTime".to_string(),
+            });
+        }
+        // - InversionTime required if ScanningSequence contains IR.
+        if scanning_sequence_contains(&scanning_seq, "IR")
+            && inner.element(tags::INVERSION_TIME).is_err()
+        {
+            return Err(DicomError::InvalidAttribute {
+                path: path.clone(),
+                attribute: "InversionTime",
+                detail: "missing conditional Type 2C InversionTime for IR ScanningSequence"
+                    .to_string(),
+            });
+        }
+        // - TriggerTime required if ScanOptions contains cardiac/peripheral gating (CG or PG).
+        if let Some(scan_opts) = read_trimmed_str(inner, tags::SCAN_OPTIONS) {
+            if scan_options_requires_trigger_time(&scan_opts)
+                && inner.element(tags::TRIGGER_TIME).is_err()
+            {
+                return Err(DicomError::InvalidAttribute {
+                    path: path.clone(),
+                    attribute: "TriggerTime",
+                    detail: "missing conditional Type 2C TriggerTime for gated ScanOptions"
+                        .to_string(),
                 });
             }
         }
@@ -4481,5 +4610,131 @@ mod tests {
                 PHILIPS_IMAGING_SLICE_ORIENTATION
             ))
             .is_err());
+    }
+
+    #[test]
+    fn writer_strips_enhanced_920x_tags_does_not_fabricate_3d_and_validator_enforces_mr_iod() {
+        let dir = tempfile::tempdir().unwrap();
+        let src_path = dir.path().join("src_with_920x.dcm");
+        let out_dir = dir.path().join("derived");
+        fs::create_dir_all(&out_dir).unwrap();
+
+        let study_uid = "2.25.77001";
+        let mut src = InMemDicomObject::new_empty();
+        put_str(
+            &mut src,
+            tags::SOP_CLASS_UID,
+            VR::UI,
+            CLASSIC_MR_IMAGE_STORAGE,
+        );
+        put_str(&mut src, tags::SOP_INSTANCE_UID, VR::UI, "2.25.77001.1");
+        put_str(&mut src, tags::STUDY_INSTANCE_UID, VR::UI, study_uid);
+        put_str(&mut src, tags::SERIES_INSTANCE_UID, VR::UI, "2.25.77001.2");
+        put_str(
+            &mut src,
+            tags::FRAME_OF_REFERENCE_UID,
+            VR::UI,
+            "2.25.77001.3",
+        );
+        put_str(&mut src, tags::PATIENT_ID, VR::LO, "PAT-920X");
+        put_str(
+            &mut src,
+            tags::IMAGE_ORIENTATION_PATIENT,
+            VR::DS,
+            "1\\0\\0\\0\\1\\0",
+        );
+        put_str(&mut src, tags::IMAGE_POSITION_PATIENT, VR::DS, "0\\0\\0");
+        put_str(&mut src, tags::PIXEL_SPACING, VR::DS, "1\\1");
+        put_str(&mut src, tags::SLICE_THICKNESS, VR::DS, "2");
+        // Philips Classic MR source carrying Enhanced-MR image type attributes (0008,9208/9209):
+        put_str(&mut src, Tag(0x0008, 0x9208), VR::CS, "MAGNITUDE");
+        put_str(&mut src, Tag(0x0008, 0x9209), VR::CS, "T1");
+        src.put_element(DataElement::new(
+            tags::ROWS,
+            VR::US,
+            PrimitiveValue::from(2_u16),
+        ));
+        src.put_element(DataElement::new(
+            tags::COLUMNS,
+            VR::US,
+            PrimitiveValue::from(2_u16),
+        ));
+        src.put_element(DataElement::new(
+            tags::BITS_ALLOCATED,
+            VR::US,
+            PrimitiveValue::from(16_u16),
+        ));
+        src.put_element(DataElement::new(
+            tags::BITS_STORED,
+            VR::US,
+            PrimitiveValue::from(16_u16),
+        ));
+        src.put_element(DataElement::new(
+            tags::HIGH_BIT,
+            VR::US,
+            PrimitiveValue::from(15_u16),
+        ));
+        src.put_element(DataElement::new(
+            tags::PIXEL_REPRESENTATION,
+            VR::US,
+            PrimitiveValue::from(0_u16),
+        ));
+        src.put_element(DataElement::new(
+            tags::SAMPLES_PER_PIXEL,
+            VR::US,
+            PrimitiveValue::from(1_u16),
+        ));
+        put_str(
+            &mut src,
+            tags::PHOTOMETRIC_INTERPRETATION,
+            VR::CS,
+            "MONOCHROME2",
+        );
+        src.put_element(DataElement::new(
+            tags::PIXEL_DATA,
+            VR::OW,
+            PrimitiveValue::U16(vec![10, 20, 30, 40].into()),
+        ));
+        src.with_meta(
+            FileMetaTableBuilder::new()
+                .transfer_syntax(uids::EXPLICIT_VR_LITTLE_ENDIAN)
+                .media_storage_sop_class_uid(CLASSIC_MR_IMAGE_STORAGE)
+                .media_storage_sop_instance_uid("2.25.77001.1"),
+        )
+        .unwrap()
+        .write_to_file(&src_path)
+        .unwrap();
+
+        let arr = ndarray::Array3::<f32>::from_elem((2, 2, 1), 3.0);
+        let mode = DerivedOutputMode::LabelMap {
+            series_description: "Test Labels".to_string(),
+            image_type: "DERIVED\\PRIMARY\\OTHER\\SEGMENTATION".to_string(),
+            derivation_description: "Test".to_string(),
+        };
+        let written =
+            write_cell_exact_classic_series(&arr, &[src_path], &out_dir, 1, &mode).unwrap();
+        assert_eq!(written.len(), 1);
+        validate_derived_classic_mr_files(&written, study_uid).unwrap();
+
+        let derived = open_file(&written[0]).unwrap();
+        assert!(derived.element(Tag(0x0008, 0x9208)).is_err());
+        assert!(derived.element(Tag(0x0008, 0x9209)).is_err());
+        // MRAcquisitionType must be present as empty Type 2 (never fabricated as "3D").
+        assert!(derived.element(tags::MR_ACQUISITION_TYPE).is_ok());
+        assert_eq!(read_trimmed_str(&derived, tags::MR_ACQUISITION_TYPE), None);
+
+        // Removing mandatory Type 2 EchoTime must fail validation.
+        let mut no_echo = derived.clone();
+        no_echo.remove_element(tags::ECHO_TIME);
+        let no_echo_path = dir.path().join("no_echo.dcm");
+        no_echo.write_to_file(&no_echo_path).unwrap();
+        assert!(validate_derived_classic_mr_files(&[no_echo_path], study_uid).is_err());
+
+        // Invalid ScanningSequence value must fail validation.
+        let mut bad_seq = derived.clone();
+        put_str(&mut bad_seq, tags::SCANNING_SEQUENCE, VR::CS, "INVALID_SEQ");
+        let bad_seq_path = dir.path().join("bad_seq.dcm");
+        bad_seq.write_to_file(&bad_seq_path).unwrap();
+        assert!(validate_derived_classic_mr_files(&[bad_seq_path], study_uid).is_err());
     }
 }

@@ -428,6 +428,7 @@ mod tests {
                 protocol_name: None,
                 image_type: None,
                 image_laterality: None,
+                series_laterality: None,
                 rows: Some(spec.rows),
                 columns: Some(spec.cols),
                 position_lps: Some([

@@ -200,13 +200,41 @@ fn expose_staged_file(staged: &Path, destination: &Path) -> Result<()> {
                 path: destination.to_path_buf(),
             })
         }
-        Err(err) if is_hardlink_unsupported(&err) => copy_exclusive_verified(staged, destination),
+        Err(err) if is_hardlink_unsupported(&err) => {
+            rename_no_replace_same_volume(staged, destination)
+        }
         Err(source) => Err(PrideError::Io {
             action: "atomically linking staged DICOM into PRIDE output",
             path: destination.to_path_buf(),
             source,
         }),
     }
+}
+
+/// Atomically expose an already-completed, size-verified staged file on filesystems that do not
+/// support hard links (e.g. FAT32/exFAT/SMB) via a same-volume rename so PRIDE never observes a
+/// partially written destination file.
+fn rename_no_replace_same_volume(staged: &Path, destination: &Path) -> Result<()> {
+    if fs::symlink_metadata(destination).is_ok() {
+        return Err(PrideError::DirectoryNotClean {
+            kind: "output DICOM file",
+            path: destination.to_path_buf(),
+        });
+    }
+    fs::rename(staged, destination).map_err(|err| {
+        if err.kind() == io::ErrorKind::AlreadyExists {
+            PrideError::DirectoryNotClean {
+                kind: "output DICOM file",
+                path: destination.to_path_buf(),
+            }
+        } else {
+            PrideError::Io {
+                action: "atomically renaming staged DICOM into PRIDE output",
+                path: destination.to_path_buf(),
+                source: err,
+            }
+        }
+    })
 }
 
 fn copy_exclusive_verified(source: &Path, destination: &Path) -> Result<()> {

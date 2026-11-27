@@ -109,7 +109,7 @@ Select the required input series in the PRIDE browser and launch the correspondi
 - **Options (`app.toml` / PRIDE `<CommandArguments>`):**
   - `seg_model=goyal_sagittal`
   - `registration=for-identity` (requires matching `FrameOfReferenceUID` between DESS and MAPSS)
-  - `laterality=auto` (default, non-XML option; resolves consistently across all selected series from DICOM `ImageLaterality`/`Laterality` or series description and refuses to guess or mix contradictory left/right knees; override with `laterality=left` or `laterality=right` when DICOM laterality is absent)
+  - `laterality=auto` (default; validates consistency across all selected series using both `ImageLaterality (0020,0062)` and `Laterality (0020,0060)` plus unambiguous description hints, rejecting bilateral `B`, unpaired `U`, or contradictory left/right knees; override with `laterality=left` or `laterality=right` to assert an explicit side)
 - **Outputs (all projected onto the MAPSS grid at fixed series indices):**
   - `S01_IM_*.dcm`: `QIBA MSK Cartilage Labels` (DOSMA 4-class knee cartilage labels via pure-Rust `tract-onnx`: `1=Patellar Cartilage`, `2=Femoral Cartilage`, `3=Medial Tibial Cartilage`, `4=Lateral Tibial Cartilage`)
   - `S02_IM_*.dcm`: `MAPSS T1rho (ms)` (fixed slope `0.01 ms/step`, UCUM `ms`, `SV=0` invalid)

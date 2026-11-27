@@ -1,0 +1,14 @@
+Microsoft Visual C++ Redistributable Runtime DLLs (14.44.35211.0)
+
+These 8 unmodified x64 redistributable runtime DLLs were extracted from the
+official Microsoft-signed Visual C++ Redistributable installer:
+  Version: 14.44.35211.0
+  Source:  https://download.visualstudio.microsoft.com/download/pr/73aabf2e-9532-4f68-99f7-3247081a619c/CC0FF0EB1DC3F5188AE6300FAEF32BF5BEEBA4BDD6E8E445A9184072096B713B/VC_redist.x64.exe
+  SHA-256: CC0FF0EB1DC3F5188AE6300FAEF32BF5BEEBA4BDD6E8E445A9184072096B713B
+
+Deployed app-locally to satisfy ONNX Runtime (MSVC 14.40+ ABI) on offline
+Philips PRIDE scanner hosts without modifying system DLLs.
+
+Redistributed strictly in accordance with the Microsoft Visual Studio 2022
+Redistributable Code license terms:
+  https://learn.microsoft.com/visualstudio/releases/2022/redistribution

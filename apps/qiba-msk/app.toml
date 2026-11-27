@@ -61,8 +61,8 @@ description = "DESS-to-MAPSS alignment mode (QIBA MSK §3.7 aligns to first T1rh
 name = "laterality"
 default = "auto"
 allowed_values = ["auto", "left", "right"]
-expose_in_xml = false
-description = "Knee laterality (auto reads DICOM ImageLaterality/Laterality or SeriesDescription; left/right overrides when absent)"
+expose_in_xml = true
+description = "Knee laterality validation (auto checks DICOM ImageLaterality/Laterality consistency; left/right enforces explicit knee side)"
 
 [[outputs]]
 id = "cartilage_labels"

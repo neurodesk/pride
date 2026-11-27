@@ -76,6 +76,9 @@ enum Command {
         /// Skip available RAM budget check (intended ONLY for constrained CI containers, never production PRIDE runs).
         #[arg(long, default_value_t = false)]
         skip_ram_check: bool,
+        /// Allow missing PACKAGE-MANIFEST.txt (intended ONLY for local development against unbundled source checkouts; ignored when synthseg/app is present and never available in `run`).
+        #[arg(long, default_value_t = false)]
+        allow_missing_package_manifest: bool,
     },
 
     /// Validate an exported DICOM directory for single-patient, single-study, and Enhanced MR
@@ -147,6 +150,9 @@ enum Command {
         /// Skip available RAM budget check (for constrained test environments).
         #[arg(long, default_value_t = false)]
         skip_ram_check: bool,
+        /// Allow missing PACKAGE-MANIFEST.txt (intended ONLY for local development against unbundled source checkouts; ignored when synthseg/app is present).
+        #[arg(long, default_value_t = false)]
+        allow_missing_package_manifest: bool,
         /// Optional key=value command arguments matching app.toml options.
         #[arg(trailing_var_arg = true)]
         options: Vec<String>,
@@ -193,10 +199,17 @@ fn main() -> Result<()> {
             bundle_dir,
             log,
             skip_ram_check,
+            allow_missing_package_manifest,
         } => {
             let loaded = AppManifest::load(&manifest)?;
             let root = resolve_bundle_dir(&manifest, bundle_dir.as_deref());
-            run_self_check(&loaded, &root, log.as_deref(), skip_ram_check)?;
+            run_self_check(
+                &loaded,
+                &root,
+                log.as_deref(),
+                skip_ram_check,
+                !allow_missing_package_manifest,
+            )?;
             println!("Self-check passed for {} {}", loaded.id, loaded.version);
         }
         Command::CheckSource {
@@ -301,7 +314,7 @@ fn main() -> Result<()> {
             let workspace =
                 JobWorkspace::prepare(&env, &invocation.guid, &loaded.pride.work_dir_name)?;
             let self_check_log = workspace.work_dir.join("self-check.log");
-            run_self_check(&loaded, &bundle_dir, Some(&self_check_log), false)?;
+            run_self_check(&loaded, &bundle_dir, Some(&self_check_log), false, true)?;
 
             let export_log = workspace.work_dir.join("pride-export.log");
             run_captured(
@@ -350,6 +363,7 @@ fn main() -> Result<()> {
             work_dir,
             series_uids,
             skip_ram_check,
+            allow_missing_package_manifest,
             options,
         } => {
             let loaded = AppManifest::load(&manifest)?;
@@ -363,6 +377,16 @@ fn main() -> Result<()> {
             let resolved_bundle = resolve_bundle_dir(&manifest, bundle_dir.as_deref());
             let canon_bundle_dir = AppManifest::validate_bundle_root(&resolved_bundle)
                 .with_context(|| format!("validating bundle root {}", resolved_bundle.display()))?;
+
+            // Run preflight self-check BEFORE creating work/output directories so a failed
+            // self-check never leaves a stale `.work` directory blocking the next attempt.
+            run_self_check(
+                &loaded,
+                &canon_bundle_dir,
+                None,
+                skip_ram_check,
+                !allow_missing_package_manifest,
+            )?;
 
             let resolved_work_dir = match work_dir {
                 Some(path) => path,
@@ -378,15 +402,9 @@ fn main() -> Result<()> {
                 &output_dir,
                 &canon_bundle_dir,
             )?;
-            let self_check_log = workspace.work_dir.join("self-check.log");
-            run_self_check(
-                &loaded,
-                &canon_bundle_dir,
-                Some(&self_check_log),
-                skip_ram_check,
-            )?;
 
             let (initial_catalog, _) = probe_directory(&workspace.input_dir, false)?;
+            reject_unreadable_or_malformed(&workspace.input_dir, &initial_catalog)?;
             let raw_series_uids = match series_uids {
                 Some(raw) => raw,
                 None => {
@@ -441,12 +459,35 @@ fn main() -> Result<()> {
     Ok(())
 }
 
+fn reject_unreadable_or_malformed(dir: &Path, catalog: &DicomCatalog) -> Result<()> {
+    if !catalog.unreadable_files.is_empty() {
+        bail!(
+            "directory {} contains {} unreadable file(s) (first: {})",
+            dir.display(),
+            catalog.unreadable_files.len(),
+            catalog.unreadable_files[0].display()
+        );
+    }
+    if !catalog.malformed_mr_files.is_empty() {
+        let (path, reason) = &catalog.malformed_mr_files[0];
+        bail!(
+            "directory {} contains {} malformed MR file(s) (first: {}: {})",
+            dir.display(),
+            catalog.malformed_mr_files.len(),
+            path.display(),
+            reason
+        );
+    }
+    Ok(())
+}
+
 fn materialize_replay_input_if_subset(
     input_dir: &Path,
     work_dir: &Path,
     initial_catalog: &DicomCatalog,
     invocation: &JobInvocation,
 ) -> Result<PathBuf> {
+    reject_unreadable_or_malformed(input_dir, initial_catalog)?;
     let requested_set: BTreeSet<&str> = invocation.series_uids.iter().map(String::as_str).collect();
     let needs_subset_materialization = initial_catalog
         .series
@@ -559,6 +600,7 @@ fn run_self_check(
     bundle_dir: &Path,
     log_path: Option<&Path>,
     skip_ram_check: bool,
+    require_package_manifest: bool,
 ) -> Result<()> {
     // Always validate bundle_dir itself (not a symlink, existing directory), even for manifests
     // with no external assets or self-check commands such as `probe`.
@@ -568,7 +610,7 @@ fn run_self_check(
         check_available_memory(manifest.self_check.min_free_ram_mib)?;
     }
 
-    verify_package_manifest(manifest, &canon_bundle_dir)?;
+    verify_package_manifest(manifest, &canon_bundle_dir, require_package_manifest)?;
 
     for asset in &manifest.assets {
         let (asset_path, mut asset_file) = manifest
@@ -581,7 +623,10 @@ fn run_self_check(
                 asset_path.display()
             );
         };
-        if asset.relative_path.ends_with(".onnx") {
+        let is_onnx = Path::new(&asset.relative_path)
+            .extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("onnx"));
+        if is_onnx {
             let mut model_bytes = Vec::new();
             asset_file
                 .read_to_end(&mut model_bytes)
@@ -1151,7 +1196,11 @@ fn check_available_memory(min_free_ram_mib: u64) -> Result<()> {
 /// Verify the package-local `PACKAGE-MANIFEST.txt` covering every deployed file in
 /// `canon_bundle_dir` (including nested runtime trees such as `synthseg/` DLLs, `.node` bindings,
 /// `.onnx` weights, and app-local VC++ DLLs).
-fn verify_package_manifest(manifest: &AppManifest, canon_bundle_dir: &Path) -> Result<()> {
+fn verify_package_manifest(
+    manifest: &AppManifest,
+    canon_bundle_dir: &Path,
+    require_package_manifest: bool,
+) -> Result<()> {
     let manifest_path = canon_bundle_dir.join(PACKAGE_MANIFEST_FILENAME);
     let manifest_exists = match fs::symlink_metadata(&manifest_path) {
         Ok(meta) => {
@@ -1172,9 +1221,9 @@ fn verify_package_manifest(manifest: &AppManifest, canon_bundle_dir: &Path) -> R
     };
 
     if !manifest_exists {
-        if canon_bundle_dir.join("synthseg").join("app").is_dir() {
+        if require_package_manifest || canon_bundle_dir.join("synthseg").join("app").is_dir() {
             bail!(
-                "deployed SynthSeg runtime tree at {} requires {PACKAGE_MANIFEST_FILENAME} for \
+                "deployed bundle at {} requires {PACKAGE_MANIFEST_FILENAME} for full-tree \
                  runtime integrity verification",
                 canon_bundle_dir.display()
             );
@@ -1336,11 +1385,12 @@ mod tests {
             "/../../apps/probe/app.toml"
         )))
         .unwrap();
-        assert!(run_self_check(&manifest, &real_dir, None, false).is_ok());
-        assert!(run_self_check(&manifest, &link_dir, None, false).is_err());
+        assert!(run_self_check(&manifest, &real_dir, None, false, false).is_ok());
+        assert!(run_self_check(&manifest, &real_dir, None, false, true).is_err());
+        assert!(run_self_check(&manifest, &link_dir, None, false, false).is_err());
         // Trailing separator must NOT bypass symlink detection on Unix.
         let link_with_slash = PathBuf::from(format!("{}/", link_dir.display()));
-        assert!(run_self_check(&manifest, &link_with_slash, None, false).is_err());
+        assert!(run_self_check(&manifest, &link_with_slash, None, false, false).is_err());
     }
 
     #[cfg(unix)]
@@ -1376,7 +1426,7 @@ mod tests {
         .unwrap();
         let manifest = AppManifest::load(&manifest_path).unwrap();
         let log_path = temp.path().join("sc_bin.log");
-        run_self_check(&manifest, &bundle, Some(&log_path), false).unwrap();
+        run_self_check(&manifest, &bundle, Some(&log_path), false, false).unwrap();
 
         // Executable #!/bin/sh scripts must also succeed through the immutable 0700 staging path.
         let script_path = bundle.join("check.sh");
@@ -1409,7 +1459,7 @@ mod tests {
         .unwrap();
         let script_manifest = AppManifest::load(&manifest_path).unwrap();
         let script_log = temp.path().join("sc_script.log");
-        run_self_check(&script_manifest, &bundle, Some(&script_log), false).unwrap();
+        run_self_check(&script_manifest, &bundle, Some(&script_log), false, false).unwrap();
         let log_body = fs::read_to_string(&script_log).unwrap();
         assert!(log_body.contains("ok"));
         assert!(log_body.contains("700"));
@@ -1493,7 +1543,7 @@ mod tests {
         )
         .unwrap();
         let manifest = AppManifest::load(&manifest_path).unwrap();
-        run_self_check(&manifest, &bundle, None, false).unwrap();
+        run_self_check(&manifest, &bundle, None, false, false).unwrap();
         assert_eq!(fs::read_to_string(&victim).unwrap(), "do-not-truncate");
     }
 
@@ -1629,7 +1679,7 @@ mod tests {
         )
         .unwrap();
         let manifest = AppManifest::load(&manifest_path).unwrap();
-        run_self_check(&manifest, &bundle, None, false).unwrap();
+        run_self_check(&manifest, &bundle, None, false, false).unwrap();
     }
 
     #[test]
@@ -1728,23 +1778,25 @@ mod tests {
 
         let manifest = AppManifest::load(&manifest_path).unwrap();
         // Valid PACKAGE-MANIFEST.txt + valid ONNX model passes self-check.
-        run_self_check(&manifest, &bundle, None, true).unwrap();
+        run_self_check(&manifest, &bundle, None, true, true).unwrap();
 
         // Extra unlisted file in bundle must fail closed.
         let extra = bundle.join("unlisted.dll");
         fs::write(&extra, b"extra").unwrap();
-        assert!(run_self_check(&manifest, &bundle, None, true).is_err());
+        assert!(run_self_check(&manifest, &bundle, None, true, true).is_err());
         fs::remove_file(&extra).unwrap();
 
         // Tampered file listed in PACKAGE-MANIFEST.txt must fail closed.
         fs::write(&model_path, b"corrupted-onnx").unwrap();
-        assert!(run_self_check(&manifest, &bundle, None, true).is_err());
+        assert!(run_self_check(&manifest, &bundle, None, true, true).is_err());
         fs::write(&model_path, &model_bytes).unwrap();
 
-        // Deployed synthseg/app/ without PACKAGE-MANIFEST.txt must fail closed.
+        // Missing PACKAGE-MANIFEST.txt fails when required (deployed Run/SelfCheck default),
+        // and STILL fails even with allow_missing when synthseg/app/ is present.
         fs::remove_file(&pkg_manifest).unwrap();
+        assert!(run_self_check(&manifest, &bundle, None, true, true).is_err());
         fs::create_dir_all(bundle.join("synthseg").join("app")).unwrap();
-        assert!(run_self_check(&manifest, &bundle, None, true).is_err());
+        assert!(run_self_check(&manifest, &bundle, None, true, false).is_err());
     }
 
     #[test]
@@ -1774,6 +1826,7 @@ mod tests {
             protocol_name: None,
             image_type: None,
             image_laterality: None,
+            series_laterality: None,
             rows: Some(2),
             columns: Some(2),
             position_lps: Some([0.0, 0.0, 0.0]),
@@ -1829,5 +1882,17 @@ mod tests {
             .collect();
         assert_eq!(copied.len(), 1);
         assert_eq!(fs::read(&copied[0]).unwrap(), b"dummy-s1");
+
+        // Any malformed or unreadable file in the source directory MUST fail closed before subset
+        // materialization so an incomplete selected series can never silently pass as truncated.
+        let mut malformed_catalog = catalog.clone();
+        malformed_catalog.malformed_mr_files.push((
+            input.join("corrupt.dcm"),
+            "truncated pixel data".to_string(),
+        ));
+        assert!(
+            materialize_replay_input_if_subset(&input, &work, &malformed_catalog, &inv_sub)
+                .is_err()
+        );
     }
 }

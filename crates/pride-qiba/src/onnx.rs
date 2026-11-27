@@ -1,9 +1,15 @@
 //! Pure-Rust CPU ONNX 2D U-Net inference for DOSMA `goyal_sagittal` DESS knee segmentation.
 //!
 //! Runs via `tract-onnx` with zero external DLLs or Visual C++ runtime dependencies.
-//! Reorients volumes into canonical DOSMA sagittal orientation (rows = Superior->Inferior `-Z`,
-//! columns = Anterior->Posterior `+Y`, slices = Right->Left `+X` in DICOM LPS) before slicing
-//! and inverts the exact permutation/flip back onto the native DESS grid.
+//! Reorients volumes into canonical DOSMA sagittal orientation (`SAGITTAL = ("SI", "AP", "LR")`:
+//! rows = Superior->Inferior `-Z`, columns = Anterior->Posterior `+Y`, slices = Left->Right `-X`
+//! in DICOM LPS) before slicing and inverts the exact permutation/flip back onto the native DESS
+//! grid.
+//!
+//! Enforces the DOSMA `StanfordQDessBoneUNet2DSagittal` multi-class output contract (`>= 5`
+//! channels: `0` = background, `1..=4` = patellar/femoral/medial tibial/lateral tibial cartilage,
+//! and any non-cartilage channels `>= 5` such as meniscus/bone are mapped strictly to background
+//! `0` after argmax across all channels).
 
 use std::io::Cursor;
 
@@ -14,13 +20,14 @@ use tract_onnx::tract_hir::infer::Factoid;
 use tract_onnx::tract_hir::internal::DimLike;
 
 use crate::compartments::{
-    KneeLaterality, DOSMA_FEMORAL_CARTILAGE, DOSMA_LATERAL_TIBIAL_CARTILAGE,
-    DOSMA_MEDIAL_TIBIAL_CARTILAGE, DOSMA_PATELLAR_CARTILAGE,
+    DOSMA_FEMORAL_CARTILAGE, DOSMA_LATERAL_TIBIAL_CARTILAGE, DOSMA_MEDIAL_TIBIAL_CARTILAGE,
+    DOSMA_PATELLAR_CARTILAGE,
 };
 use crate::{QibaError, Result};
 
 const WHITEN_EPS: f64 = 1e-8;
-const SIGMOID_THRESHOLD: f32 = 0.5;
+const DOSMA_DEFAULT_NET_SIZE: usize = 512;
+const MIN_DOSMA_MULTICLASS_CHANNELS: usize = 5;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ChannelLayout {
@@ -28,13 +35,14 @@ enum ChannelLayout {
     Nchw,
 }
 
-/// Validate that `model_bytes` is a runnable, f32 2D ONNX segmentation model with a supported
-/// output channel count (`1`, `4`, or `>= 5`) by optimizing the graph and executing a deterministic
-/// 1-slice smoke forward pass during `self-check`.
+/// Validate that `model_bytes` is a runnable, f32 2D multi-class ONNX segmentation model matching
+/// the DOSMA `StanfordQDessBoneUNet2DSagittal` contract (`>= 5` channels, finite outputs,
+/// unambiguous NHWC or NCHW single-channel input) by optimizing the graph and executing a
+/// deterministic 1-slice smoke forward pass during `self-check`.
 ///
 /// # Errors
-/// Returns [`QibaError::Onnx`] if parsing, optimization, dtype, output channel count, or execution
-/// fails.
+/// Returns [`QibaError::Onnx`] if parsing, layout inspection, optimization, dtype, output channel
+/// count, finiteness, or execution fails.
 pub fn validate_onnx_model(model_bytes: &[u8]) -> Result<()> {
     let mut cursor = Cursor::new(model_bytes);
     let mut model = tract_onnx::onnx()
@@ -43,7 +51,7 @@ pub fn validate_onnx_model(model_bytes: &[u8]) -> Result<()> {
             detail: format!("parsing ONNX model: {err}"),
         })?;
     let (layout, fixed_hw) = inspect_input_spec(&model)?;
-    let (h, w) = fixed_hw.unwrap_or((32, 32));
+    let (h, w) = fixed_hw.unwrap_or((DOSMA_DEFAULT_NET_SIZE, DOSMA_DEFAULT_NET_SIZE));
     let input_fact = match layout {
         ChannelLayout::Nhwc => InferenceFact::dt_shape(f32::datum_type(), tvec!(1, h, w, 1)),
         ChannelLayout::Nchw => InferenceFact::dt_shape(f32::datum_type(), tvec!(1, 1, h, w)),
@@ -93,9 +101,9 @@ pub fn validate_onnx_model(model_bytes: &[u8]) -> Result<()> {
     Ok(())
 }
 
-/// Canonical DOSMA sagittal reorientation mapping between canonical `(row=S->I, col=A->P, slice=R->L)`
-/// and native volume axes `(axis0, axis1, axis2)`.
-#[derive(Debug, Clone, Copy)]
+/// Canonical DOSMA sagittal reorientation mapping between canonical
+/// `(row=S->I, col=A->P, slice=L->R)` and native volume axes `(axis0, axis1, axis2)`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct SagittalReorientation {
     /// Native axis index corresponding to canonical `(row, col, slice)`.
     native_axis_for: [usize; 3],
@@ -103,7 +111,7 @@ struct SagittalReorientation {
     flip: [bool; 3],
     /// Native volume shape `(nx, ny, nz)`.
     native_dims: [usize; 3],
-    /// Canonical volume shape `(rows_si, cols_ap, slices_rl)`.
+    /// Canonical volume shape `(rows_si, cols_ap, slices_lr)`.
     canon_dims: [usize; 3],
 }
 
@@ -129,11 +137,11 @@ impl SagittalReorientation {
             *b = [v[0] / len, v[1] / len, v[2] / len];
         }
 
-        // Canonical DOSMA sagittal targets in DICOM LPS:
+        // Canonical DOSMA sagittal targets (`SAGITTAL = ("SI", "AP", "LR")`) in DICOM LPS:
         //   canonical 0 (row):   Superior -> Inferior = (0, 0, -1)
         //   canonical 1 (col):   Anterior -> Posterior = (0, +1, 0)
-        //   canonical 2 (slice): Right -> Left        = (+1, 0, 0)
-        let targets = [[0.0, 0.0, -1.0], [0.0, 1.0, 0.0], [1.0, 0.0, 0.0]];
+        //   canonical 2 (slice): Left -> Right         = (-1, 0, 0)
+        let targets = [[0.0, 0.0, -1.0], [0.0, 1.0, 0.0], [-1.0, 0.0, 0.0]];
 
         // Choose the permutation of native axes maximizing sum of |dot(basis, target)|.
         let perms = [
@@ -196,16 +204,14 @@ impl SagittalReorientation {
     }
 }
 
-/// Segment a 3D DESS (or RSS) volume into DOSMA-native cartilage labels using a verified ONNX
-/// 2D sagittal U-Net model (`model_bytes`).
+/// Segment a 3D DESS (or RSS) volume into DOSMA knee cartilage labels (`1..=4`; non-cartilage
+/// classes `>= 5` such as meniscus and bone are suppressed to background `0`) using a pinned
+/// multi-class ONNX 2D sagittal U-Net model (`model_bytes`).
 ///
 /// # Errors
-/// Returns [`QibaError::Onnx`] if model loading, optimization, or tensor execution fails.
-pub fn segment_dess_onnx(
-    dess_rss: &SingleVolume,
-    model_bytes: &[u8],
-    laterality: KneeLaterality,
-) -> Result<Array3<u16>> {
+/// Returns [`QibaError::Onnx`] or [`QibaError::DimensionMismatch`] if model loading,
+/// optimization, layout validation, finiteness, or tensor execution fails.
+pub fn segment_dess_onnx(dess_rss: &SingleVolume, model_bytes: &[u8]) -> Result<Array3<u16>> {
     let mut cursor = Cursor::new(model_bytes);
     let mut model = tract_onnx::onnx()
         .model_for_read(&mut cursor)
@@ -232,7 +238,7 @@ pub fn segment_dess_onnx(
 
     let reorient = SagittalReorientation::from_geometry(&dess_rss.geometry)?;
     let [native_h, native_w, num_slices] = reorient.canon_dims;
-    let (net_h, net_w) = fixed_hw.unwrap_or((native_h, native_w));
+    let (net_h, net_w) = fixed_hw.unwrap_or((DOSMA_DEFAULT_NET_SIZE, DOSMA_DEFAULT_NET_SIZE));
 
     let input_fact = match layout {
         ChannelLayout::Nhwc => {
@@ -258,10 +264,8 @@ pub fn segment_dess_onnx(
             detail: format!("building runnable ONNX plan: {err}"),
         })?;
 
-    // Match DOSMA `StanfordQDessBoneUNet2DSagittal.__preprocess_volume__`:
-    // 1) reorient to canonical sagittal order,
-    // 2) bicubic-resize every slice to `(net_h, net_w)`,
-    // 3) whiten across the full resized 3D volume (`(v - mean) / (std + 1e-8)`).
+    // Reorient to canonical DOSMA sagittal order, bicubic-resize every slice to `(net_h, net_w)`
+    // with reflected borders + source-range clipping, then whiten across the resized 3D volume.
     let mut resized_slices: Vec<Vec<f32>> = Vec::with_capacity(num_slices);
     for s in 0..num_slices {
         let mut slice_2d = vec![0.0_f32; native_h * native_w];
@@ -282,7 +286,6 @@ pub fn segment_dess_onnx(
     whiten_slices_in_place(&mut resized_slices);
 
     let mut raw_labels = Array3::<u16>::zeros((nx, ny, nz));
-    let mut combined_tibia_flag = false;
 
     for (s, net_in) in resized_slices.into_iter().enumerate() {
         let tensor = match layout {
@@ -316,9 +319,8 @@ pub fn segment_dess_onnx(
                 detail: format!("reading f32 ONNX output tensor: {err}"),
             })?;
 
-        let (pred_net, used_combined_tibia) =
+        let pred_net =
             decode_output_slice(out_view.shape(), out_view.as_slice(), net_h, net_w, layout)?;
-        combined_tibia_flag |= used_combined_tibia;
 
         let pred_native = if (net_h, net_w) == (native_h, native_w) {
             pred_net
@@ -332,10 +334,6 @@ pub fn segment_dess_onnx(
                 raw_labels[[ix, iy, iz]] = pred_native[h * native_w + w];
             }
         }
-    }
-
-    if combined_tibia_flag {
-        split_combined_tibia_lps(&mut raw_labels, &dess_rss.geometry, laterality);
     }
 
     Ok(raw_labels)
@@ -365,15 +363,28 @@ fn inspect_input_spec(model: &InferenceModel) -> Result<(ChannelLayout, Option<(
             ),
         });
     }
-    if dims[3] == Some(1) {
-        let hw = dims[1].zip(dims[2]);
-        Ok((ChannelLayout::Nhwc, hw))
-    } else if dims[1] == Some(1) {
-        let hw = dims[2].zip(dims[3]);
-        Ok((ChannelLayout::Nchw, hw))
-    } else {
-        let hw = dims[1].zip(dims[2]);
-        Ok((ChannelLayout::Nhwc, hw))
+    match (dims[1] == Some(1), dims[3] == Some(1)) {
+        (false, true) => Ok((ChannelLayout::Nhwc, dims[1].zip(dims[2]))),
+        (true, false) => Ok((ChannelLayout::Nchw, dims[2].zip(dims[3]))),
+        _ => Err(QibaError::Onnx {
+            detail: format!(
+                "ambiguous or unsupported 4D ONNX input channel layout {dims:?}; expected \
+                 single-channel NHWC [N,H,W,1] or NCHW [N,1,H,W]"
+            ),
+        }),
+    }
+}
+
+/// Map a winning multi-class channel index under the DOSMA `StanfordQDessBoneUNet2DSagittal`
+/// schema into a cartilage label (`1..=4`), mapping background (`0`) and all non-cartilage tissue
+/// classes (`>= 5`, e.g. meniscus and bone) strictly to `0`.
+fn map_dosma_channel_to_cartilage_label(winning_channel: usize) -> u16 {
+    match winning_channel {
+        1 => DOSMA_PATELLAR_CARTILAGE,
+        2 => DOSMA_FEMORAL_CARTILAGE,
+        3 => DOSMA_MEDIAL_TIBIAL_CARTILAGE,
+        4 => DOSMA_LATERAL_TIBIAL_CARTILAGE,
+        _ => 0,
     }
 }
 
@@ -383,30 +394,52 @@ fn decode_output_slice(
     h: usize,
     w: usize,
     input_layout: ChannelLayout,
-) -> Result<(Vec<u16>, bool)> {
+) -> Result<Vec<u16>> {
     let flat = flat_opt.ok_or_else(|| QibaError::Onnx {
         detail: "ONNX output tensor is not contiguous in memory".to_string(),
     })?;
 
-    let (channels, is_nhwc) = match shape {
-        [1, oh, ow, c] if *oh == h && *ow == w => (*c, true),
-        [1, c, oh, ow] if *oh == h && *ow == w => (*c, false),
-        [1, oh, ow] if *oh == h && *ow == w => (1, input_layout == ChannelLayout::Nhwc),
-        other => {
-            return Err(QibaError::Onnx {
-                detail: format!(
-                    "unexpected ONNX output shape {other:?} for spatial size ({h}, {w})"
-                ),
-            });
-        }
+    // Check input_layout FIRST so square cases where `channels == h == w` are decoded
+    // unambiguously in the model's declared channel layout.
+    let (channels, is_nhwc) = match input_layout {
+        ChannelLayout::Nhwc => match shape {
+            [1, oh, ow, c] if *oh == h && *ow == w => (*c, true),
+            [1, c, oh, ow] if *oh == h && *ow == w => (*c, false),
+            other => {
+                return Err(QibaError::Onnx {
+                    detail: format!(
+                        "unexpected ONNX output shape {other:?} for spatial size ({h}, {w})"
+                    ),
+                });
+            }
+        },
+        ChannelLayout::Nchw => match shape {
+            [1, c, oh, ow] if *oh == h && *ow == w => (*c, false),
+            [1, oh, ow, c] if *oh == h && *ow == w => (*c, true),
+            other => {
+                return Err(QibaError::Onnx {
+                    detail: format!(
+                        "unexpected ONNX output shape {other:?} for spatial size ({h}, {w})"
+                    ),
+                });
+            }
+        },
     };
 
-    if channels == 0 || channels == 2 || channels == 3 {
+    if channels < MIN_DOSMA_MULTICLASS_CHANNELS {
         return Err(QibaError::Onnx {
             detail: format!(
-                "unsupported ONNX segmentation output channel count {channels}; expected 1 \
-                 (binary femoral), 4 (DOSMA fc/tc/pc/men), or >=5 (DOSMA multi-class)"
+                "unsupported ONNX segmentation output channel count {channels}; production DOSMA \
+                 contract requires >= {MIN_DOSMA_MULTICLASS_CHANNELS} multi-class channels \
+                 (0=background, 1=patellar, 2=femoral, 3=medial tibial, 4=lateral tibial, \
+                 >=5 non-cartilage suppressed to 0)"
             ),
+        });
+    }
+
+    if flat.iter().any(|v| !v.is_finite()) {
+        return Err(QibaError::Onnx {
+            detail: "ONNX segmentation output contains non-finite (NaN/Inf) values".to_string(),
         });
     }
 
@@ -416,105 +449,26 @@ fn decode_output_slice(
         } else {
             (ch * h + y) * w + x
         };
-        flat.get(idx).copied().unwrap_or(0.0)
+        flat.get(idx).copied().unwrap_or(f32::NEG_INFINITY)
     };
 
     let mut out = vec![0_u16; h * w];
-    let mut used_combined_tibia = false;
-
-    if channels == 1 {
-        for y in 0..h {
-            for x in 0..w {
-                if get_val(y, x, 0) > SIGMOID_THRESHOLD {
-                    out[y * w + x] = DOSMA_FEMORAL_CARTILAGE;
+    for y in 0..h {
+        for x in 0..w {
+            let mut best_ch = 0usize;
+            let mut best_val = get_val(y, x, 0);
+            for ch in 1..channels {
+                let v = get_val(y, x, ch);
+                if v > best_val {
+                    best_val = v;
+                    best_ch = ch;
                 }
             }
-        }
-    } else if channels == 4 {
-        used_combined_tibia = true;
-        for y in 0..h {
-            for x in 0..w {
-                let fc = get_val(y, x, 0);
-                let tc = get_val(y, x, 1);
-                let pc = get_val(y, x, 2);
-                let mut best_label = 0_u16;
-                let mut best_prob = SIGMOID_THRESHOLD;
-                if pc > best_prob {
-                    best_prob = pc;
-                    best_label = DOSMA_PATELLAR_CARTILAGE;
-                }
-                if fc > best_prob {
-                    best_prob = fc;
-                    best_label = DOSMA_FEMORAL_CARTILAGE;
-                }
-                if tc > best_prob {
-                    best_label = DOSMA_MEDIAL_TIBIAL_CARTILAGE;
-                }
-                out[y * w + x] = best_label;
-            }
-        }
-    } else {
-        for y in 0..h {
-            for x in 0..w {
-                let mut best_ch = 0usize;
-                let mut best_val = f32::NEG_INFINITY;
-                for ch in 0..channels {
-                    let v = get_val(y, x, ch);
-                    if v > best_val {
-                        best_val = v;
-                        best_ch = ch;
-                    }
-                }
-                out[y * w + x] = best_ch as u16;
-            }
+            out[y * w + x] = map_dosma_channel_to_cartilage_label(best_ch);
         }
     }
 
-    Ok((out, used_combined_tibia))
-}
-
-fn split_combined_tibia_lps(
-    labels: &mut Array3<u16>,
-    geom: &StackGeometry,
-    laterality: KneeLaterality,
-) {
-    let (nx, ny, nz) = labels.dim();
-    let mut sum_x = 0.0_f64;
-    let mut count = 0usize;
-    for k in 0..nz {
-        for r in 0..ny {
-            for c in 0..nx {
-                if labels[[c, r, k]] == DOSMA_MEDIAL_TIBIAL_CARTILAGE {
-                    sum_x += geom.continuous_voxel_to_lps(c as f64, r as f64, k as f64)[0];
-                    count += 1;
-                }
-            }
-        }
-    }
-    if count == 0 {
-        return;
-    }
-    let mid_x = sum_x / (count as f64);
-    let medial_is_greater_x = laterality.medial_is_greater_x();
-    for k in 0..nz {
-        for r in 0..ny {
-            for c in 0..nx {
-                if labels[[c, r, k]] == DOSMA_MEDIAL_TIBIAL_CARTILAGE {
-                    let x = geom.continuous_voxel_to_lps(c as f64, r as f64, k as f64)[0];
-                    let is_medial = if medial_is_greater_x {
-                        x >= mid_x
-                    } else {
-                        x <= mid_x
-                    };
-                    labels[[c, r, k]] = if is_medial {
-                        DOSMA_MEDIAL_TIBIAL_CARTILAGE
-                    } else {
-                        DOSMA_LATERAL_TIBIAL_CARTILAGE
-                    };
-                }
-            }
-        }
-    }
+    Ok(out)
 }
 
 fn whiten_slices_in_place(slices: &mut [Vec<f32>]) {
@@ -568,15 +522,51 @@ fn cubic_kernel(t: f64) -> f64 {
     }
 }
 
+/// Reflected border index matching `skimage.transform.resize(..., mode='reflect')`.
+fn reflect_index(mut idx: isize, len: usize) -> usize {
+    if len <= 1 {
+        return 0;
+    }
+    let n = len as isize;
+    while idx < 0 || idx >= n {
+        if idx < 0 {
+            idx = -idx - 1;
+        }
+        if idx >= n {
+            idx = 2 * n - idx - 1;
+        }
+    }
+    idx as usize
+}
+
 fn resize_bicubic(src: &[f32], sh: usize, sw: usize, dh: usize, dw: usize) -> Vec<f32> {
     let mut dst = vec![0.0_f32; dh * dw];
+    if sh == 0 || sw == 0 || dh == 0 || dw == 0 {
+        return dst;
+    }
+    let (mut src_min, mut src_max) = (f64::INFINITY, f64::NEG_INFINITY);
+    for &v in src {
+        if v.is_finite() {
+            let vf = f64::from(v);
+            if vf < src_min {
+                src_min = vf;
+            }
+            if vf > src_max {
+                src_max = vf;
+            }
+        }
+    }
+    if !src_min.is_finite() || !src_max.is_finite() {
+        return dst;
+    }
+
     let sy_scale = (sh as f64) / (dh as f64);
     let sx_scale = (sw as f64) / (dw as f64);
-    let max_y = sh.saturating_sub(1) as isize;
-    let max_x = sw.saturating_sub(1) as isize;
+    let max_y = sh.saturating_sub(1) as f64;
+    let max_x = sw.saturating_sub(1) as f64;
 
     for dy in 0..dh {
-        let fy = (((dy as f64) + 0.5) * sy_scale - 0.5).clamp(0.0, max_y as f64);
+        let fy = (((dy as f64) + 0.5) * sy_scale - 0.5).clamp(0.0, max_y);
         let iy = fy.floor() as isize;
         let wy_arr = [
             cubic_kernel(fy - (iy - 1) as f64),
@@ -585,7 +575,7 @@ fn resize_bicubic(src: &[f32], sh: usize, sw: usize, dh: usize, dw: usize) -> Ve
             cubic_kernel(fy - (iy + 2) as f64),
         ];
         for dx in 0..dw {
-            let fx = (((dx as f64) + 0.5) * sx_scale - 0.5).clamp(0.0, max_x as f64);
+            let fx = (((dx as f64) + 0.5) * sx_scale - 0.5).clamp(0.0, max_x);
             let ix = fx.floor() as isize;
             let wx_arr = [
                 cubic_kernel(fx - (ix - 1) as f64),
@@ -596,16 +586,16 @@ fn resize_bicubic(src: &[f32], sh: usize, sw: usize, dh: usize, dw: usize) -> Ve
             let mut acc = 0.0_f64;
             let mut w_sum = 0.0_f64;
             for (ky, &wy) in wy_arr.iter().enumerate() {
-                let sy = (iy + ky as isize - 1).clamp(0, max_y) as usize;
+                let sy = reflect_index(iy + ky as isize - 1, sh);
                 for (kx, &wx) in wx_arr.iter().enumerate() {
-                    let sx = (ix + kx as isize - 1).clamp(0, max_x) as usize;
+                    let sx = reflect_index(ix + kx as isize - 1, sw);
                     let w = wy * wx;
                     acc += w * f64::from(src[sy * sw + sx]);
                     w_sum += w;
                 }
             }
             dst[dy * dw + dx] = if w_sum.abs() > 1e-12 {
-                (acc / w_sum) as f32
+                (acc / w_sum).clamp(src_min, src_max) as f32
             } else {
                 0.0
             };
@@ -628,8 +618,18 @@ fn resize_nearest_u16(src: &[u16], sh: usize, sw: usize, dh: usize, dw: usize) -
     dst
 }
 
-/// Build a tiny valid ONNX protobuf model (1-channel NHWC `(1, 8, 8, 1)` -> `(1, 8, 8, 1)`
-/// Sigmoid) for offline integration tests without external binary fixtures.
+/// Build a tiny valid 6-channel NCHW ONNX protobuf model (`(1, 1, 8, 8) -> (1, 6, 8, 8)`) using an
+/// asymmetric `3x3` `Conv` (with `pads=[1,1,1,1]`) and 6-channel bias matching the production DOSMA
+/// multi-class contract:
+/// - Channel 0 (background): baseline `0.25`
+/// - Channel 1 (patellar): suppressed (`-10.0`)
+/// - Channel 2 (femoral): positive weight `+1.0` at center + asymmetric `+0.5` right neighbor (wins
+///   on bright interior regions)
+/// - Channel 3 (medial tibial): suppressed (`-10.0`)
+/// - Channel 4 (lateral tibial): suppressed (`-10.0`)
+/// - Channel 5 (non-cartilage meniscus/bone): negative weight `-2.0` on strong negative whitened
+///   signal with bias `-2.0` (wins on very dark/negative voxels and MUST be suppressed to `0` by
+///   the decoder!)
 #[cfg(any(test, feature = "test-helpers"))]
 pub fn build_synthetic_test_onnx_model() -> Vec<u8> {
     fn varint(mut v: u64, out: &mut Vec<u8>) {
@@ -671,17 +671,55 @@ pub fn build_synthetic_test_onnx_model() -> Vec<u8> {
         tag_bytes(2, &type_proto, &mut vi);
         vi
     }
+    fn tensor_f32(name: &str, dims: &[u64], values: &[f32]) -> Vec<u8> {
+        let mut t = Vec::new();
+        for &d in dims {
+            tag_varint(1, d, &mut t);
+        }
+        tag_varint(2, 1, &mut t); // FLOAT = 1
+        tag_bytes(8, name.as_bytes(), &mut t);
+        let mut raw = Vec::with_capacity(values.len() * 4);
+        for &v in values {
+            raw.extend_from_slice(&v.to_le_bytes());
+        }
+        tag_bytes(9, &raw, &mut t);
+        t
+    }
+    fn attr_ints(name: &str, vals: &[u64]) -> Vec<u8> {
+        let mut a = Vec::new();
+        tag_bytes(1, name.as_bytes(), &mut a);
+        for &v in vals {
+            tag_varint(8, v, &mut a); // AttributeProto.ints = 8
+        }
+        tag_varint(20, 7, &mut a); // AttributeType::INTS = 7
+        a
+    }
+
+    // Conv weights shape [6, 1, 3, 3]:
+    let mut weights = vec![0.0_f32; 6 * 9];
+    // Channel 2 (femoral cartilage): asymmetric kernel (center=+1.0, right=+0.5)
+    weights[2 * 9 + 4] = 1.0;
+    weights[2 * 9 + 5] = 0.5;
+    // Channel 5 (non-cartilage meniscus/bone): activates strongly on negative whitened pixels
+    weights[5 * 9 + 4] = -2.0;
+
+    let bias: [f32; 6] = [0.25, -10.0, 0.0, -10.0, -10.0, -2.0];
 
     let mut node = Vec::new();
     tag_bytes(1, b"x", &mut node);
+    tag_bytes(1, b"w", &mut node);
+    tag_bytes(1, b"b", &mut node);
     tag_bytes(2, b"y", &mut node);
-    tag_bytes(4, b"Sigmoid", &mut node);
+    tag_bytes(4, b"Conv", &mut node);
+    tag_bytes(5, &attr_ints("pads", &[1, 1, 1, 1]), &mut node);
 
     let mut graph = Vec::new();
     tag_bytes(1, &node, &mut graph);
-    tag_bytes(2, b"test_seg_unet", &mut graph);
-    tag_bytes(11, &value_info("x", &[1, 8, 8, 1]), &mut graph);
-    tag_bytes(12, &value_info("y", &[1, 8, 8, 1]), &mut graph);
+    tag_bytes(2, b"test_dosma_6ch_conv", &mut graph);
+    tag_bytes(5, &tensor_f32("w", &[6, 1, 3, 3], &weights), &mut graph);
+    tag_bytes(5, &tensor_f32("b", &[6], &bias), &mut graph);
+    tag_bytes(11, &value_info("x", &[1, 1, 8, 8]), &mut graph);
+    tag_bytes(12, &value_info("y", &[1, 6, 8, 8]), &mut graph);
 
     let mut opset = Vec::new();
     tag_bytes(1, b"", &mut opset);
@@ -704,10 +742,16 @@ mod tests {
 
     use super::*;
 
-    fn make_sagittal_geometry(nx: usize, ny: usize, nz: usize) -> StackGeometry {
+    fn make_oriented_geometry(
+        nx: usize,
+        ny: usize,
+        nz: usize,
+        iop: [f64; 6],
+        slice_step: [f64; 3],
+    ) -> StackGeometry {
         let frames: Vec<FrameRecord> = (0..nz)
             .map(|k| FrameRecord {
-                path: PathBuf::from(format!("sag_{k}.dcm")),
+                path: PathBuf::from(format!("f_{k}.dcm")),
                 frame_index: 0,
                 storage_kind: MrStorageKind::ClassicMr,
                 sop_class_uid: CLASSIC_MR_IMAGE_STORAGE.to_string(),
@@ -720,11 +764,15 @@ mod tests {
                 protocol_name: None,
                 image_type: None,
                 image_laterality: Some("L".to_string()),
+                series_laterality: None,
                 rows: Some(ny),
                 columns: Some(nx),
-                position_lps: Some([k as f64, 0.0, 0.0]),
-                // Sagittal: row_dir = +Y (A->P), col_dir = +Z (I->S) => slice normal = +X (R->L)
-                orientation_lps: Some([0.0, 1.0, 0.0, 0.0, 0.0, 1.0]),
+                position_lps: Some([
+                    slice_step[0] * (k as f64),
+                    slice_step[1] * (k as f64),
+                    slice_step[2] * (k as f64),
+                ]),
+                orientation_lps: Some(iop),
                 pixel_spacing_mm: Some([0.5, 0.5]),
                 slice_thickness_mm: Some(1.0),
                 echo_time_ms: Some(5.0),
@@ -748,20 +796,145 @@ mod tests {
     }
 
     #[test]
-    fn loads_and_runs_pure_rust_onnx_segmentation_model_and_splits_tibia_by_laterality() {
+    fn sagittal_reorientation_maps_axial_coronal_sagittal_flipped_and_oblique_and_roundtrips() {
+        let cases: &[(&str, [f64; 6], [f64; 3])] = &[
+            ("axial", [1.0, 0.0, 0.0, 0.0, 1.0, 0.0], [0.0, 0.0, 1.0]),
+            ("coronal", [1.0, 0.0, 0.0, 0.0, 0.0, -1.0], [0.0, 1.0, 0.0]),
+            (
+                "sagittal_lr",
+                [0.0, 1.0, 0.0, 0.0, 0.0, 1.0],
+                [1.0, 0.0, 0.0],
+            ),
+            (
+                "sagittal_flipped",
+                [0.0, -1.0, 0.0, 0.0, 0.0, -1.0],
+                [1.0, 0.0, 0.0],
+            ),
+            // 15-degree oblique sagittal
+            (
+                "oblique_sagittal",
+                [0.258_819, 0.965_926, 0.0, 0.0, 0.0, 1.0],
+                [0.965_926, -0.258_819, 0.0],
+            ),
+        ];
+
+        for &(name, iop, step) in cases {
+            let geom = make_oriented_geometry(6, 5, 4, iop, step);
+            let reorient = SagittalReorientation::from_geometry(&geom).unwrap();
+            let [ch, cw, cs] = reorient.canon_dims;
+            assert_eq!(ch * cw * cs, 6 * 5 * 4, "case {name}");
+
+            // Canonical row step must move Superior -> Inferior (LPS -Z).
+            let p0 = reorient.canon_to_native(0, 0, 0);
+            let p_row = reorient.canon_to_native(1, 0, 0);
+            let p_col = reorient.canon_to_native(0, 1, 0);
+            let p_slc = reorient.canon_to_native(0, 0, 1);
+
+            let lps0 = geom.continuous_voxel_to_lps(p0[0] as f64, p0[1] as f64, p0[2] as f64);
+            let lps_r =
+                geom.continuous_voxel_to_lps(p_row[0] as f64, p_row[1] as f64, p_row[2] as f64);
+            let lps_c =
+                geom.continuous_voxel_to_lps(p_col[0] as f64, p_col[1] as f64, p_col[2] as f64);
+            let lps_s =
+                geom.continuous_voxel_to_lps(p_slc[0] as f64, p_slc[1] as f64, p_slc[2] as f64);
+
+            assert!(lps_r[2] < lps0[2], "case {name}: row must go S->I (-Z)");
+            assert!(lps_c[1] > lps0[1], "case {name}: col must go A->P (+Y)");
+            assert!(lps_s[0] < lps0[0], "case {name}: slice must go L->R (-X)");
+
+            // Bijection check: every canonical voxel maps to a distinct native voxel.
+            let mut visited = Array3::<bool>::from_elem((6, 5, 4), false);
+            for s in 0..cs {
+                for r in 0..ch {
+                    for c in 0..cw {
+                        let [ix, iy, iz] = reorient.canon_to_native(r, c, s);
+                        assert!(
+                            !visited[[ix, iy, iz]],
+                            "case {name}: duplicate native coord"
+                        );
+                        visited[[ix, iy, iz]] = true;
+                    }
+                }
+            }
+            assert!(
+                visited.iter().all(|&v| v),
+                "case {name}: missed native coord"
+            );
+        }
+    }
+
+    #[test]
+    fn decode_output_slice_handles_nhwc_nchw_suppresses_non_cartilage_and_rejects_bad_outputs() {
+        // 6-channel NHWC (1, 2, 2, 6):
+        // (0,0) -> ch 2 wins (Femoral Cartilage = 2)
+        // (0,1) -> ch 5 wins (Meniscus/bone -> MUST map to 0!)
+        // (1,0) -> ch 4 wins (Lateral Tibial = 4)
+        // (1,1) -> ch 0 wins (Background = 0)
+        let mut nhwc = vec![0.0_f32; 2 * 2 * 6];
+        nhwc[2] = 5.0;
+        nhwc[6 + 5] = 9.0;
+        nhwc[12 + 4] = 7.0;
+        nhwc[18] = 3.0;
+        let out_nhwc =
+            decode_output_slice(&[1, 2, 2, 6], Some(&nhwc), 2, 2, ChannelLayout::Nhwc).unwrap();
+        assert_eq!(
+            out_nhwc,
+            vec![
+                DOSMA_FEMORAL_CARTILAGE,
+                0,
+                DOSMA_LATERAL_TIBIAL_CARTILAGE,
+                0
+            ]
+        );
+
+        // Equivalent 6-channel NCHW (1, 6, 2, 2):
+        let mut nchw = vec![0.0_f32; 6 * 2 * 2];
+        nchw[2 * 4] = 5.0; // (0,0), ch 2
+        nchw[5 * 4 + 1] = 9.0; // (0,1), ch 5 (non-cartilage -> 0)
+        nchw[4 * 4 + 2] = 7.0; // (1,0), ch 4
+        nchw[3] = 3.0; // (1,1), ch 0
+        let out_nchw =
+            decode_output_slice(&[1, 6, 2, 2], Some(&nchw), 2, 2, ChannelLayout::Nchw).unwrap();
+        assert_eq!(out_nchw, out_nhwc);
+
+        // Channels < 5 (including 1-channel and 4-channel) MUST be rejected.
+        assert!(
+            decode_output_slice(&[1, 2, 2, 4], Some(&[0.0; 16]), 2, 2, ChannelLayout::Nhwc)
+                .is_err()
+        );
+        assert!(
+            decode_output_slice(&[1, 1, 2, 2], Some(&[0.0; 4]), 2, 2, ChannelLayout::Nchw).is_err()
+        );
+
+        // Non-finite (NaN / Inf) outputs MUST be rejected.
+        let mut with_nan = nhwc.clone();
+        with_nan[1] = f32::NAN;
+        assert!(
+            decode_output_slice(&[1, 2, 2, 6], Some(&with_nan), 2, 2, ChannelLayout::Nhwc).is_err()
+        );
+    }
+
+    #[test]
+    fn loads_and_runs_asymmetric_multiclass_onnx_and_suppresses_non_cartilage_channel() {
         let model_bytes = build_synthetic_test_onnx_model();
         validate_onnx_model(&model_bytes).unwrap();
 
         let (nx, ny, nz) = (8, 8, 4);
-        let mut data = Array3::<f32>::from_elem((nx, ny, nz), 10.0);
-        for c in 2..6 {
-            for r in 2..6 {
+        let mut data = Array3::<f32>::from_elem((nx, ny, nz), 50.0);
+        // Bright cartilage region on cols 2..5, rows 2..5
+        for c in 2..5 {
+            for r in 2..5 {
                 for k in 1..3 {
-                    data[[c, r, k]] = 200.0;
+                    data[[c, r, k]] = 300.0;
                 }
             }
         }
-        let geometry = make_sagittal_geometry(nx, ny, nz);
+        // Very dark non-cartilage (bone/meniscus) pocket at [0, 0, 1] -> strongly negative whitened
+        // value so channel 5 wins over background, testing that channel 5 is mapped to 0!
+        data[[0, 0, 1]] = -500.0;
+
+        let geometry =
+            make_oriented_geometry(nx, ny, nz, [0.0, 1.0, 0.0, 0.0, 0.0, 1.0], [1.0, 0.0, 0.0]);
         let dess = SingleVolume {
             data,
             geometry,
@@ -769,22 +942,13 @@ mod tests {
             reference_slice_paths: Vec::new(),
         };
 
-        let seg = segment_dess_onnx(&dess, &model_bytes, KneeLaterality::Left).unwrap();
+        let seg = segment_dess_onnx(&dess, &model_bytes).unwrap();
         assert_eq!(seg.dim(), (nx, ny, nz));
+        // Interior bright voxel maps to DOSMA_FEMORAL_CARTILAGE (2).
         assert_eq!(seg[[3, 3, 1]], DOSMA_FEMORAL_CARTILAGE);
-        assert_eq!(seg[[0, 0, 0]], 0);
-
-        // Verify combined tibia split respects Right vs Left knee laterality.
-        let mut tib_left = Array3::<u16>::zeros((nx, ny, nz));
-        tib_left[[3, 3, 0]] = DOSMA_MEDIAL_TIBIAL_CARTILAGE; // x = 0.0 (smaller LPS X)
-        tib_left[[3, 3, 3]] = DOSMA_MEDIAL_TIBIAL_CARTILAGE; // x = 3.0 (larger LPS X)
-        let mut tib_right = tib_left.clone();
-        split_combined_tibia_lps(&mut tib_left, &dess.geometry, KneeLaterality::Left);
-        assert_eq!(tib_left[[3, 3, 0]], DOSMA_MEDIAL_TIBIAL_CARTILAGE);
-        assert_eq!(tib_left[[3, 3, 3]], DOSMA_LATERAL_TIBIAL_CARTILAGE);
-
-        split_combined_tibia_lps(&mut tib_right, &dess.geometry, KneeLaterality::Right);
-        assert_eq!(tib_right[[3, 3, 0]], DOSMA_LATERAL_TIBIAL_CARTILAGE);
-        assert_eq!(tib_right[[3, 3, 3]], DOSMA_MEDIAL_TIBIAL_CARTILAGE);
+        // Very dark pocket where channel 5 wins MUST be suppressed to 0 (never 5!).
+        assert_eq!(seg[[0, 0, 1]], 0);
+        // Verify no label > 4 ever appears anywhere in the output.
+        assert!(seg.iter().all(|&lbl| lbl <= 4));
     }
 }

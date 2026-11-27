@@ -9,6 +9,7 @@
     [switch]$AllowVsRedistDiscovery,
     [string]$ModelPath,
     [string]$ModelSha256,
+    [string]$ParityFixture,
     [string]$DownloadCacheDir,
     [string]$Zip,
     [switch]$SkipRamCheck,
@@ -132,6 +133,18 @@ function Get-PinnedDownload([string]$Url, [string]$ExpectedSha256, [string]$Cach
     return $PrivateDest
 }
 
+function Assert-MicrosoftAuthenticode([string]$FilePath) {
+    if ($RunningOnLinux) { return }
+    $Sig = Get-AuthenticodeSignature -LiteralPath $FilePath
+    if ($Sig.Status -ne 'Valid') {
+        throw "Authenticode signature check failed for ${FilePath}: Status=$($Sig.Status) ($($Sig.StatusMessage))"
+    }
+    $Subject = if ($Sig.SignerCertificate) { $Sig.SignerCertificate.Subject } else { '' }
+    if ($Subject -notmatch 'CN=Microsoft Corporation') {
+        throw "Unexpected Authenticode signer for ${FilePath}: '$Subject' (expected CN=Microsoft Corporation)"
+    }
+}
+
 function Find-VsRedistCrtDir {
     $VsWhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\Installer\vswhere.exe'
     if (-not (Test-Path -LiteralPath $VsWhere -PathType Leaf)) {
@@ -232,6 +245,14 @@ if ($App -eq 'qiba-msk') {
     }
     if ([string]::IsNullOrWhiteSpace($ModelSha256) -or $ModelSha256 -notmatch '^[0-9A-Fa-f]{64}$') {
         throw "-App qiba-msk requires explicit -ModelSha256 (64 hex characters) to pin models/goyal_sagittal.onnx"
+    }
+    if ([string]::IsNullOrWhiteSpace($ParityFixture)) {
+        throw "-App qiba-msk bundle release is gated on a verified DOSMA Python parity fixture: pass -ParityFixture pointing to the reviewed golden parity report JSON"
+    }
+    $ParityFixtureFull = Resolve-PSProviderPath $ParityFixture
+    Assert-NoReparsePointInPath $ParityFixtureFull 'DOSMA parity fixture'
+    if (-not (Test-Path -LiteralPath $ParityFixtureFull -PathType Leaf) -or (Get-Item -LiteralPath $ParityFixtureFull).Length -eq 0) {
+        throw "DOSMA parity fixture not found or empty: $ParityFixture"
     }
 }
 
@@ -401,6 +422,7 @@ try {
         }
         $ManifestText = $ManifestText.Substring(0, $BlockMatch.Index) + $UpdatedBlock + $ManifestText.Substring($BlockMatch.Index + $BlockMatch.Length)
         Set-Content -LiteralPath $StagedManifestPath -Value $ManifestText -NoNewline -Encoding UTF8
+        Copy-Item -LiteralPath $ParityFixtureFull -Destination (Join-Path $PackageDir 'PARITY-FIXTURE.json')
     }
 
     $VcTargetDirs = @()
@@ -424,7 +446,9 @@ try {
                     if (-not (Test-Path -LiteralPath $SrcPath -PathType Leaf)) {
                         throw "Required VC++ runtime DLL not found in VS redistributable: $SrcPath"
                     }
-                    Copy-Item -LiteralPath $SrcPath -Destination (Join-Path $TargetDir $DllName) -Force
+                    $DstPath = Join-Path $TargetDir $DllName
+                    Copy-Item -LiteralPath $SrcPath -Destination $DstPath -Force
+                    Assert-MicrosoftAuthenticode $DstPath
                 }
                 $StagedMsvcp = Join-Path $TargetDir 'msvcp140.dll'
                 $Info = (Get-Item -LiteralPath $StagedMsvcp).VersionInfo
@@ -449,8 +473,13 @@ try {
                     if (($StagedItem.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0) {
                         throw "Staged VC++ runtime file must not be a symbolic link or junction: $DstPath"
                     }
-                    if ([String]::Equals($FileName, $VcNoticeName, [StringComparison]::OrdinalIgnoreCase) -and $StagedItem.Length -eq 0) {
-                        throw "VC++ redistributable notice file must not be empty: $DstPath"
+                    if ([String]::Equals($FileName, $VcNoticeName, [StringComparison]::OrdinalIgnoreCase)) {
+                        if ($StagedItem.Length -eq 0) {
+                            throw "VC++ redistributable notice file must not be empty: $DstPath"
+                        }
+                    }
+                    else {
+                        Assert-MicrosoftAuthenticode $DstPath
                     }
                     $StagedHash = (Get-FileHash -LiteralPath $DstPath -Algorithm SHA256).Hash.ToUpperInvariant()
                     $ExpectedHash = $PinnedVcHashes[$FileName]

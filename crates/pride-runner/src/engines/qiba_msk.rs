@@ -102,33 +102,20 @@ pub trait CartilageSegmenter {
 /// requiring zero external executables or Visual C++ runtime DLLs.
 pub struct OnnxCartilageSegmenter {
     model_bytes: Vec<u8>,
-    laterality: KneeLaterality,
 }
 
 impl OnnxCartilageSegmenter {
-    /// Construct an in-process ONNX segmenter from pre-loaded model bytes and verified knee
-    /// laterality.
-    pub fn new(model_bytes: Vec<u8>, laterality: KneeLaterality) -> Self {
-        Self {
-            model_bytes,
-            laterality,
-        }
+    /// Construct an in-process ONNX segmenter from pre-loaded model bytes.
+    pub fn new(model_bytes: Vec<u8>) -> Self {
+        Self { model_bytes }
     }
 
-    /// Load and SHA-256-verify `dosma-goyal-sagittal-onnx` from `ctx.bundle_dir` and resolve
-    /// consistent study knee laterality from `ctx.catalog` + `laterality` option.
+    /// Load and SHA-256-verify `dosma-goyal-sagittal-onnx` from `ctx.bundle_dir`.
     ///
     /// # Errors
-    /// Returns an error if the ONNX asset is missing, escapes `bundle_dir`, fails SHA-256
-    /// verification, or if knee laterality is missing or contradictory across series.
+    /// Returns an error if the ONNX asset is missing, escapes `bundle_dir`, or fails SHA-256
+    /// verification.
     pub fn from_bundle(ctx: &EngineContext<'_>) -> Result<Self> {
-        let laterality_opt = ctx
-            .resolved_options
-            .get("laterality")
-            .map(String::as_str)
-            .unwrap_or("auto");
-        let laterality = resolve_consistent_catalog_laterality(ctx.catalog, laterality_opt)?;
-
         let asset = ctx
             .manifest
             .assets
@@ -163,7 +150,7 @@ impl OnnxCartilageSegmenter {
                 );
             }
         }
-        Ok(Self::new(model_bytes, laterality))
+        Ok(Self::new(model_bytes))
     }
 }
 
@@ -174,7 +161,7 @@ impl CartilageSegmenter for OnnxCartilageSegmenter {
         _work_dir: &Path,
         _seg_model: &str,
     ) -> Result<Array3<u16>> {
-        segment_dess_onnx(dess_volume, &self.model_bytes, self.laterality)
+        segment_dess_onnx(dess_volume, &self.model_bytes)
             .context("running pure-Rust tract-onnx DESS cartilage segmentation")
     }
 
@@ -319,59 +306,65 @@ pub fn run(ctx: &EngineContext<'_>) -> Result<Vec<PathBuf>> {
     }
 }
 
-fn parse_dicom_laterality(raw: &str) -> Option<KneeLaterality> {
-    match raw.trim().to_ascii_uppercase().as_str() {
-        "L" | "LEFT" => Some(KneeLaterality::Left),
-        "R" | "RIGHT" => Some(KneeLaterality::Right),
-        _ => None,
-    }
-}
-
-fn parse_description_laterality(desc: &str) -> Result<Option<KneeLaterality>> {
-    let tokens: Vec<String> = desc
-        .split(|c: char| !c.is_ascii_alphanumeric())
-        .filter(|t| !t.is_empty())
-        .map(|t| t.to_ascii_lowercase())
-        .collect();
-    let has_left = tokens.iter().any(|t| t == "left" || t == "lt" || t == "l");
-    let has_right = tokens.iter().any(|t| t == "right" || t == "rt" || t == "r");
-    match (has_left, has_right) {
-        (true, true) => bail!(
-            "series description '{desc}' mentions both left and right knee; refusing to guess"
-        ),
-        (true, false) => Ok(Some(KneeLaterality::Left)),
-        (false, true) => Ok(Some(KneeLaterality::Right)),
-        (false, false) => Ok(None),
-    }
-}
-
-/// Resolve a single consistent [`KneeLaterality`] across every series in `catalog` and the
-/// explicit `laterality_opt` (`"auto"`, `"left"`, or `"right"`), failing closed on bilateral or
-/// contradictory metadata.
-fn resolve_consistent_catalog_laterality(
+/// Validate knee laterality consistency across EVERY series in `catalog` and the explicit
+/// `laterality_opt` (`"auto"`, `"left"`, or `"right"`), failing closed on bilateral (`B`),
+/// unpaired (`U`), unrecognized DICOM codes, intra-frame `ImageLaterality` vs `Laterality`
+/// contradictions, cross-series `L` vs `R` contradictions, or explicit-vs-metadata conflicts.
+///
+/// Returns `Ok(Some(side))` when unilateral laterality is established and consistent, or
+/// `Ok(None)` when `laterality_opt == "auto"` and no series specifies laterality (allowed because
+/// the multi-class DOSMA schema natively separates medial and lateral tibial cartilage).
+fn validate_catalog_laterality_consistency(
     catalog: &DicomCatalog,
     laterality_opt: &str,
-) -> Result<KneeLaterality> {
+) -> Result<Option<KneeLaterality>> {
+    let explicit = match laterality_opt {
+        "left" => Some(KneeLaterality::Left),
+        "right" => Some(KneeLaterality::Right),
+        "auto" => None,
+        other => bail!("unsupported QIBA MSK laterality option '{other}'"),
+    };
+
     let mut dicom_side: Option<KneeLaterality> = None;
     let mut desc_side: Option<KneeLaterality> = None;
 
     for (uid, frames) in &catalog.series {
         for frame in frames {
-            if let Some(ref raw) = frame.image_laterality {
-                if let Some(side) = parse_dicom_laterality(raw) {
-                    if let Some(prev) = dicom_side {
-                        if prev != side {
-                            bail!(
-                                "contradictory DICOM ImageLaterality/Laterality across exported \
-                                 series (saw both {prev:?} and {side:?} in series '{uid}'); \
-                                 refusing to mix left/right knees"
-                            );
-                        }
-                    } else {
-                        dicom_side = Some(side);
-                    }
+            // Check BOTH ImageLaterality (0020,0062) and series Laterality (0020,0060) separately
+            // so an intra-frame conflict (e.g. ImageLaterality='L' vs Laterality='R') or bilateral
+            // code ('B') is never hidden.
+            let img_side = match frame.image_laterality.as_deref() {
+                Some(raw) => KneeLaterality::parse_dicom_code(raw)
+                    .with_context(|| format!("invalid ImageLaterality in series '{uid}'"))?,
+                None => None,
+            };
+            let ser_side = match frame.series_laterality.as_deref() {
+                Some(raw) => KneeLaterality::parse_dicom_code(raw)
+                    .with_context(|| format!("invalid Laterality in series '{uid}'"))?,
+                None => None,
+            };
+            if let (Some(img), Some(ser)) = (img_side, ser_side) {
+                if img != ser {
+                    bail!(
+                        "intra-frame laterality contradiction in series '{uid}': \
+                         ImageLaterality={img:?} vs Laterality={ser:?}"
+                    );
                 }
             }
+            for side in [img_side, ser_side].into_iter().flatten() {
+                if let Some(prev) = dicom_side {
+                    if prev != side {
+                        bail!(
+                            "contradictory DICOM ImageLaterality/Laterality across exported \
+                             series (saw both {prev:?} and {side:?} in series '{uid}'); \
+                             refusing to mix left/right knees"
+                        );
+                    }
+                } else {
+                    dicom_side = Some(side);
+                }
+            }
+
             for text in [
                 frame.series_description.as_deref(),
                 frame.protocol_name.as_deref(),
@@ -379,7 +372,9 @@ fn resolve_consistent_catalog_laterality(
             .into_iter()
             .flatten()
             {
-                if let Some(side) = parse_description_laterality(text)? {
+                if let Some(side) = KneeLaterality::parse_description_hint(text)
+                    .with_context(|| format!("parsing laterality hint in series '{uid}'"))?
+                {
                     if let Some(prev) = desc_side {
                         if prev != side {
                             bail!(
@@ -404,6 +399,10 @@ fn resolve_consistent_catalog_laterality(
         }
     }
 
+    if explicit.is_none() && dicom_side.is_none() && desc_side.is_none() {
+        return Ok(None);
+    }
+
     let dicom_str = dicom_side.map(|s| match s {
         KneeLaterality::Left => "L",
         KneeLaterality::Right => "R",
@@ -412,8 +411,9 @@ fn resolve_consistent_catalog_laterality(
         KneeLaterality::Left => "left",
         KneeLaterality::Right => "right",
     });
-    KneeLaterality::resolve(laterality_opt, dicom_str, desc_str)
-        .context("resolving consistent QIBA MSK knee laterality")
+    let resolved = KneeLaterality::resolve(laterality_opt, dicom_str, desc_str)
+        .context("resolving consistent QIBA MSK knee laterality")?;
+    Ok(Some(resolved))
 }
 
 /// Execute the QIBA MSK PRIDE workflow with a caller-provided [`CartilageSegmenter`].
@@ -441,6 +441,15 @@ pub fn run_with_segmenter(
         .unwrap_or("for-identity");
     let _alignment_mode =
         AlignmentMode::parse(registration_raw).context("parsing QIBA MSK registration option")?;
+    let laterality_opt = ctx
+        .resolved_options
+        .get("laterality")
+        .map(String::as_str)
+        .unwrap_or("auto");
+    // Enforce cross-series / intra-frame knee laterality consistency BEFORE any segmenter runs
+    // (covering both OnnxCartilageSegmenter and CliCartilageSegmenter).
+    let _resolved_laterality =
+        validate_catalog_laterality_consistency(ctx.catalog, laterality_opt)?;
 
     // 1. Deterministic one-to-one role assignment using hint specificity + slice contrast counts.
     let candidates: Vec<SeriesRoleCandidate> = ctx
@@ -1463,7 +1472,8 @@ mod tests {
         let mut manifest = load_qiba_manifest();
         manifest.assets[0].file_sha256 = Some(model_sha);
 
-        // Missing laterality metadata with `laterality=auto` must fail closed.
+        // `laterality=auto` succeeds when DICOM laterality is absent (multi-class DOSMA separates
+        // medial/lateral tibial cartilage natively without centroid splitting).
         let inv_auto = JobInvocation::parse("job-qiba-onnx", &uid_list, &[]).unwrap();
         let opts_auto = manifest.resolve_options(&inv_auto).unwrap();
         let ctx_auto = EngineContext {
@@ -1476,24 +1486,7 @@ mod tests {
             invocation: &inv_auto,
             resolved_options: &opts_auto,
         };
-        assert!(run(&ctx_auto).is_err());
-
-        // Explicit `laterality=left` succeeds via pure-Rust tract-onnx end-to-end.
-        let inv_left =
-            JobInvocation::parse("job-qiba-onnx", &uid_list, &["laterality=left".to_string()])
-                .unwrap();
-        let opts_left = manifest.resolve_options(&inv_left).unwrap();
-        let ctx_left = EngineContext {
-            manifest: &manifest,
-            bundle_dir: &bundle,
-            workspace: &workspace,
-            export_dir: &export_dir,
-            catalog: &catalog,
-            probe_report: &probe_report,
-            invocation: &inv_left,
-            resolved_options: &opts_left,
-        };
-        let published = run(&ctx_left).unwrap();
+        let published = run(&ctx_auto).unwrap();
         assert_eq!(published.len(), 5);
 
         // Contradictory DICOM ImageLaterality across series must fail closed even if explicit option is set.
@@ -1508,7 +1501,27 @@ mod tests {
                 f.image_laterality = Some("R".to_string());
             }
         }
-        assert!(resolve_consistent_catalog_laterality(&mixed_catalog, "left").is_err());
-        assert!(resolve_consistent_catalog_laterality(&mixed_catalog, "auto").is_err());
+        assert!(validate_catalog_laterality_consistency(&mixed_catalog, "left").is_err());
+        assert!(validate_catalog_laterality_consistency(&mixed_catalog, "auto").is_err());
+
+        // Intra-frame ImageLaterality ('L') vs series Laterality ('R') must fail closed.
+        let mut intra_conflict = catalog.clone();
+        if let Some(frames) = intra_conflict.series.get_mut("2.25.9501") {
+            for f in frames {
+                f.image_laterality = Some("L".to_string());
+                f.series_laterality = Some("R".to_string());
+            }
+        }
+        assert!(validate_catalog_laterality_consistency(&intra_conflict, "auto").is_err());
+
+        // Bilateral ('B') DICOM laterality must fail closed even with an explicit option.
+        let mut bilateral = catalog.clone();
+        if let Some(frames) = bilateral.series.get_mut("2.25.9501") {
+            for f in frames {
+                f.image_laterality = Some("B".to_string());
+            }
+        }
+        assert!(validate_catalog_laterality_consistency(&bilateral, "auto").is_err());
+        assert!(validate_catalog_laterality_consistency(&bilateral, "left").is_err());
     }
 }

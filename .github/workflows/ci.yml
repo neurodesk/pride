@@ -63,6 +63,11 @@ jobs:
               body = "\n".join(lines[1:]).strip()
               if len(body) < 40:
                   sys.exit(f"Notice {idx} has empty or trivially short body ({len(body)} chars)")
+              body_lower = body.lower()
+              if "no standalone license file" in body_lower or (
+                  "is distributed under the" in body_lower and len(body) < 300
+              ):
+                  sys.exit(f"Notice {idx} contains a reference-only placeholder instead of full license text")
               section_crates = set(
                   re.findall(r"(?:^|, )([A-Za-z0-9_-]+) ([^\s]+) \(", applies)
               )

@@ -164,7 +164,7 @@ if ($App -eq 'synthseg') {
         $Stream.Dispose()
     }
 
-    & (Join-Path $PackageDir 'synthseg\synthseg.exe') $SmokeNii $SmokeOutDir --no-ct --mode fast
+    & (Join-Path $PackageDir 'synthseg\synthseg.exe') $SmokeNii $SmokeOutDir --no-ct --offline --mode fast
     if ($LASTEXITCODE -ne 0) {
         throw "Real synthseg.exe smoke inference failed with exit code $LASTEXITCODE"
     }
