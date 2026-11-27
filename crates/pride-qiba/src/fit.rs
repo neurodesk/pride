@@ -14,6 +14,7 @@ use crate::{QibaError, Result};
 const COARSE_GRID_POINTS: usize = 32;
 const BRENT_MAX_ITERS: usize = 64;
 const BRENT_TOL: f64 = 1e-6;
+const DISTINCT_TIME_TOLERANCE_MS: f64 = 1e-6;
 const GOLDEN_COMPLEMENT: f64 = 0.381_966_011_250_105_1; // (3 - sqrt(5)) / 2
 
 /// Bounds and goodness-of-fit thresholds for mono-exponential relaxation fitting.
@@ -116,13 +117,15 @@ pub struct RelaxationMapResult {
 
 /// Fit `S(t) = S0 * exp(-t / T)` at one voxel using variable projection + bounded 1-D Brent search.
 ///
-/// Returns `None` if fewer than 3 points are supplied, any signal is non-positive/non-finite,
-/// the optimum lands on a boundary (no silent clamping), `S0 <= 0`, or `R^2 < cfg.min_r2`.
+/// Returns `None` if `cfg` is invalid, fewer than 3 distinct timing points are supplied, any
+/// signal is non-positive/non-finite, the optimum lands on a boundary (no silent clamping),
+/// `S0 <= 0`, or `R^2 < cfg.min_r2`.
 pub fn fit_monoexponential_voxel(
     times_ms: &[f64],
     signals: &[f64],
     cfg: &RelaxationFitConfig,
 ) -> Option<VoxelFitResult> {
+    cfg.validate().ok()?;
     if times_ms.len() < 3 || times_ms.len() != signals.len() {
         return None;
     }
@@ -131,9 +134,7 @@ pub fn fit_monoexponential_voxel(
     {
         return None;
     }
-    let t_first = times_ms.iter().copied().fold(f64::INFINITY, f64::min);
-    let t_last = times_ms.iter().copied().fold(f64::NEG_INFINITY, f64::max);
-    if (t_last - t_first) <= 0.0 {
+    if count_distinct_times(times_ms) < 3 {
         return None;
     }
 
@@ -230,6 +231,14 @@ pub fn fit_relaxation_volume(
             reason: "times_ms must contain finite non-negative values".to_string(),
         });
     }
+    let distinct_times = count_distinct_times(times_ms);
+    if distinct_times < 3 {
+        return Err(QibaError::InvalidFitConfig {
+            reason: format!(
+                "mono-exponential fit requires at least 3 distinct contrast times, got {distinct_times}"
+            ),
+        });
+    }
     let shape = roi_labels.dim();
     for (idx, vol) in volumes.iter().enumerate() {
         if vol.dim() != shape {
@@ -278,6 +287,20 @@ pub fn fit_relaxation_volume(
         roi_voxels,
         valid_fit_voxels,
     })
+}
+
+fn count_distinct_times(times_ms: &[f64]) -> usize {
+    let mut sorted: Vec<f64> = times_ms.to_vec();
+    sorted.sort_by(f64::total_cmp);
+    let mut count = 0usize;
+    let mut prev: Option<f64> = None;
+    for t in sorted {
+        if prev.is_none_or(|p| (t - p).abs() > DISTINCT_TIME_TOLERANCE_MS) {
+            count += 1;
+            prev = Some(t);
+        }
+    }
+    count
 }
 
 fn optimal_s0(times_ms: &[f64], signals: &[f64], t_ms: f64) -> Option<f64> {
@@ -475,6 +498,21 @@ mod tests {
 
         // High-noise oscillatory curve -> fails R^2 >= 0.70 gate -> None.
         assert!(fit_monoexponential_voxel(&tsl, &[100.0, 40.0, 95.0, 35.0], &cfg).is_none());
+
+        // Underdetermined repeated timing [0, 0, 40] (only 2 distinct times) -> None / Err.
+        let s0_40 = 500.0 * (-40.0 / 40.0_f64).exp();
+        assert!(
+            fit_monoexponential_voxel(&[0.0, 0.0, 40.0], &[500.0, 500.0, s0_40], &cfg).is_none()
+        );
+        let dummy_vols = vec![Array3::from_elem((1, 1, 1), 100.0_f32); 3];
+        let dummy_roi = Array3::from_elem((1, 1, 1), 1_u16);
+        assert!(fit_relaxation_volume(&[0.0, 0.0, 40.0], &dummy_vols, &dummy_roi, &cfg).is_err());
+
+        // Invalid config (min_r2 = NaN) must be rejected even at the public voxel boundary.
+        let mut nan_cfg = cfg;
+        nan_cfg.min_r2 = f64::NAN;
+        let valid_sig: Vec<f64> = tsl.iter().map(|&t| 500.0 * (-t / 40.0).exp()).collect();
+        assert!(fit_monoexponential_voxel(&tsl, &valid_sig, &nan_cfg).is_none());
     }
 
     #[test]

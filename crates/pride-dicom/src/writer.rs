@@ -18,8 +18,9 @@ use crate::catalog::{read_fixed_floats, read_trimmed_str};
 use crate::encode::{format_ds, label_window, QuantitativeRescale};
 use crate::grid::{cross, dot, norm, NiftiVolume, PlaneGeometry};
 use crate::philips::{
-    find_private_creator_block, update_philips_derived_metadata, validate_part10_mr_wire,
-    PHILIPS_MR_GROUP, PHILIPS_MR_IMAGING_DD_001,
+    find_private_creator_block, private_tag, update_philips_derived_metadata,
+    validate_part10_mr_wire, PHILIPS_IMAGING_DD_001, PHILIPS_IMAGING_GROUP,
+    PHILIPS_IMAGING_SLICE_ORIENTATION, PHILIPS_MR_GROUP, PHILIPS_MR_IMAGING_DD_001,
 };
 use crate::{
     DicomError, Result, CLASSIC_MR_IMAGE_STORAGE, DICOM_UID_ROOT, ENHANCED_MR_IMAGE_STORAGE,
@@ -68,6 +69,7 @@ pub enum DerivedOutputMode {
 }
 
 struct ValidatedSourceSlice {
+    input_index: usize,
     object: InMemDicomObject,
     sop_instance_uid: String,
     plane: PlaneGeometry,
@@ -953,6 +955,15 @@ pub fn write_cell_exact_classic_series(
     }
 
     let slices = load_and_validate_stack(reference_slice_paths)?;
+    if slices
+        .iter()
+        .enumerate()
+        .any(|(sorted_idx, s)| s.input_index != sorted_idx)
+    {
+        return Err(DicomError::InvalidGeometry {
+            reason: "reference_slice_paths must be ordered strictly ascending along the slice normal for cell-exact writing".to_string(),
+        });
+    }
     let (nx, ny, nz) = volume.dim();
     let expected_cols = slices[0].plane.columns;
     let expected_rows = slices[0].plane.rows;
@@ -1356,6 +1367,17 @@ pub fn write_burned_in_classic_report(
     put_str(&mut object, tags::WINDOW_WIDTH, VR::DS, "4096");
 
     update_philips_derived_metadata(&mut object, 1, 1, 1.0, 0.0, Some(("2048", "4096")))?;
+    // Remove source Philips private Slice Orientation (2001,xx0B) so it cannot contradict the
+    // synthetic axial Image Plane (IOP = 1\0\0\0\1\0) written for the burned-in QC report.
+    if let Some(imaging_block) =
+        find_private_creator_block(&object, PHILIPS_IMAGING_GROUP, PHILIPS_IMAGING_DD_001)
+    {
+        object.remove_element(private_tag(
+            PHILIPS_IMAGING_GROUP,
+            imaging_block,
+            PHILIPS_IMAGING_SLICE_ORIENTATION,
+        ));
+    }
 
     object.put_element(DataElement::new(
         tags::PIXEL_DATA,
@@ -1426,7 +1448,7 @@ fn load_and_validate_stack(paths: &[PathBuf]) -> Result<Vec<ValidatedSourceSlice
     let mut expected_for: Option<String> = None;
     let mut expected_patient: Option<PatientIdentity> = None;
 
-    for path in paths {
+    for (input_index, path) in paths.iter().enumerate() {
         let raw_meta = read_raw_part10_meta(path)?.ok_or_else(|| DicomError::InvalidAttribute {
             path: path.clone(),
             attribute: "FileMetaInformation",
@@ -1681,6 +1703,7 @@ fn load_and_validate_stack(paths: &[PathBuf]) -> Result<Vec<ValidatedSourceSlice
         let mut template = obj.into_inner();
         template.remove_element(tags::PIXEL_DATA);
         loaded.push(ValidatedSourceSlice {
+            input_index,
             object: template,
             sop_instance_uid: sop_uid,
             plane,
@@ -3928,6 +3951,22 @@ mod tests {
             VR::FL,
             PrimitiveValue::from(scale_slope),
         ));
+        put_str(
+            &mut obj,
+            Tag(PHILIPS_IMAGING_GROUP, 0x0010),
+            VR::LO,
+            PHILIPS_IMAGING_DD_001,
+        );
+        put_str(
+            &mut obj,
+            private_tag(
+                PHILIPS_IMAGING_GROUP,
+                0x10,
+                PHILIPS_IMAGING_SLICE_ORIENTATION,
+            ),
+            VR::CS,
+            "SAGITTAL",
+        );
         put_u16(&mut obj, tags::ROWS, 2);
         put_u16(&mut obj, tags::COLUMNS, 2);
         put_u16(&mut obj, tags::BITS_ALLOCATED, 16);
@@ -3984,6 +4023,16 @@ mod tests {
             window: Some(("50".to_string(), "100".to_string())),
         };
         let out_dir = temp.path().join("out");
+        // Reversed paths must be rejected rather than silently swapping volume planes and provenance.
+        assert!(write_cell_exact_classic_series(
+            &map,
+            &[s1.clone(), s0.clone()],
+            &temp.path().join("out_reversed"),
+            2,
+            &mode
+        )
+        .is_err());
+
         let written = write_cell_exact_classic_series(&map, &[s0, s1], &out_dir, 2, &mode).unwrap();
         assert_eq!(written.len(), 2);
 
@@ -4055,5 +4104,13 @@ mod tests {
         let scaling = crate::philips::PhilipsIntensityScaling::from_object(&rep).unwrap();
         assert!((scaling.rescale_slope - 1.0).abs() < 1e-6);
         assert!((scaling.scale_slope.unwrap() - 1.0).abs() < 1e-6);
+        // Conflicting source Philips private Slice Orientation (SAGITTAL) must be stripped.
+        assert!(rep
+            .element(private_tag(
+                PHILIPS_IMAGING_GROUP,
+                0x10,
+                PHILIPS_IMAGING_SLICE_ORIENTATION
+            ))
+            .is_err());
     }
 }

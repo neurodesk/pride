@@ -65,6 +65,8 @@ pub struct FrameRecord {
     pub slice_thickness_mm: Option<f64>,
     /// Effective or classic `EchoTime` (ms).
     pub echo_time_ms: Option<f64>,
+    /// `EchoNumbers (0018,0086)` when present (1-based echo discriminator for multi-echo DESS).
+    pub echo_number: Option<i64>,
     /// `RepetitionTime` (ms).
     pub repetition_time_ms: Option<f64>,
     /// `FlipAngle` (degrees).
@@ -384,6 +386,7 @@ fn extract_mr_frames(
                 pixel_spacing_mm: read_fixed_floats::<2>(inner, tags::PIXEL_SPACING),
                 slice_thickness_mm: read_f64(inner, tags::SLICE_THICKNESS),
                 echo_time_ms: read_f64(inner, tags::ECHO_TIME),
+                echo_number: read_i64(inner, tags::ECHO_NUMBERS),
                 repetition_time_ms: read_f64(inner, tags::REPETITION_TIME),
                 flip_angle_deg: read_f64(inner, tags::FLIP_ANGLE),
                 trigger_time_ms: read_f64(inner, tags::TRIGGER_TIME),
@@ -502,6 +505,9 @@ fn extract_mr_frames(
                     echo_time_ms: mr_echo
                         .and_then(|item| read_f64(item, tags::EFFECTIVE_ECHO_TIME))
                         .or_else(|| read_f64(inner, tags::ECHO_TIME)),
+                    echo_number: mr_echo
+                        .and_then(|item| read_i64(item, tags::ECHO_NUMBERS))
+                        .or_else(|| read_i64(inner, tags::ECHO_NUMBERS)),
                     repetition_time_ms: mr_timing
                         .and_then(|item| read_f64(item, tags::REPETITION_TIME)),
                     flip_angle_deg: mr_timing.and_then(|item| read_f64(item, tags::FLIP_ANGLE)),

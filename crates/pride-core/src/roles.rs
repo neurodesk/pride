@@ -211,19 +211,28 @@ fn score_candidate_for_role(role: &InputRoleSpec, candidate: &SeriesRoleCandidat
 
 fn match_hint_score(haystack: &str, needle: &str) -> usize {
     let mut best = 0usize;
-    let bytes = haystack.as_bytes();
+    let needle_chars = needle.chars().count();
     let mut search_start = 0usize;
     while let Some(rel_idx) = haystack[search_start..].find(needle) {
         let start = search_start + rel_idx;
         let end = start + needle.len();
-        let left_boundary = start == 0 || !bytes[start - 1].is_ascii_alphanumeric();
-        let right_boundary = end == bytes.len() || !bytes[end].is_ascii_alphanumeric();
+        let left_boundary = haystack[..start]
+            .chars()
+            .next_back()
+            .is_none_or(|c| !c.is_alphanumeric());
+        let right_boundary = haystack[end..]
+            .chars()
+            .next()
+            .is_none_or(|c| !c.is_alphanumeric());
         if left_boundary && right_boundary {
-            best = best.max(needle.len() * 10 + 5);
-        } else if needle.len() >= 3 {
-            best = best.max(needle.len() * 10);
+            best = best.max(needle_chars * 10 + 5);
+        } else if needle_chars >= 3 {
+            best = best.max(needle_chars * 10);
         }
-        search_start = start + 1;
+        let Some(ch) = haystack[start..].chars().next() else {
+            break;
+        };
+        search_start = start + ch.len_utf8();
     }
     best
 }
@@ -404,5 +413,61 @@ mod tests {
             },
         ];
         assert!(assign_input_roles(&roles, &too_few_contrasts).is_err());
+    }
+
+    #[test]
+    fn handles_multibyte_utf8_hints_and_rejects_equal_score_complete_assignment_tie() {
+        let utf8_roles = vec![InputRoleSpec {
+            id: "echo_role".to_string(),
+            required: true,
+            description_hints: vec!["écho".to_string()],
+            min_contrasts: 1,
+            timing_source: None,
+        }];
+        let utf8_cands = vec![SeriesRoleCandidate {
+            series_uid: "1.2.3.9".to_string(),
+            series_description: Some("MAPSS_écho_écho".to_string()),
+            protocol_name: None,
+            contrast_count: 1,
+        }];
+        let assigned = assign_input_roles(&utf8_roles, &utf8_cands).unwrap();
+        assert_eq!(
+            assigned.get("echo_role").map(String::as_str),
+            Some("1.2.3.9")
+        );
+
+        // Two complete, valid assignments achieving the exact same top score must fail as ambiguous.
+        let tied_roles = vec![
+            InputRoleSpec {
+                id: "role_a".to_string(),
+                required: true,
+                description_hints: vec!["mapss".to_string()],
+                min_contrasts: 1,
+                timing_source: None,
+            },
+            InputRoleSpec {
+                id: "role_b".to_string(),
+                required: true,
+                description_hints: vec!["mapss".to_string()],
+                min_contrasts: 1,
+                timing_source: None,
+            },
+        ];
+        let tied_cands = vec![
+            SeriesRoleCandidate {
+                series_uid: "1.2.3.10".to_string(),
+                series_description: Some("MAPSS_1".to_string()),
+                protocol_name: None,
+                contrast_count: 4,
+            },
+            SeriesRoleCandidate {
+                series_uid: "1.2.3.11".to_string(),
+                series_description: Some("MAPSS_2".to_string()),
+                protocol_name: None,
+                contrast_count: 4,
+            },
+        ];
+        let err = assign_input_roles(&tied_roles, &tied_cands).unwrap_err();
+        assert!(err.to_string().contains("ambiguous"), "got {err}");
     }
 }

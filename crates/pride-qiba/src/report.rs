@@ -50,17 +50,19 @@ pub struct QibaMetricsReport {
 
 /// Render a 512x512 12-bit (`0..=4095`) monochrome burned-in QC summary frame containing:
 /// - non-PHI header banner and acquisition/alignment metadata,
-/// - mid-slice MAPSS anatomy thumbnail with bright cartilage contour overlay,
+/// - mid-slice derived T1rho ROI thumbnail with bright cartilage contour overlay (strictly derived
+///   quantitative & label pixels — zero source MR pixels are copied into the burned-in frame),
 /// - tabular T1rho (and optional T2) compartment statistics, and
 /// - fit-gating threshold footnote.
 ///
-/// `anatomy_mid_slice` and `labels_mid_slice` are row-major arrays of length `slice_cols * slice_rows`.
+/// `t1rho_mid_slice` (in ms, `NaN` outside ROI or on rejected fits) and `labels_mid_slice` are
+/// row-major arrays of length `slice_cols * slice_rows`.
 ///
 /// # Errors
 /// Returns [`QibaError::InvalidReport`] if thumbnail buffer lengths do not match `slice_cols * slice_rows`.
 pub fn render_qc_report_512(
     report: &QibaMetricsReport,
-    anatomy_mid_slice: &[f32],
+    t1rho_mid_slice: &[f32],
     labels_mid_slice: &[u16],
     slice_cols: usize,
     slice_rows: usize,
@@ -68,13 +70,13 @@ pub fn render_qc_report_512(
     let expected = slice_cols.checked_mul(slice_rows).unwrap_or(0);
     if slice_cols == 0
         || slice_rows == 0
-        || anatomy_mid_slice.len() != expected
+        || t1rho_mid_slice.len() != expected
         || labels_mid_slice.len() != expected
     {
         return Err(QibaError::InvalidReport {
             reason: format!(
-                "mid-slice buffer mismatch: expected {slice_cols}x{slice_rows} ({expected}), got anatomy={} labels={}",
-                anatomy_mid_slice.len(),
+                "mid-slice buffer mismatch: expected {slice_cols}x{slice_rows} ({expected}), got t1rho={} labels={}",
+                t1rho_mid_slice.len(),
                 labels_mid_slice.len()
             ),
         });
@@ -99,16 +101,16 @@ pub fn render_qc_report_512(
     canvas.draw_text(12, 32, 1, SUBTEXT_VALUE, &subtitle);
     canvas.fill_rect(0, 46, w, 2, DIVIDER_VALUE);
 
-    // Mid-slice thumbnail with cartilage contour on the top-right (152x152).
+    // Mid-slice derived T1rho ROI thumbnail with cartilage contour on the top-right (152x152).
     let thumb_size = 152usize;
     let thumb_x = w - thumb_size - 12;
     let thumb_y = 58usize;
-    canvas.draw_thumbnail_with_contour(
+    canvas.draw_derived_roi_thumbnail(
         thumb_x,
         thumb_y,
         thumb_size,
         MidSliceView {
-            anatomy: anatomy_mid_slice,
+            t1rho_ms: t1rho_mid_slice,
             labels: labels_mid_slice,
             cols: slice_cols,
             rows: slice_rows,
@@ -119,7 +121,7 @@ pub fn render_qc_report_512(
         thumb_y + thumb_size + 6,
         1,
         SUBTEXT_VALUE,
-        "MID-SLICE MAPSS + ROI",
+        "MID-SLICE T1RHO + ROI",
     );
 
     // Left acquisition summary beside thumbnail.
@@ -149,7 +151,13 @@ pub fn render_qc_report_512(
         );
         canvas.draw_text(12, 148, 1, SUBTEXT_VALUE, &t2_gate);
     }
-    canvas.draw_text(12, 172, 1, SUBTEXT_VALUE, "NO PHI BURNED IN REPORT");
+    canvas.draw_text(
+        12,
+        172,
+        1,
+        SUBTEXT_VALUE,
+        "DERIVED PIXELS ONLY - NO SOURCE PHI",
+    );
 
     // T1rho table.
     let mut y = 230usize;
@@ -209,7 +217,7 @@ pub fn render_qc_report_512(
 }
 
 struct MidSliceView<'a> {
-    anatomy: &'a [f32],
+    t1rho_ms: &'a [f32],
     labels: &'a [u16],
     cols: usize,
     rows: usize,
@@ -265,51 +273,36 @@ impl Canvas {
         }
     }
 
-    fn draw_thumbnail_with_contour(
+    fn draw_derived_roi_thumbnail(
         &mut self,
         x0: usize,
         y0: usize,
         size: usize,
         view: MidSliceView<'_>,
     ) {
-        let mut finite: Vec<f32> = view
-            .anatomy
-            .iter()
-            .copied()
-            .filter(|v| v.is_finite())
-            .collect();
-        finite.sort_by(f32::total_cmp);
-        let (lo, hi) = if finite.len() >= 2 {
-            let p02 = finite[(finite.len() - 1) * 2 / 100];
-            let p98 = finite[(finite.len() - 1) * 98 / 100];
-            if p98 > p02 {
-                (p02, p98)
-            } else {
-                (p02, p02 + 1.0)
-            }
-        } else {
-            (0.0, 1.0)
-        };
-        let span = hi - lo;
-
+        // Strictly derived visualization: dark background (0 -> 200), ROI contour -> 4095,
+        // valid T1rho inside ROI linearly mapped across [0, 100] ms into [700, 3400], and
+        // failed-fit (NaN) pixels inside ROI marked at 450 so dropouts are visible without
+        // copying any raw source MR pixels into the burned-in report.
+        const T1RHO_DISPLAY_MAX_MS: f32 = 100.0;
         for ty in 0..size {
             let sr = (ty * view.rows) / size;
             for tx in 0..size {
                 let sc = (tx * view.cols) / size;
                 let idx = sr * view.cols + sc;
                 let lbl = view.labels[idx];
-                let is_contour =
-                    lbl > 0 && is_label_boundary(view.labels, view.cols, view.rows, sc, sr, lbl);
-                let val = if is_contour {
+                let val = if lbl == 0 {
+                    200
+                } else if is_label_boundary(view.labels, view.cols, view.rows, sc, sr, lbl) {
                     CONTOUR_VALUE
                 } else {
-                    let raw = view.anatomy[idx];
-                    let norm = if raw.is_finite() {
-                        ((raw - lo) / span).clamp(0.0, 1.0)
+                    let t_val = view.t1rho_ms[idx];
+                    if t_val.is_finite() && t_val > 0.0 {
+                        let norm = (t_val / T1RHO_DISPLAY_MAX_MS).clamp(0.0, 1.0);
+                        700 + (norm * 2700.0) as u16
                     } else {
-                        0.0
-                    };
-                    220 + (norm * 2700.0) as u16
+                        450
+                    }
                 };
                 let px = x0 + tx;
                 let py = y0 + ty;

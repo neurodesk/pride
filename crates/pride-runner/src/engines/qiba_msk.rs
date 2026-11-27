@@ -27,7 +27,7 @@ use pride_core::roles::{assign_input_roles, SeriesRoleCandidate};
 use pride_dicom::grid::NiftiVolume;
 use pride_dicom::pixels::{
     assemble_dess_rss_volume, assemble_multi_contrast_volume, estimate_series_contrast_count,
-    SingleVolume,
+    SingleVolume, StackGeometry,
 };
 use pride_dicom::writer::{
     write_burned_in_classic_report, write_cell_exact_classic_series, DerivedOutputMode,
@@ -54,6 +54,8 @@ const SERIES_IDX_T2: usize = 3;
 const SERIES_IDX_QC_REPORT: usize = 4;
 
 const DEFAULT_FIXED_SLOPE_MS: f64 = 0.01;
+const NIFTI_AFFINE_LINEAR_TOLERANCE: f64 = 1e-3;
+const NIFTI_AFFINE_ORIGIN_TOLERANCE_MM: f64 = 0.05;
 
 const ASSET_QIBA_SEG_CLI: &str = "qiba-seg-cli";
 const ASSET_DOSMA_MODEL: &str = "dosma-goyal-sagittal-onnx";
@@ -144,27 +146,58 @@ impl CartilageSegmenter for CliCartilageSegmenter {
         )
         .context("running QIBA MSK cartilage segmentation CLI")?;
 
-        let label_vol = NiftiVolume::read(&labels_nifti)
-            .with_context(|| format!("reading segmentation labels {}", labels_nifti.display()))?;
-        let expected_shape = dess_volume.geometry.shape();
-        if label_vol.shape() != expected_shape {
+        load_validated_cli_labels(&labels_nifti, &dess_volume.geometry)
+    }
+}
+
+fn load_validated_cli_labels(
+    labels_nifti: &Path,
+    expected_geom: &StackGeometry,
+) -> Result<Array3<u16>> {
+    let label_vol = NiftiVolume::read(labels_nifti)
+        .with_context(|| format!("reading segmentation labels {}", labels_nifti.display()))?;
+    let expected_shape = expected_geom.shape();
+    if label_vol.shape() != expected_shape {
+        bail!(
+            "qiba-seg output shape {:?} does not match DESS volume shape {:?}",
+            label_vol.shape(),
+            expected_shape
+        );
+    }
+
+    let expected_affine = expected_geom.voxel_to_ras_affine_mm();
+    let actual_affine = label_vol.affine_ras_mm();
+    for r in 0..3 {
+        for c in 0..3 {
+            let diff = (actual_affine[r][c] - expected_affine[r][c]).abs();
+            if !diff.is_finite() || diff > NIFTI_AFFINE_LINEAR_TOLERANCE {
+                bail!(
+                    "qiba-seg output NIfTI affine orientation/scale mismatch at ({r},{c}): got {}, expected {}",
+                    actual_affine[r][c],
+                    expected_affine[r][c]
+                );
+            }
+        }
+        let origin_diff = (actual_affine[r][3] - expected_affine[r][3]).abs();
+        if !origin_diff.is_finite() || origin_diff > NIFTI_AFFINE_ORIGIN_TOLERANCE_MM {
             bail!(
-                "qiba-seg output shape {:?} does not match DESS volume shape {:?}",
-                label_vol.shape(),
-                expected_shape
+                "qiba-seg output NIfTI affine origin mismatch on axis {r}: got {} mm, expected {} mm",
+                actual_affine[r][3],
+                expected_affine[r][3]
             );
         }
-        let (nx, ny, nz) = expected_shape;
-        let labels = Array3::from_shape_fn((nx, ny, nz), |(c, r, k)| {
-            let v = label_vol.voxel(c, r, k);
-            if v.is_finite() && v > 0.0 {
-                v.round().clamp(0.0, f32::from(u16::MAX)) as u16
-            } else {
-                0
-            }
-        });
-        Ok(labels)
     }
+
+    let (nx, ny, nz) = expected_shape;
+    let labels = Array3::from_shape_fn((nx, ny, nz), |(c, r, k)| {
+        let v = label_vol.voxel(c, r, k);
+        if v.is_finite() && v > 0.0 {
+            v.round().clamp(0.0, f32::from(u16::MAX)) as u16
+        } else {
+            0
+        }
+    });
+    Ok(labels)
 }
 
 /// Execute the QIBA MSK PRIDE workflow using the bundled portable ONNX CLI segmenter.
@@ -349,15 +382,15 @@ pub fn run_with_segmenter(
 
     let (cols, rows, slices) = t1rho_mc.geometry.shape();
     let mid_slice = slices / 2;
-    let mut anatomy_mid = Vec::with_capacity(cols * rows);
+    let mut t1rho_mid = Vec::with_capacity(cols * rows);
     let mut labels_mid = Vec::with_capacity(cols * rows);
     for r in 0..rows {
         for c in 0..cols {
-            anatomy_mid.push(t1rho_mc.volumes[0][[c, r, mid_slice]]);
+            t1rho_mid.push(t1rho_fit.t_map_ms[[c, r, mid_slice]]);
             labels_mid.push(t1rho_proj.labels[[c, r, mid_slice]]);
         }
     }
-    let qc_pixels = render_qc_report_512(&metrics_report, &anatomy_mid, &labels_mid, cols, rows)
+    let qc_pixels = render_qc_report_512(&metrics_report, &t1rho_mid, &labels_mid, cols, rows)
         .context("rendering 512x512 burned-in QIBA MSK QC report")?;
 
     // 7. Write derived Classic MR series at fixed indices S01..S04 (S03 omitted when T2 absent).
@@ -1065,5 +1098,111 @@ mod tests {
             resolved_options: &opts2,
         };
         assert!(run_with_segmenter(&ctx2, &StaticSegmenter { labels: labels2 }).is_err());
+    }
+
+    #[test]
+    fn cli_label_loader_accepts_matching_asymmetric_nifti_and_rejects_flipped_or_translated() {
+        let temp = tempfile::tempdir().unwrap();
+        let exp = temp.path().join("export");
+        fs::create_dir_all(&exp).unwrap();
+        build_synthetic_qiba_fixture(&exp, false, "2.25.4444", "2.25.4444", false);
+        let (cat, _) = probe_directory(&exp, false).unwrap();
+        let dess = assemble_dess_rss_volume(&cat.series["2.25.9501"]).unwrap();
+        let affine = dess.geometry.voxel_to_ras_affine_mm();
+
+        // Asymmetric label at a single corner (col=1, row=2, slice=3) so flips/translations change location.
+        let mut asym = Array3::<f32>::zeros(dess.geometry.shape());
+        asym[[1, 2, 3]] = 2.0;
+
+        let ok_path = temp.path().join("ok.nii.gz");
+        NiftiVolume::write_f32(&ok_path, &asym, affine).unwrap();
+        let loaded = load_validated_cli_labels(&ok_path, &dess.geometry).unwrap();
+        assert_eq!(loaded[[1, 2, 3]], 2);
+        assert_eq!(loaded[[6, 2, 3]], 0);
+
+        // Same shape, X-axis flipped in affine -> must fail closed.
+        let mut flipped = affine;
+        flipped[0][0] = -flipped[0][0];
+        let flip_path = temp.path().join("flipped.nii.gz");
+        NiftiVolume::write_f32(&flip_path, &asym, flipped).unwrap();
+        assert!(load_validated_cli_labels(&flip_path, &dess.geometry).is_err());
+
+        // Same shape, origin translated by 2.0 mm -> must fail closed.
+        let mut translated = affine;
+        translated[0][3] += 2.0;
+        let trans_path = temp.path().join("translated.nii.gz");
+        NiftiVolume::write_f32(&trans_path, &asym, translated).unwrap();
+        assert!(load_validated_cli_labels(&trans_path, &dess.geometry).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cli_segmenter_adapter_validates_physical_grid_on_asymmetric_same_shape_output() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let temp = tempfile::tempdir().unwrap();
+        let exp = temp.path().join("export");
+        let work_ok = temp.path().join("work_ok");
+        let work_bad = temp.path().join("work_bad");
+        fs::create_dir_all(&exp).unwrap();
+        fs::create_dir_all(&work_ok).unwrap();
+        fs::create_dir_all(&work_bad).unwrap();
+
+        build_synthetic_qiba_fixture(&exp, false, "2.25.5555", "2.25.5555", false);
+        let (cat, _) = probe_directory(&exp, false).unwrap();
+        let dess = assemble_dess_rss_volume(&cat.series["2.25.9501"]).unwrap();
+        let affine = dess.geometry.voxel_to_ras_affine_mm();
+
+        let mut asym = Array3::<f32>::zeros(dess.geometry.shape());
+        asym[[2, 1, 4]] = 3.0;
+        let ok_fixture = temp.path().join("fixture_ok.nii.gz");
+        NiftiVolume::write_f32(&ok_fixture, &asym, affine).unwrap();
+
+        let mut flipped_affine = affine;
+        flipped_affine[1][1] = -flipped_affine[1][1];
+        let bad_fixture = temp.path().join("fixture_flipped.nii.gz");
+        NiftiVolume::write_f32(&bad_fixture, &asym, flipped_affine).unwrap();
+
+        let model_path = temp.path().join("model.onnx");
+        fs::write(&model_path, b"dummy").unwrap();
+
+        let cli_ok = temp.path().join("qiba-seg-ok");
+        fs::write(
+            &cli_ok,
+            format!(
+                "#!/bin/sh\nset -eu\ncp \"{}\" \"$4\"\n",
+                ok_fixture.display()
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(&cli_ok, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let seg_ok = CliCartilageSegmenter {
+            cli_exe: cli_ok,
+            model_path: model_path.clone(),
+        };
+        let labels = seg_ok
+            .segment_dess(&dess, &work_ok, "goyal_sagittal")
+            .unwrap();
+        assert_eq!(labels[[2, 1, 4]], 3);
+
+        let cli_bad = temp.path().join("qiba-seg-bad");
+        fs::write(
+            &cli_bad,
+            format!(
+                "#!/bin/sh\nset -eu\ncp \"{}\" \"$4\"\n",
+                bad_fixture.display()
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(&cli_bad, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let seg_bad = CliCartilageSegmenter {
+            cli_exe: cli_bad,
+            model_path,
+        };
+        assert!(seg_bad
+            .segment_dess(&dess, &work_bad, "goyal_sagittal")
+            .is_err());
     }
 }

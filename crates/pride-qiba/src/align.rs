@@ -1,5 +1,5 @@
 //! DESS-to-MAPSS cartilage mask alignment using DICOM `FrameOfReferenceUID` physical LPS
-//! coordinates with dynamic per-axis sub-voxel supersampling.
+//! coordinates with cross-axis Jacobian sub-voxel supersampling.
 
 use std::collections::BTreeMap;
 
@@ -8,7 +8,9 @@ use pride_dicom::pixels::StackGeometry;
 
 use crate::{QibaError, Result};
 
+const MIN_SUPERSAMPLE_FACTOR: usize = 4;
 const MAX_SUPERSAMPLE_FACTOR: usize = 16;
+const BOUNDARY_OVERSAMPLE_MULTIPLIER: f64 = 4.0;
 
 /// Supported DESS-to-MAPSS alignment strategies.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -39,8 +41,9 @@ impl AlignmentMode {
 pub struct ProjectionSummary {
     /// Projected cartilage labels on the MAPSS grid `(columns, rows, slices)`.
     pub labels: Array3<u16>,
-    /// Per-axis sub-voxel supersampling factors `[col, row, slice]` derived from
-    /// `ceil(target_spacing / source_spacing)` using actual inter-slice center steps.
+    /// Per-axis sub-voxel supersampling factors `[col, row, slice]` derived from the target-to-
+    /// source Jacobian column norms (`ceil(4 * ||J_axis||)` clamped to `4..=16`) so oblique and
+    /// translated boundaries resolve the 50% occupancy cutoff accurately.
     pub supersample_factors: [usize; 3],
     /// Count of positive (`> 0`) cartilage voxels on the target MAPSS grid.
     pub positive_voxels: usize,
@@ -49,11 +52,12 @@ pub struct ProjectionSummary {
 /// Project `source_labels` (on `source_geom`, e.g. thin-slice DESS) onto `target_geom` (e.g. thick-
 /// slice MAPSS T1rho) via physical LPS coordinates.
 ///
-/// Enforces matching `FrameOfReferenceUID`, computes dynamic per-axis supersampling
-/// `ceil(target_spacing / source_spacing)` using actual inter-slice center steps (`slice_spacing_mm`),
-/// and applies one unambiguous occupancy rule: a target voxel receives positive label `L` if and
-/// only if `L` covers at least `50%` (`count * 2 >= total_subvoxels`) of its sub-voxel samples;
-/// otherwise it receives `0` (background).
+/// Enforces matching `FrameOfReferenceUID`, computes per-axis supersampling from the composed 3x3
+/// target-to-source Jacobian `J = inv(source_lps_affine) * target_lps_affine` (capturing cross-axis
+/// resolution ratios on oblique grids), accelerates uniform background/interior voxels via exact
+/// 8-corner bounding-box checks, and applies one unambiguous occupancy rule on boundary voxels: a
+/// target voxel receives positive label `L` if and only if `L` covers at least `50%`
+/// (`count * 2 >= total_subvoxels`) of its sub-voxel samples; otherwise it receives `0`.
 ///
 /// # Errors
 /// Returns [`QibaError::DimensionMismatch`], [`QibaError::FrameOfReferenceMismatch`], or
@@ -79,16 +83,7 @@ pub fn project_labels_for_identity(
         });
     }
 
-    let sub_col = supersample_factor(
-        target_geom.plane.column_spacing_mm,
-        source_geom.plane.column_spacing_mm,
-    )?;
-    let sub_row = supersample_factor(
-        target_geom.plane.row_spacing_mm,
-        source_geom.plane.row_spacing_mm,
-    )?;
-    let sub_slc = supersample_factor(target_geom.slice_spacing_mm, source_geom.slice_spacing_mm)?;
-
+    let [sub_col, sub_row, sub_slc] = jacobian_supersample_factors(source_geom, target_geom)?;
     let total_sub = sub_col * sub_row * sub_slc;
     let col_offsets = subvoxel_offsets(sub_col);
     let row_offsets = subvoxel_offsets(sub_row);
@@ -103,6 +98,16 @@ pub fn project_labels_for_identity(
     for tk in 0..tgt_nz {
         for tr in 0..tgt_ny {
             for tc in 0..tgt_nx {
+                if let Some(fast_label) =
+                    fast_classify_target_voxel(source_labels, source_geom, target_geom, tc, tr, tk)
+                {
+                    if fast_label > 0 {
+                        out[[tc, tr, tk]] = fast_label;
+                        positive_voxels += 1;
+                    }
+                    continue;
+                }
+
                 counts.clear();
                 for &dk in &slc_offsets {
                     for &dr in &row_offsets {
@@ -155,21 +160,109 @@ pub fn project_labels_for_identity(
     })
 }
 
-fn supersample_factor(target_spacing_mm: f64, source_spacing_mm: f64) -> Result<usize> {
-    if !target_spacing_mm.is_finite()
-        || !source_spacing_mm.is_finite()
-        || target_spacing_mm <= 0.0
-        || source_spacing_mm <= 0.0
-    {
-        return Err(QibaError::InvalidAlignment {
-            reason: format!(
-                "non-positive voxel spacing (target={target_spacing_mm}, source={source_spacing_mm})"
-            ),
-        });
+/// Fast exact classification of a target voxel by projecting its 8 corners into source voxel
+/// coordinates:
+/// - Returns `Some(0)` if the target voxel's bounding box contains no positive source labels.
+/// - Returns `Some(L)` if the target voxel lies completely inside the source volume and every
+///   source voxel in its bounding box carries the exact same positive label `L`.
+/// - Returns `None` for boundary/mixed voxels requiring fine sub-voxel quadrature.
+fn fast_classify_target_voxel(
+    source_labels: &Array3<u16>,
+    source_geom: &StackGeometry,
+    target_geom: &StackGeometry,
+    tc: usize,
+    tr: usize,
+    tk: usize,
+) -> Option<u16> {
+    let (src_nx, src_ny, src_nz) = source_labels.dim();
+    let mut min_s = [f64::INFINITY; 3];
+    let mut max_s = [f64::NEG_INFINITY; 3];
+    for dc in [-0.5_f64, 0.5] {
+        for dr in [-0.5_f64, 0.5] {
+            for dk in [-0.5_f64, 0.5] {
+                let lps = target_geom.continuous_voxel_to_lps(
+                    tc as f64 + dc,
+                    tr as f64 + dr,
+                    tk as f64 + dk,
+                );
+                let sv = source_geom.lps_to_continuous_voxel(lps);
+                for axis in 0..3 {
+                    min_s[axis] = min_s[axis].min(sv[axis]);
+                    max_s[axis] = max_s[axis].max(sv[axis]);
+                }
+            }
+        }
     }
-    let ratio = (target_spacing_mm / source_spacing_mm).ceil();
-    let clamped = ratio.clamp(1.0, MAX_SUPERSAMPLE_FACTOR as f64) as usize;
-    Ok(clamped)
+
+    let dims = [src_nx, src_ny, src_nz];
+    let completely_inside = (0..3).all(|a| min_s[a] >= -0.5 && max_s[a] <= (dims[a] as f64) - 0.5);
+
+    let lo_c = (min_s[0].floor() as isize - 1).max(0) as usize;
+    let hi_c = (max_s[0].ceil() as isize + 1).min(src_nx as isize - 1);
+    let lo_r = (min_s[1].floor() as isize - 1).max(0) as usize;
+    let hi_r = (max_s[1].ceil() as isize + 1).min(src_ny as isize - 1);
+    let lo_k = (min_s[2].floor() as isize - 1).max(0) as usize;
+    let hi_k = (max_s[2].ceil() as isize + 1).min(src_nz as isize - 1);
+
+    if hi_c < lo_c as isize || hi_r < lo_r as isize || hi_k < lo_k as isize {
+        return Some(0);
+    }
+
+    let mut seen_label: Option<u16> = None;
+    let mut any_zero = false;
+    for sk in lo_k..=(hi_k as usize) {
+        for sr in lo_r..=(hi_r as usize) {
+            for sc in lo_c..=(hi_c as usize) {
+                let lbl = source_labels[[sc, sr, sk]];
+                if lbl == 0 {
+                    any_zero = true;
+                } else {
+                    match seen_label {
+                        None => seen_label = Some(lbl),
+                        Some(prev) if prev == lbl => {}
+                        Some(_) => return None,
+                    }
+                }
+            }
+        }
+    }
+
+    match seen_label {
+        None => Some(0),
+        Some(lbl) if completely_inside && !any_zero => Some(lbl),
+        Some(_) => None,
+    }
+}
+
+/// Compute per-axis sub-voxel supersampling factors from the 3x3 target-to-source Jacobian
+/// `J = inv(source_lps_affine) * target_lps_affine` so cross-axis resolution ratios on oblique
+/// stacks are captured accurately.
+fn jacobian_supersample_factors(
+    source_geom: &StackGeometry,
+    target_geom: &StackGeometry,
+) -> Result<[usize; 3]> {
+    let inv_src = source_geom.inv_lps_affine();
+    let tgt = target_geom.lps_affine();
+
+    let mut factors = [MIN_SUPERSAMPLE_FACTOR; 3];
+    for (tgt_axis, factor_slot) in factors.iter_mut().enumerate() {
+        let mut sq_norm = 0.0_f64;
+        for inv_row in inv_src.iter().take(3) {
+            let j_entry = (0..3).map(|k| inv_row[k] * tgt[k][tgt_axis]).sum::<f64>();
+            sq_norm += j_entry * j_entry;
+        }
+        let span = sq_norm.sqrt();
+        if !span.is_finite() || span <= 0.0 {
+            return Err(QibaError::InvalidAlignment {
+                reason: format!(
+                    "degenerate Jacobian column norm ({span}) on target axis {tgt_axis}"
+                ),
+            });
+        }
+        *factor_slot = ((span * BOUNDARY_OVERSAMPLE_MULTIPLIER).ceil() as usize)
+            .clamp(MIN_SUPERSAMPLE_FACTOR, MAX_SUPERSAMPLE_FACTOR);
+    }
+    Ok(factors)
 }
 
 fn subvoxel_offsets(n: usize) -> Vec<f64> {
@@ -188,18 +281,23 @@ mod tests {
     use pride_dicom::philips::PhilipsIntensityScaling;
     use pride_dicom::CLASSIC_MR_IMAGE_STORAGE;
 
-    fn make_geom(
-        for_uid: &str,
+    struct TestStackSpec<'a> {
+        for_uid: &'a str,
         cols: usize,
         rows: usize,
         pixel_mm: f64,
-        slice_zs: &[f64],
+        origin_xy: [f64; 2],
+        iop: [f64; 6],
+        slice_origins: &'a [[f64; 3]],
         thickness_mm: f64,
-    ) -> StackGeometry {
-        let frames: Vec<FrameRecord> = slice_zs
+    }
+
+    fn make_oriented_geom(spec: TestStackSpec<'_>) -> StackGeometry {
+        let frames: Vec<FrameRecord> = spec
+            .slice_origins
             .iter()
             .enumerate()
-            .map(|(i, &z)| FrameRecord {
+            .map(|(i, &pos)| FrameRecord {
                 path: PathBuf::from(format!("s{i}.dcm")),
                 frame_index: 0,
                 storage_kind: MrStorageKind::ClassicMr,
@@ -207,18 +305,23 @@ mod tests {
                 sop_instance_uid: format!("2.25.1.{i}"),
                 study_instance_uid: "2.25.1".to_string(),
                 series_instance_uid: "2.25.2".to_string(),
-                frame_of_reference_uid: Some(for_uid.to_string()),
+                frame_of_reference_uid: Some(spec.for_uid.to_string()),
                 series_number: Some(1),
                 series_description: None,
                 protocol_name: None,
                 image_type: None,
-                rows: Some(rows),
-                columns: Some(cols),
-                position_lps: Some([0.0, 0.0, z]),
-                orientation_lps: Some([1.0, 0.0, 0.0, 0.0, 1.0, 0.0]),
-                pixel_spacing_mm: Some([pixel_mm, pixel_mm]),
-                slice_thickness_mm: Some(thickness_mm),
+                rows: Some(spec.rows),
+                columns: Some(spec.cols),
+                position_lps: Some([
+                    pos[0] + spec.origin_xy[0],
+                    pos[1] + spec.origin_xy[1],
+                    pos[2],
+                ]),
+                orientation_lps: Some(spec.iop),
+                pixel_spacing_mm: Some([spec.pixel_mm, spec.pixel_mm]),
+                slice_thickness_mm: Some(spec.thickness_mm),
                 echo_time_ms: Some(5.0),
+                echo_number: Some(1),
                 repetition_time_ms: None,
                 flip_angle_deg: None,
                 trigger_time_ms: None,
@@ -237,12 +340,33 @@ mod tests {
         StackGeometry::from_ordered_frames(&refs).unwrap()
     }
 
+    fn make_geom(
+        for_uid: &str,
+        cols: usize,
+        rows: usize,
+        pixel_mm: f64,
+        slice_zs: &[f64],
+        thickness_mm: f64,
+    ) -> StackGeometry {
+        let origins: Vec<[f64; 3]> = slice_zs.iter().map(|&z| [0.0, 0.0, z]).collect();
+        make_oriented_geom(TestStackSpec {
+            for_uid,
+            cols,
+            rows,
+            pixel_mm,
+            origin_xy: [0.0, 0.0],
+            iop: [1.0, 0.0, 0.0, 0.0, 1.0, 0.0],
+            slice_origins: &origins,
+            thickness_mm,
+        })
+    }
+
     #[test]
     fn supersamples_thin_dess_into_thick_mapss_with_half_coverage_threshold() {
-        // Thin DESS: 0.5 mm in-plane, 0.75 mm slices (z = 0.0, 0.75, 1.5, 2.25, 3.0, 3.75, 4.5, 5.25).
+        // Thin DESS: 0.5 mm in-plane, 0.75 mm slices.
         let dess_zs: Vec<f64> = (0..8).map(|i| i as f64 * 0.75).collect();
         let dess_geom = make_geom("2.25.999", 8, 8, 0.5, &dess_zs, 0.75);
-        // Thick MAPSS: 1.0 mm in-plane, 3.0 mm slice step (z = 1.125, 4.125 -> covers z=[0..2.25] & [3..5.25]).
+        // Thick MAPSS: 1.0 mm in-plane, 3.0 mm slice step.
         let mapss_geom = make_geom("2.25.999", 4, 4, 1.0, &[1.125, 4.125], 3.0);
 
         let mut dess_labels = Array3::<u16>::zeros((8, 8, 8));
@@ -254,13 +378,93 @@ mod tests {
                 }
             }
         }
-        // Only fill 1 thin slice at MAPSS voxel (col=3, row=3, slice=1) -> 25% coverage -> must become 0!
+        // Only fill 1 thin slice at MAPSS voxel (col=3, row=3, slice=1) -> 25% coverage -> 0.
         dess_labels[[6, 6, 4]] = 2;
 
         let proj = project_labels_for_identity(&dess_labels, &dess_geom, &mapss_geom).unwrap();
-        assert_eq!(proj.supersample_factors, [2, 2, 4]);
+        assert_eq!(proj.supersample_factors, [8, 8, 16]);
         assert_eq!(proj.labels[[1, 1, 0]], 1);
         assert_eq!(proj.labels[[3, 3, 1]], 0);
+    }
+
+    #[test]
+    fn translated_grid_rejects_37_percent_overlap_and_accepts_above_50_percent() {
+        // Source: 1 mm isotropic cells at x = 0, 1, 2; label 1 only at (0, 0, 0) covering x in [-0.5, 0.5].
+        let src_geom = make_geom("2.25.777", 3, 2, 1.0, &[0.0, 1.0], 1.0);
+        let mut src_labels = Array3::<u16>::zeros((3, 2, 2));
+        src_labels[[0, 0, 0]] = 1;
+        src_labels[[0, 1, 0]] = 1;
+
+        // Target cell width = 2 mm centered at x = 0.76 -> spans [-0.24, 1.76], overlapping source
+        // cell [-0.5, 0.5] by 0.74 / 2.0 = 37% (< 50%) -> MUST be rejected (0).
+        let tgt_37 = make_oriented_geom(TestStackSpec {
+            for_uid: "2.25.777",
+            cols: 2,
+            rows: 1,
+            pixel_mm: 2.0,
+            origin_xy: [0.76, 0.5],
+            iop: [1.0, 0.0, 0.0, 0.0, 1.0, 0.0],
+            slice_origins: &[[0.0, 0.0, 0.0], [0.0, 0.0, 1.0]],
+            thickness_mm: 1.0,
+        });
+        let proj_37 = project_labels_for_identity(&src_labels, &src_geom, &tgt_37).unwrap();
+        assert_eq!(proj_37.labels[[0, 0, 0]], 0);
+
+        // Source label across x = 0, 1 ([-0.5, 1.5]) with target 2 mm cell centered at x = 0.25
+        // ([-0.75, 1.25]) -> overlap = 1.75 / 2.0 = 87.5% -> MUST be accepted (1).
+        src_labels[[1, 0, 0]] = 1;
+        src_labels[[1, 1, 0]] = 1;
+        let tgt_hi = make_oriented_geom(TestStackSpec {
+            for_uid: "2.25.777",
+            cols: 2,
+            rows: 1,
+            pixel_mm: 2.0,
+            origin_xy: [0.25, 0.5],
+            iop: [1.0, 0.0, 0.0, 0.0, 1.0, 0.0],
+            slice_origins: &[[0.0, 0.0, 0.0], [0.0, 0.0, 1.0]],
+            thickness_mm: 1.0,
+        });
+        let proj_hi = project_labels_for_identity(&src_labels, &src_geom, &tgt_hi).unwrap();
+        assert_eq!(proj_hi.labels[[0, 0, 0]], 1);
+    }
+
+    #[test]
+    fn oblique_cross_axis_grid_computes_jacobian_supersampling_and_classifies_accurately() {
+        // Source: axial stack with coarse in-plane 2.0 mm and fine Z slices every 0.5 mm.
+        let src_zs: Vec<f64> = (0..8).map(|i| i as f64 * 0.5).collect();
+        let src_geom = make_geom("2.25.888", 4, 4, 2.0, &src_zs, 0.5);
+        // Target: orthogonal (sagittal-like) orientation whose column axis runs along source Z
+        // (cross-axis ratio = 2.0 / 0.5 = 4.0 even though nominal pixel spacing is 2.0 vs 2.0!).
+        // slice_normal = [0,0,1] x [0,1,0] = [-1,0,0], so x=2 -> x=0 ascends along slice_normal.
+        let tgt_geom = make_oriented_geom(TestStackSpec {
+            for_uid: "2.25.888",
+            cols: 2,
+            rows: 2,
+            pixel_mm: 2.0,
+            origin_xy: [0.0, 0.0],
+            iop: [0.0, 0.0, 1.0, 0.0, 1.0, 0.0],
+            slice_origins: &[[2.0, 0.0, 0.75], [0.0, 0.0, 0.75]],
+            thickness_mm: 2.0,
+        });
+        let mut src_labels = Array3::<u16>::zeros((4, 4, 8));
+        // Label 1 occupies z = 0.0, 0.5, 1.0 (3 thin slices = 1.5 mm out of target col span 2.0 mm = 75%).
+        for k in 0..3 {
+            for r in 0..2 {
+                src_labels[[0, r, k]] = 1;
+            }
+        }
+        // Label 2 occupies only 1 thin slice at x=2.0 (z = 0.0 -> 0.5 mm out of 2.0 mm = 25% -> 0).
+        for r in 0..2 {
+            src_labels[[1, r, 0]] = 2;
+        }
+
+        let proj = project_labels_for_identity(&src_labels, &src_geom, &tgt_geom).unwrap();
+        // Target col axis spans 4 source Z voxels -> Jacobian supersampling must hit 16 (4 * 4).
+        assert_eq!(proj.supersample_factors[0], 16);
+        // Target slice 1 sits at x=0, z in [-0.25, 1.75] (75% label 1) -> accepted as 1.
+        assert_eq!(proj.labels[[0, 0, 1]], 1);
+        // Target slice 0 sits at x=2, z in [-0.25, 1.75] (25% label 2) -> rejected as 0.
+        assert_eq!(proj.labels[[0, 0, 0]], 0);
     }
 
     #[test]

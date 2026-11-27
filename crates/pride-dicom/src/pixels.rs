@@ -4,6 +4,7 @@
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 
+use dicom::core::PrimitiveValue;
 use dicom::dictionary_std::tags;
 use dicom::object::InMemDicomObject;
 use ndarray::Array3;
@@ -21,7 +22,6 @@ const SLICE_POSITION_TOLERANCE_MM: f64 = 0.05;
 const SLICE_SPACING_TOLERANCE_MM: f64 = 0.05;
 const TIMING_QUANT_US: f64 = 1000.0;
 const TIMING_SPREAD_TOLERANCE_MS: f64 = 1e-3;
-const POSITION_QUANT_TENTH_MM: f64 = 10.0;
 
 /// Validated 3D physical LPS geometry of an ordered Classic MR slice stack.
 #[derive(Debug, Clone, PartialEq)]
@@ -139,10 +139,16 @@ impl StackGeometry {
         }
 
         let (slice_step_lps, slice_spacing_mm) = if slice_positions_lps.len() >= 2 {
+            let n = slice_positions_lps.len();
             let p0 = slice_positions_lps[0];
-            let p1 = slice_positions_lps[1];
-            let step = [p1[0] - p0[0], p1[1] - p0[1], p1[2] - p0[2]];
-            let step_normal = projections[1] - projections[0];
+            let p_last = slice_positions_lps[n - 1];
+            let span = (n - 1) as f64;
+            let step = [
+                (p_last[0] - p0[0]) / span,
+                (p_last[1] - p0[1]) / span,
+                (p_last[2] - p0[2]) / span,
+            ];
+            let step_normal = (projections[n - 1] - projections[0]) / span;
             if !step_normal.is_finite() || step_normal <= SLICE_POSITION_TOLERANCE_MM {
                 return Err(DicomError::InvalidGeometry {
                     reason: format!(
@@ -150,7 +156,7 @@ impl StackGeometry {
                     ),
                 });
             }
-            for i in 1..slice_positions_lps.len() {
+            for i in 1..n {
                 let d_proj = projections[i] - projections[i - 1];
                 if d_proj <= SLICE_POSITION_TOLERANCE_MM {
                     return Err(DicomError::InvalidGeometry {
@@ -169,12 +175,12 @@ impl StackGeometry {
                     slice_positions_lps[i][1] - expected_pos[1],
                     slice_positions_lps[i][2] - expected_pos[2],
                 ]);
-                if delta > SLICE_SPACING_TOLERANCE_MM * (i as f64).max(1.0)
+                if delta > SLICE_POSITION_TOLERANCE_MM
                     || (d_proj - step_normal).abs() > SLICE_SPACING_TOLERANCE_MM
                 {
                     return Err(DicomError::InvalidGeometry {
                         reason: format!(
-                            "non-uniform slice spacing at slice {i}: step {d_proj:.4} mm vs initial {step_normal:.4} mm (position drift {delta:.4} mm)"
+                            "non-uniform slice geometry at slice {i}: step {d_proj:.4} mm vs mean {step_normal:.4} mm (affine residual {delta:.4} mm > {SLICE_POSITION_TOLERANCE_MM} mm)"
                         ),
                     });
                 }
@@ -267,6 +273,16 @@ impl StackGeometry {
         })
     }
 
+    /// 4x4 voxel-to-LPS affine in millimeters.
+    pub fn lps_affine(&self) -> [[f64; 4]; 4] {
+        self.lps_affine
+    }
+
+    /// 4x4 LPS-to-voxel inverse affine in millimeters.
+    pub fn inv_lps_affine(&self) -> [[f64; 4]; 4] {
+        self.inv_lps_affine
+    }
+
     /// 4x4 voxel-to-RAS affine in millimeters (`diag(-1, -1, +1) * lps_affine`).
     pub fn voxel_to_ras_affine_mm(&self) -> [[f64; 4]; 4] {
         [
@@ -309,15 +325,18 @@ pub struct MultiContrastVolume {
     pub earliest_contrast_slice_paths: Vec<PathBuf>,
 }
 
-/// Estimate the contrast/echo count of a series by counting frames sharing identical quantized
-/// physical LPS slice positions (`0.1 mm` grid), taking the minimum count across unique positions.
+/// Estimate the contrast/echo count of a series by clustering frames whose physical LPS positions
+/// coincide within [`SLICE_POSITION_TOLERANCE_MM`] (`0.05 mm`), taking the minimum count across
+/// unique slice clusters.
 ///
-/// Returns `0` if `frames` is empty or any frame lacks `ImagePositionPatient`.
+/// Matches the same `0.05 mm` Euclidean tolerance enforced during multi-contrast stack assembly so
+/// rounding-bin boundaries (e.g. `0.049`, `0.050`, `0.051 mm`) never split a single physical slice.
+/// Returns `0` if `frames` is empty or any frame lacks finite `ImagePositionPatient`.
 pub fn estimate_series_contrast_count(frames: &[FrameRecord]) -> usize {
     if frames.is_empty() {
         return 0;
     }
-    let mut counts: BTreeMap<[i64; 3], usize> = BTreeMap::new();
+    let mut clusters: Vec<([f64; 3], usize)> = Vec::new();
     for frame in frames {
         let Some(pos) = frame.position_lps else {
             return 0;
@@ -325,14 +344,16 @@ pub fn estimate_series_contrast_count(frames: &[FrameRecord]) -> usize {
         if !pos.iter().all(|v| v.is_finite()) {
             return 0;
         }
-        let key = [
-            (pos[0] * POSITION_QUANT_TENTH_MM).round() as i64,
-            (pos[1] * POSITION_QUANT_TENTH_MM).round() as i64,
-            (pos[2] * POSITION_QUANT_TENTH_MM).round() as i64,
-        ];
-        *counts.entry(key).or_insert(0) += 1;
+        if let Some((_, count)) = clusters.iter_mut().find(|(anchor, _)| {
+            norm([pos[0] - anchor[0], pos[1] - anchor[1], pos[2] - anchor[2]])
+                <= SLICE_POSITION_TOLERANCE_MM
+        }) {
+            *count += 1;
+        } else {
+            clusters.push((pos, 1));
+        }
     }
-    counts.values().copied().min().unwrap_or(0)
+    clusters.iter().map(|(_, count)| *count).min().unwrap_or(0)
 }
 
 /// Decode one uncompressed Classic MR frame from disk into Philips Floating-Point (FP) signal
@@ -451,78 +472,111 @@ fn decode_uncompressed_pixels_fp(
             attribute: "PixelData",
             detail: "missing PixelData element".to_string(),
         })?;
-    let raw_bytes = pixel_el
-        .to_bytes()
-        .map_err(|err| DicomError::InvalidAttribute {
-            path: frame.path.clone(),
-            attribute: "PixelData",
-            detail: format!("cannot read uncompressed PixelData bytes: {err}"),
-        })?;
-    if raw_bytes.len() < expected_bytes || raw_bytes.len() > expected_bytes + 1 {
-        return Err(DicomError::InvalidAttribute {
-            path: frame.path.clone(),
-            attribute: "PixelData",
-            detail: format!(
-                "PixelData byte length {} does not match {}x{}x{} ({} bytes)",
-                raw_bytes.len(),
-                rows,
-                cols,
-                bytes_per_sample,
-                expected_bytes
-            ),
-        });
-    }
 
     let shift = u32::from((high_bit + 1) - bits_stored);
     let mask = (1_u32 << u32::from(bits_stored)) - 1;
     let sign_bit = 1_u32 << u32::from(bits_stored - 1);
     let sign_sub = 1_i32 << u32::from(bits_stored);
 
+    let decode_sample = |raw_word: u32| -> Result<f32> {
+        let masked = (raw_word >> shift) & mask;
+        let stored_f64 = if pixel_rep == 1 && (masked & sign_bit) != 0 {
+            f64::from((masked as i32) - sign_sub)
+        } else {
+            f64::from(masked)
+        };
+        let fp = frame.intensity_scaling.decode_floating_point(stored_f64)?;
+        let fp32 = fp as f32;
+        if !fp32.is_finite() {
+            return Err(DicomError::Scaling {
+                reason: format!(
+                    "decoded non-finite FP pixel value in '{}'",
+                    frame.path.display()
+                ),
+            });
+        }
+        Ok(fp32)
+    };
+
     let mut out = Vec::with_capacity(pixel_count);
     if bits_allocated == 16 {
-        for &[lo, hi] in raw_bytes[..expected_bytes].as_chunks::<2>().0 {
-            let raw_u16 = if big_endian {
-                u16::from_be_bytes([lo, hi])
-            } else {
-                u16::from_le_bytes([lo, hi])
-            };
-            let masked = (u32::from(raw_u16) >> shift) & mask;
-            let stored_f64 = if pixel_rep == 1 && (masked & sign_bit) != 0 {
-                f64::from((masked as i32) - sign_sub)
-            } else {
-                f64::from(masked)
-            };
-            let fp = frame.intensity_scaling.decode_floating_point(stored_f64)?;
-            let fp32 = fp as f32;
-            if !fp32.is_finite() {
-                return Err(DicomError::Scaling {
-                    reason: format!(
-                        "decoded non-finite FP pixel value in '{}'",
-                        frame.path.display()
-                    ),
+        // dicom-rs already decodes `VR::OW` PixelData into native-endian `PrimitiveValue::U16`
+        // words even for Explicit VR Big Endian transfer syntaxes; only raw byte buffers (`VR::OB`
+        // / `PrimitiveValue::U8`) require transfer-syntax endianness decoding.
+        match pixel_el.value().primitive() {
+            Some(PrimitiveValue::U16(words)) => {
+                if words.len() != pixel_count {
+                    return Err(DicomError::InvalidAttribute {
+                        path: frame.path.clone(),
+                        attribute: "PixelData",
+                        detail: format!(
+                            "PixelData u16 word count {} does not match {}x{} ({pixel_count})",
+                            words.len(),
+                            rows,
+                            cols
+                        ),
+                    });
+                }
+                for &word in words {
+                    out.push(decode_sample(u32::from(word))?);
+                }
+            }
+            Some(PrimitiveValue::U8(raw_bytes)) => {
+                if raw_bytes.len() < expected_bytes || raw_bytes.len() > expected_bytes + 1 {
+                    return Err(DicomError::InvalidAttribute {
+                        path: frame.path.clone(),
+                        attribute: "PixelData",
+                        detail: format!(
+                            "PixelData byte length {} does not match {}x{}x{} ({} bytes)",
+                            raw_bytes.len(),
+                            rows,
+                            cols,
+                            bytes_per_sample,
+                            expected_bytes
+                        ),
+                    });
+                }
+                for &[b0, b1] in raw_bytes[..expected_bytes].as_chunks::<2>().0 {
+                    let raw_u16 = if big_endian {
+                        u16::from_be_bytes([b0, b1])
+                    } else {
+                        u16::from_le_bytes([b0, b1])
+                    };
+                    out.push(decode_sample(u32::from(raw_u16))?);
+                }
+            }
+            _ => {
+                return Err(DicomError::InvalidAttribute {
+                    path: frame.path.clone(),
+                    attribute: "PixelData",
+                    detail: "unsupported uncompressed 16-bit PixelData representation".to_string(),
                 });
             }
-            out.push(fp32);
         }
     } else {
+        let raw_bytes = pixel_el
+            .to_bytes()
+            .map_err(|err| DicomError::InvalidAttribute {
+                path: frame.path.clone(),
+                attribute: "PixelData",
+                detail: format!("cannot read uncompressed 8-bit PixelData bytes: {err}"),
+            })?;
+        if raw_bytes.len() < expected_bytes || raw_bytes.len() > expected_bytes + 1 {
+            return Err(DicomError::InvalidAttribute {
+                path: frame.path.clone(),
+                attribute: "PixelData",
+                detail: format!(
+                    "PixelData byte length {} does not match {}x{}x{} ({} bytes)",
+                    raw_bytes.len(),
+                    rows,
+                    cols,
+                    bytes_per_sample,
+                    expected_bytes
+                ),
+            });
+        }
         for &byte in &raw_bytes[..expected_bytes] {
-            let masked = (u32::from(byte) >> shift) & mask;
-            let stored_f64 = if pixel_rep == 1 && (masked & sign_bit) != 0 {
-                f64::from((masked as i32) - sign_sub)
-            } else {
-                f64::from(masked)
-            };
-            let fp = frame.intensity_scaling.decode_floating_point(stored_f64)?;
-            let fp32 = fp as f32;
-            if !fp32.is_finite() {
-                return Err(DicomError::Scaling {
-                    reason: format!(
-                        "decoded non-finite FP pixel value in '{}'",
-                        frame.path.display()
-                    ),
-                });
-            }
-            out.push(fp32);
+            out.push(decode_sample(u32::from(byte))?);
         }
     }
 
@@ -703,6 +757,19 @@ pub fn assemble_dess_rss_volume(frames: &[FrameRecord]) -> Result<SingleVolume> 
 }
 
 fn split_dess_echo_groups(frames: &[FrameRecord]) -> Result<Vec<Vec<&FrameRecord>>> {
+    let mut by_echo_num: BTreeMap<i64, Vec<&FrameRecord>> = BTreeMap::new();
+    let all_have_echo_num = frames.iter().all(|f| f.echo_number.is_some());
+    if all_have_echo_num {
+        for frame in frames {
+            if let Some(en) = frame.echo_number {
+                by_echo_num.entry(en).or_default().push(frame);
+            }
+        }
+        if by_echo_num.len() >= 2 {
+            return Ok(by_echo_num.into_values().collect());
+        }
+    }
+
     let mut by_te: BTreeMap<i64, Vec<&FrameRecord>> = BTreeMap::new();
     let all_have_te = frames
         .iter()
@@ -1262,5 +1329,296 @@ mod tests {
         assert_eq!(dess.geometry.shape(), (2, 2, 2));
         // sqrt(30^2 + 40^2) = 50.0
         assert!((dess.data[[0, 0, 0]] - 50.0).abs() < 1e-3);
+    }
+
+    #[test]
+    fn decodes_explicit_vr_big_endian_ow_pixels_without_double_swapping() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("be.dcm");
+        let mut obj = InMemDicomObject::new_empty();
+        put_s(
+            &mut obj,
+            tags::SOP_CLASS_UID,
+            VR::UI,
+            CLASSIC_MR_IMAGE_STORAGE,
+        );
+        put_s(&mut obj, tags::SOP_INSTANCE_UID, VR::UI, "2.25.810.1");
+        put_s(&mut obj, tags::STUDY_INSTANCE_UID, VR::UI, "2.25.810");
+        put_s(&mut obj, tags::SERIES_INSTANCE_UID, VR::UI, "2.25.811");
+        put_s(&mut obj, tags::FRAME_OF_REFERENCE_UID, VR::UI, "2.25.812");
+        put_s(
+            &mut obj,
+            tags::IMAGE_ORIENTATION_PATIENT,
+            VR::DS,
+            "1\\0\\0\\0\\1\\0",
+        );
+        put_s(&mut obj, tags::IMAGE_POSITION_PATIENT, VR::DS, "0\\0\\0");
+        put_s(&mut obj, tags::PIXEL_SPACING, VR::DS, "1\\1");
+        put_s(&mut obj, tags::SLICE_THICKNESS, VR::DS, "1");
+        put_s(&mut obj, tags::RESCALE_SLOPE, VR::DS, "1");
+        put_s(&mut obj, tags::RESCALE_INTERCEPT, VR::DS, "0");
+        obj.put_element(DataElement::new(
+            tags::ROWS,
+            VR::US,
+            PrimitiveValue::from(2_u16),
+        ));
+        obj.put_element(DataElement::new(
+            tags::COLUMNS,
+            VR::US,
+            PrimitiveValue::from(2_u16),
+        ));
+        obj.put_element(DataElement::new(
+            tags::BITS_ALLOCATED,
+            VR::US,
+            PrimitiveValue::from(16_u16),
+        ));
+        obj.put_element(DataElement::new(
+            tags::BITS_STORED,
+            VR::US,
+            PrimitiveValue::from(16_u16),
+        ));
+        obj.put_element(DataElement::new(
+            tags::HIGH_BIT,
+            VR::US,
+            PrimitiveValue::from(15_u16),
+        ));
+        obj.put_element(DataElement::new(
+            tags::PIXEL_REPRESENTATION,
+            VR::US,
+            PrimitiveValue::from(0_u16),
+        ));
+        obj.put_element(DataElement::new(
+            tags::SAMPLES_PER_PIXEL,
+            VR::US,
+            PrimitiveValue::from(1_u16),
+        ));
+        put_s(
+            &mut obj,
+            tags::PHOTOMETRIC_INTERPRETATION,
+            VR::CS,
+            "MONOCHROME2",
+        );
+        // Unequal bytes: 0x0102 = 258, 0x0304 = 772, 0x0506 = 1286, 0x0708 = 1800.
+        obj.put_element(DataElement::new(
+            tags::PIXEL_DATA,
+            VR::OW,
+            PrimitiveValue::U16(vec![0x0102, 0x0304, 0x0506, 0x0708].into()),
+        ));
+        obj.with_meta(
+            FileMetaTableBuilder::new()
+                .transfer_syntax(EXPLICIT_VR_BIG_ENDIAN_RETIRED)
+                .media_storage_sop_class_uid(CLASSIC_MR_IMAGE_STORAGE)
+                .media_storage_sop_instance_uid("2.25.810.1"),
+        )
+        .unwrap()
+        .write_to_file(&path)
+        .unwrap();
+
+        let cat = DicomCatalog::scan(dir.path()).unwrap();
+        let frame = &cat.series["2.25.811"][0];
+        let fp = decode_classic_frame_fp(frame).unwrap();
+        assert_eq!(fp, vec![258.0, 772.0, 1286.0, 1800.0]);
+    }
+
+    #[test]
+    fn stack_geometry_rejects_progressive_in_plane_drift_across_long_stack() {
+        use crate::philips::PhilipsIntensityScaling;
+
+        // 100 slices with uniform Z step (1.0 mm) but progressive X drift (0.04 mm/slice = 3.96 mm
+        // cumulative drift, curved so endpoint-interpolated affine disagrees with mid-stack slices).
+        let frames: Vec<FrameRecord> = (0..100)
+            .map(|i| {
+                let t = i as f64;
+                // Quadratic drift: 0 at i=0 and i=99, peaks at +1.0 mm at i=50.
+                let x_drift = 4.0 * (t / 99.0) * (1.0 - t / 99.0);
+                FrameRecord {
+                    path: PathBuf::from(format!("s{i}.dcm")),
+                    frame_index: 0,
+                    storage_kind: MrStorageKind::ClassicMr,
+                    sop_class_uid: CLASSIC_MR_IMAGE_STORAGE.to_string(),
+                    sop_instance_uid: format!("2.25.820.{i}"),
+                    study_instance_uid: "2.25.820".to_string(),
+                    series_instance_uid: "2.25.821".to_string(),
+                    frame_of_reference_uid: Some("2.25.822".to_string()),
+                    series_number: Some(1),
+                    series_description: None,
+                    protocol_name: None,
+                    image_type: None,
+                    rows: Some(4),
+                    columns: Some(4),
+                    position_lps: Some([x_drift, 0.0, t]),
+                    orientation_lps: Some([1.0, 0.0, 0.0, 0.0, 1.0, 0.0]),
+                    pixel_spacing_mm: Some([1.0, 1.0]),
+                    slice_thickness_mm: Some(1.0),
+                    echo_time_ms: Some(5.0),
+                    echo_number: Some(1),
+                    repetition_time_ms: None,
+                    flip_angle_deg: None,
+                    trigger_time_ms: None,
+                    inversion_time_ms: None,
+                    temporal_position: None,
+                    in_stack_position_number: None,
+                    intensity_scaling: PhilipsIntensityScaling {
+                        rescale_slope: 1.0,
+                        rescale_intercept: 0.0,
+                        scale_slope: None,
+                        scale_intercept: None,
+                    },
+                }
+            })
+            .collect();
+        let refs: Vec<&FrameRecord> = frames.iter().collect();
+        assert!(StackGeometry::from_ordered_frames(&refs).is_err());
+    }
+
+    #[test]
+    fn contrast_clustering_keeps_sub_tolerance_positions_in_same_slice() {
+        use crate::philips::PhilipsIntensityScaling;
+
+        let make_frame = |i: usize, z: f64| FrameRecord {
+            path: PathBuf::from(format!("f{i}.dcm")),
+            frame_index: 0,
+            storage_kind: MrStorageKind::ClassicMr,
+            sop_class_uid: CLASSIC_MR_IMAGE_STORAGE.to_string(),
+            sop_instance_uid: format!("2.25.830.{i}"),
+            study_instance_uid: "2.25.830".to_string(),
+            series_instance_uid: "2.25.831".to_string(),
+            frame_of_reference_uid: Some("2.25.832".to_string()),
+            series_number: Some(1),
+            series_description: None,
+            protocol_name: None,
+            image_type: None,
+            rows: Some(2),
+            columns: Some(2),
+            position_lps: Some([0.0, 0.0, z]),
+            orientation_lps: Some([1.0, 0.0, 0.0, 0.0, 1.0, 0.0]),
+            pixel_spacing_mm: Some([1.0, 1.0]),
+            slice_thickness_mm: Some(3.0),
+            echo_time_ms: Some(5.0),
+            echo_number: None,
+            repetition_time_ms: None,
+            flip_angle_deg: None,
+            trigger_time_ms: Some((i as f64) * 10.0),
+            inversion_time_ms: None,
+            temporal_position: None,
+            in_stack_position_number: None,
+            intensity_scaling: PhilipsIntensityScaling {
+                rescale_slope: 1.0,
+                rescale_intercept: 0.0,
+                scale_slope: None,
+                scale_intercept: None,
+            },
+        };
+        let frames = vec![
+            make_frame(0, 0.049),
+            make_frame(1, 0.050),
+            make_frame(2, 0.051),
+        ];
+        assert_eq!(estimate_series_contrast_count(&frames), 3);
+    }
+
+    #[test]
+    fn dess_uses_echo_numbers_when_echo_time_is_equal_and_temporal_position_absent() {
+        let dir = tempfile::tempdir().unwrap();
+        for (echo_num, fp_val) in [(1_i64, 60.0_f64), (2_i64, 80.0_f64)] {
+            for (si, &z) in [0.0, 0.7].iter().enumerate() {
+                let path = dir.path().join(format!("e{echo_num}_s{si}.dcm"));
+                let mut obj = InMemDicomObject::new_empty();
+                put_s(
+                    &mut obj,
+                    tags::SOP_CLASS_UID,
+                    VR::UI,
+                    CLASSIC_MR_IMAGE_STORAGE,
+                );
+                put_s(
+                    &mut obj,
+                    tags::SOP_INSTANCE_UID,
+                    VR::UI,
+                    &format!("2.25.840.{echo_num}.{si}"),
+                );
+                put_s(&mut obj, tags::STUDY_INSTANCE_UID, VR::UI, "2.25.840");
+                put_s(&mut obj, tags::SERIES_INSTANCE_UID, VR::UI, "2.25.841");
+                put_s(&mut obj, tags::FRAME_OF_REFERENCE_UID, VR::UI, "2.25.842");
+                put_s(
+                    &mut obj,
+                    tags::IMAGE_ORIENTATION_PATIENT,
+                    VR::DS,
+                    "1\\0\\0\\0\\1\\0",
+                );
+                put_s(
+                    &mut obj,
+                    tags::IMAGE_POSITION_PATIENT,
+                    VR::DS,
+                    &format!("0\\0\\{z}"),
+                );
+                put_s(&mut obj, tags::PIXEL_SPACING, VR::DS, "0.5\\0.5");
+                put_s(&mut obj, tags::SLICE_THICKNESS, VR::DS, "0.7");
+                // Identical EchoTime across both echoes, no TemporalPositionIdentifier — only EchoNumbers differs!
+                put_s(&mut obj, tags::ECHO_TIME, VR::DS, "6.0");
+                put_s(&mut obj, tags::ECHO_NUMBERS, VR::IS, &echo_num.to_string());
+                put_s(&mut obj, tags::RESCALE_SLOPE, VR::DS, "1");
+                put_s(&mut obj, tags::RESCALE_INTERCEPT, VR::DS, "0");
+                obj.put_element(DataElement::new(
+                    tags::ROWS,
+                    VR::US,
+                    PrimitiveValue::from(2_u16),
+                ));
+                obj.put_element(DataElement::new(
+                    tags::COLUMNS,
+                    VR::US,
+                    PrimitiveValue::from(2_u16),
+                ));
+                obj.put_element(DataElement::new(
+                    tags::BITS_ALLOCATED,
+                    VR::US,
+                    PrimitiveValue::from(16_u16),
+                ));
+                obj.put_element(DataElement::new(
+                    tags::BITS_STORED,
+                    VR::US,
+                    PrimitiveValue::from(16_u16),
+                ));
+                obj.put_element(DataElement::new(
+                    tags::HIGH_BIT,
+                    VR::US,
+                    PrimitiveValue::from(15_u16),
+                ));
+                obj.put_element(DataElement::new(
+                    tags::PIXEL_REPRESENTATION,
+                    VR::US,
+                    PrimitiveValue::from(0_u16),
+                ));
+                obj.put_element(DataElement::new(
+                    tags::SAMPLES_PER_PIXEL,
+                    VR::US,
+                    PrimitiveValue::from(1_u16),
+                ));
+                put_s(
+                    &mut obj,
+                    tags::PHOTOMETRIC_INTERPRETATION,
+                    VR::CS,
+                    "MONOCHROME2",
+                );
+                obj.put_element(DataElement::new(
+                    tags::PIXEL_DATA,
+                    VR::OW,
+                    PrimitiveValue::U16(vec![fp_val as u16; 4].into()),
+                ));
+                obj.with_meta(
+                    FileMetaTableBuilder::new()
+                        .transfer_syntax(uids::EXPLICIT_VR_LITTLE_ENDIAN)
+                        .media_storage_sop_class_uid(CLASSIC_MR_IMAGE_STORAGE)
+                        .media_storage_sop_instance_uid(format!("2.25.840.{echo_num}.{si}")),
+                )
+                .unwrap()
+                .write_to_file(&path)
+                .unwrap();
+            }
+        }
+        let cat = DicomCatalog::scan(dir.path()).unwrap();
+        let dess = assemble_dess_rss_volume(&cat.series["2.25.841"]).unwrap();
+        assert_eq!(dess.echo_count, 2);
+        // sqrt(60^2 + 80^2) = 100.0
+        assert!((dess.data[[0, 0, 0]] - 100.0).abs() < 1e-3);
     }
 }
