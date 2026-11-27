@@ -80,6 +80,19 @@ pub struct InputSpec {
     pub roles: Vec<InputRoleSpec>,
 }
 
+/// Explicit DICOM attribute carrying per-contrast acquisition timing (ms) for multi-contrast
+/// quantitative fitting. Configured per input role rather than guessed by a fallback chain.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TimingSource {
+    /// `TriggerTime (0018,1060)` (or Enhanced `NominalCardiacTriggerDelayTime`).
+    TriggerTime,
+    /// `EchoTime (0018,0081)` (or Enhanced `EffectiveEchoTime`).
+    EchoTime,
+    /// `InversionTime (0018,0082)` (or Enhanced `InversionTimes[0]`).
+    InversionTime,
+}
+
 /// Declarative selector for one logical input role inside a multi-series PRIDE export.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct InputRoleSpec {
@@ -94,6 +107,9 @@ pub struct InputRoleSpec {
     /// Minimum distinct echo/contrast groups required for this role.
     #[serde(default = "default_one")]
     pub min_contrasts: usize,
+    /// Explicit DICOM timing tag carrying spin-lock / preparation / echo times (ms) for this role.
+    #[serde(default)]
+    pub timing_source: Option<TimingSource>,
 }
 
 const fn default_one() -> usize {
@@ -254,6 +270,24 @@ impl AppManifest {
         if self.inputs.min_series == 0 || self.inputs.min_series > self.inputs.max_series {
             return Err(fail("inputs.min_series must be >= 1 and <= max_series"));
         }
+        let mut role_ids = BTreeSet::new();
+        for role in &self.inputs.roles {
+            if !is_valid_option_token(&role.id) {
+                return Err(fail(&format!(
+                    "input role id '{}' must be non-empty ASCII alphanumeric, '_' or '-'",
+                    role.id
+                )));
+            }
+            if !role_ids.insert(role.id.as_str()) {
+                return Err(fail(&format!("duplicate input role id '{}'", role.id)));
+            }
+            if role.min_contrasts == 0 {
+                return Err(fail(&format!(
+                    "input role '{}' min_contrasts must be >= 1",
+                    role.id
+                )));
+            }
+        }
         if !is_safe_single_component(&self.pride.install_dir)
             || !is_safe_single_component(&self.pride.work_dir_name)
         {
@@ -317,6 +351,15 @@ impl AppManifest {
                     "quantitative output '{}' must specify ucum_unit",
                     output.id
                 )));
+            }
+            if let Some(ref raw_slope) = output.fixed_slope {
+                let parsed: std::result::Result<f64, _> = raw_slope.parse();
+                if !parsed.is_ok_and(|v| v.is_finite() && v > 0.0) {
+                    return Err(fail(&format!(
+                        "output '{}' fixed_slope '{raw_slope}' must be a finite positive number",
+                        output.id
+                    )));
+                }
             }
         }
 

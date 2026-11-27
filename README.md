@@ -2,7 +2,7 @@
 
 Generalized Philips PRIDE framework and offline Windows deployment bundles for [Neurodesk](https://www.neurodesk.org/) applications.
 
-This repository unifies the patterns proven in `jakobmeineke/qsmxtpride` and `stebo85/pride_synthseg` into one shared Rust workspace (`pride-core`, `pride-dicom`, `pride-runner`), one universal ~25-line Perl trampoline (`perl/pride-launch.pl`), declarative per-app manifests (`apps/<app>/app.toml`), and reproducible offline Windows bundles.
+This repository unifies the patterns proven in `jakobmeineke/qsmxtpride` and `stebo85/pride_synthseg` into one shared Rust workspace (`pride-core`, `pride-dicom`, `pride-qiba`, `pride-runner`), one universal ~25-line Perl trampoline (`perl/pride-launch.pl`), declarative per-app manifests (`apps/<app>/app.toml`), and reproducible offline Windows bundles.
 
 ## Why one shared framework?
 
@@ -10,6 +10,7 @@ Philips PRIDE runs on restricted, offline Windows scanner hosts with older Visua
 
 - **PRIDE handoff & isolation (`crates/pride-core`)**: strict `<job-guid> <comma-separated-SeriesInstanceUIDs> [key=value ...]` parsing, `app.toml` manifest schema, PRIDE XML generation + drift checks, preflight `self-check` before DICOM export, list-form `PrideImportExport_win_cs.exe` invocation, GUID work isolation, and staged multi-series `S01_IM_0001.dcm` publication (atomic hard links with kernel-exclusive `O_CREAT | O_EXCL` copy fallback on non-hardlink filesystems).
 - **Unified DICOM engine (`crates/pride-dicom`)**: recursive Classic & Enhanced MR frame catalog, upfront single-patient/single-study/Enhanced-MR `check_source_directory` gate, BIDS/QSMxT provenance & `dicom-convert` log diagnostics, Philips floating-point signal decoding (`FP = (SV * RS + RI) / (RS * SS)`), per-slice source cloning with both `LPS -> RAS` stack resampling and direct NIfTI-grid export (reusing clean source spacing DS strings within `1e-4 mm` and gating `FrameOfReferenceUID`/`SourceImageSequence` on plane coincidence), RWVM + UCUM (`10*-6`, `ms`) + Philips private scaling/window normalization, and a Phase 0 scanner tag `probe`.
+- **QIBA MSK quantitative engine (`crates/pride-qiba`)**: pure-Rust `for-identity` DESS-to-MAPSS sub-voxel label projection (dynamic per-axis supersampling), variable-projection 1-D bounded Brent mono-exponential T1rho/T2 fitting (strict interior bounds + `R^2 >= 0.70` gating, no silent clamping), configurable label-schema compartment statistics, de-identified `qiba-msk-metrics.json`, and an original Apache-2.0 5x7 bitmap 512x512 burned-in QC summary renderer.
 - **Single CLI (`crates/pride-runner`)**: `run`, `check-source`, `self-check`, `probe`, `validate-manifest`, `gen-xml`, and `check-xml`.
 - **Universal trampoline (`perl/pride-launch.pl`)**: identical ~25-line Perl shim stamped into every offline bundle so PRIDE's `<CommandLine>` contract and early DLL-load diagnostics remain intact without duplicating orchestration code.
 
@@ -20,7 +21,7 @@ Philips PRIDE runs on restricted, offline Windows scanner hosts with older Visua
 | `apps/probe` | Tier 1 (Native Rust) | **Ready for Phase 0** | Exports selected series via PRIDE and writes a de-identified `dicom-probe.json` (Classic vs Enhanced MR, EchoTime/TriggerTime/InversionTime, Philips `2005,100E` scaling per frame, `FrameOfReferenceUID`). |
 | `apps/qsmxt` | Tier 1 (Native CLI) | **Engine implemented (Phase 1)** | Runs bundled `qsmxt.exe` + `dcm2niix.exe` (`dicom-convert` with strict `[Extra]` waiver & overwrite check → `validate` → `run`), verifies BIDS magnitude/phase provenance & subject binding, converts primary `*_Chimap.nii` directly to Classic MR unsigned ppm DICOM + RWVM, and publishes atomically. |
 | `apps/synthseg` | Tier 2 (Portable ONNX) | **Engine implemented (Phase 1)** | Runs bundled `dcm2niix.exe` → `synthseg.exe` (`--mode fast|default`), resamples labels onto the source T1w stack in physical LPS coordinates (nearest-neighbor), writes Classic MR label DICOMs, and publishes atomically. |
-| `apps/qiba-msk` | Tier 2 (Portable ONNX) + Tier 1 Rust fit | Manifest + XML scaffolded (Phase 2) | QIBA MSK workflow: DOSMA `goyal_sagittal` ONNX on DESS + native Rust MAPSS T1rho/T2 fitting and compartment QC report (pending Phase 0 scanner probe). |
+| `apps/qiba-msk` | Tier 2 (Portable ONNX) + Tier 1 Rust fit | **Engine implemented (Phase 2)** | Deterministic one-to-one role assignment (`dess`, `mapss_t1rho`, optional `mapss_t2`), Philips FP 2-echo RSS & explicit `timing_source` decoding, trait-backed portable ONNX CLI segmenter, dynamic supersampled `for-identity` alignment, variable-projection T1rho/T2 fitting, cell-exact Classic MR `S01..S04` export + burned-in QC report. Bundle release remains gated on Phase 0 probe confirmation, DOSMA ONNX export + parity fixture, GPL-3.0 model licensing review, and SHA-256 pinning. |
 
 ## Build and Test
 

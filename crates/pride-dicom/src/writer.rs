@@ -11,6 +11,7 @@ use dicom::core::{DataElement, DicomValue, PrimitiveValue, Tag, VR};
 use dicom::dictionary_std::{tags, uids};
 use dicom::object::mem::InMemElement;
 use dicom::object::{open_file, FileMetaTable, FileMetaTableBuilder, InMemDicomObject};
+use ndarray::Array3;
 use pride_core::publish::derived_filename;
 
 use crate::catalog::{read_fixed_floats, read_trimmed_str};
@@ -56,6 +57,13 @@ pub enum DerivedOutputMode {
         fixed_rescale: Option<(f64, f64)>,
         /// Optional `(window_center, window_width)` in rescaled units.
         window: Option<(String, String)>,
+    },
+    /// Monochrome 12-bit burned-in QC summary frame rendered as a Classic MR Standard Extended
+    /// image with a synthetic coordinate frame and reset Philips private scaling.
+    BurnedInReport {
+        series_description: String,
+        image_type: String,
+        derivation_description: String,
     },
 }
 
@@ -206,6 +214,11 @@ pub fn write_derived_classic_series(
                 true,
             )
         }
+        DerivedOutputMode::BurnedInReport { .. } => {
+            return Err(DicomError::InvalidGeometry {
+                reason: "DerivedOutputMode::BurnedInReport must be written via write_burned_in_classic_report".to_string(),
+            });
+        }
     };
 
     // Validate Philips private f32 scaling representability before creating output_dir or writing
@@ -251,6 +264,11 @@ pub fn write_derived_classic_series(
                     image_type,
                     derivation_description,
                     ..
+                }
+                | DerivedOutputMode::BurnedInReport {
+                    series_description,
+                    image_type,
+                    derivation_description,
                 } => (series_description, image_type, derivation_description),
             };
 
@@ -635,6 +653,11 @@ pub fn write_nifti_grid_classic_series(
                 true,
             )
         }
+        DerivedOutputMode::BurnedInReport { .. } => {
+            return Err(DicomError::InvalidGeometry {
+                reason: "DerivedOutputMode::BurnedInReport must be written via write_burned_in_classic_report".to_string(),
+            });
+        }
     };
 
     if slices.iter().any(|s| {
@@ -678,6 +701,11 @@ pub fn write_nifti_grid_classic_series(
                     image_type,
                     derivation_description,
                     ..
+                }
+                | DerivedOutputMode::BurnedInReport {
+                    series_description,
+                    image_type,
+                    derivation_description,
                 } => (series_description, image_type, derivation_description),
             };
 
@@ -897,6 +925,488 @@ pub fn write_nifti_grid_classic_series(
     }
 
     Ok(created_files)
+}
+
+/// Write a 3D `Array3<f32>` volume (`(columns, rows, slices)`) that is already aligned cell-for-cell
+/// with `reference_slice_paths` directly onto those Classic MR slices without trilinear or
+/// nearest-neighbor re-interpolation.
+///
+/// Essential for quantitative parametric maps (such as MAPSS T1rho/T2) computed directly on the
+/// reference stack where voxels outside the ROI are `NaN`: avoids eroding boundary cartilage pixels
+/// via trilinear interpolation with `NaN` neighbors while preserving exact per-slice DICOM geometry,
+/// RWVM/UCUM units, and Philips private scaling.
+///
+/// # Errors
+/// Returns [`DicomError`] if `volume` dimensions do not match the validated reference stack, if
+/// `mode` is [`DerivedOutputMode::BurnedInReport`], if files already exist, or on I/O failure.
+pub fn write_cell_exact_classic_series(
+    volume: &Array3<f32>,
+    reference_slice_paths: &[PathBuf],
+    output_dir: &Path,
+    series_index: usize,
+    mode: &DerivedOutputMode,
+) -> Result<Vec<PathBuf>> {
+    if reference_slice_paths.is_empty() {
+        return Err(DicomError::InvalidGeometry {
+            reason: "reference slice list is empty".to_string(),
+        });
+    }
+
+    let slices = load_and_validate_stack(reference_slice_paths)?;
+    let (nx, ny, nz) = volume.dim();
+    let expected_cols = slices[0].plane.columns;
+    let expected_rows = slices[0].plane.rows;
+    if nx != expected_cols || ny != expected_rows || nz != slices.len() {
+        return Err(DicomError::InvalidGeometry {
+            reason: format!(
+                "cell-exact volume shape ({nx}, {ny}, {nz}) does not match reference stack ({expected_cols}, {expected_rows}, {})",
+                slices.len()
+            ),
+        });
+    }
+
+    let (pixel_slices, slope, intercept, rescale_type, rwvm, window, is_quantitative) = match mode {
+        DerivedOutputMode::LabelMap { .. } => {
+            let mut max_label = 0_u16;
+            let mut encoded = Vec::with_capacity(nz);
+            for k in 0..nz {
+                let mut buf = Vec::with_capacity(nx * ny);
+                for r in 0..ny {
+                    for c in 0..nx {
+                        let v = volume[[c, r, k]];
+                        let code = if v.is_finite() && v > 0.0 {
+                            v.round().clamp(0.0, f32::from(u16::MAX)) as u16
+                        } else {
+                            0
+                        };
+                        max_label = max_label.max(code);
+                        buf.push(code);
+                    }
+                }
+                encoded.push(buf);
+            }
+            let win = label_window(max_label);
+            (encoded, 1.0, 0.0, "US".to_string(), None, Some(win), false)
+        }
+        DerivedOutputMode::QuantitativeMap {
+            rescale_type,
+            lut_label,
+            lut_explanation,
+            ucum_code,
+            ucum_meaning,
+            fixed_rescale,
+            window,
+            ..
+        } => {
+            let rescale = match fixed_rescale {
+                Some((s, i)) => QuantitativeRescale::fixed(*s, *i)?,
+                None => QuantitativeRescale::dynamic_from_finite(
+                    volume.iter().copied().filter(|v| v.is_finite()),
+                )?,
+            };
+            let mut encoded = Vec::with_capacity(nz);
+            for k in 0..nz {
+                let mut buf = Vec::with_capacity(nx * ny);
+                for r in 0..ny {
+                    for c in 0..nx {
+                        let v = volume[[c, r, k]];
+                        buf.push(rescale.encode(v.is_finite().then_some(v))?);
+                    }
+                }
+                encoded.push(buf);
+            }
+            let rwvm_item =
+                rescale.build_rwvm_item(lut_label, lut_explanation, ucum_code, ucum_meaning);
+            (
+                encoded,
+                rescale.slope,
+                rescale.intercept,
+                rescale_type.clone(),
+                Some(rwvm_item),
+                window.clone(),
+                true,
+            )
+        }
+        DerivedOutputMode::BurnedInReport { .. } => {
+            return Err(DicomError::InvalidGeometry {
+                reason: "DerivedOutputMode::BurnedInReport must be written via write_burned_in_classic_report".to_string(),
+            });
+        }
+    };
+
+    if slices.iter().any(|s| {
+        find_private_creator_block(&s.object, PHILIPS_MR_GROUP, PHILIPS_MR_IMAGING_DD_001).is_some()
+    }) {
+        let philips_scale = (1.0 / slope) as f32;
+        let philips_intercept = intercept as f32;
+        if !philips_scale.is_finite() || philips_scale <= 0.0 || !philips_intercept.is_finite() {
+            return Err(DicomError::Scaling {
+                reason: format!(
+                    "rescale (slope={slope}, intercept={intercept}) cannot be represented as finite f32 Philips private scaling"
+                ),
+            });
+        }
+    }
+
+    fs::create_dir_all(output_dir).map_err(|source| DicomError::Io {
+        action: "creating derived DICOM directory",
+        path: output_dir.to_path_buf(),
+        source,
+    })?;
+
+    let new_series_uid = new_uid();
+    let total_slices = slices.len();
+    let mut created_files = Vec::with_capacity(total_slices);
+
+    let write_result: Result<()> = (|| {
+        for (idx, (slice, pixels)) in slices.into_iter().zip(pixel_slices).enumerate() {
+            let mut object = slice.object;
+            strip_stale_source_tags(&mut object);
+
+            let new_sop_uid = new_uid();
+            let (series_description, image_type, derivation_description) = match mode {
+                DerivedOutputMode::LabelMap {
+                    series_description,
+                    image_type,
+                    derivation_description,
+                }
+                | DerivedOutputMode::QuantitativeMap {
+                    series_description,
+                    image_type,
+                    derivation_description,
+                    ..
+                }
+                | DerivedOutputMode::BurnedInReport {
+                    series_description,
+                    image_type,
+                    derivation_description,
+                } => (series_description, image_type, derivation_description),
+            };
+
+            put_str(
+                &mut object,
+                tags::SOP_CLASS_UID,
+                VR::UI,
+                CLASSIC_MR_IMAGE_STORAGE,
+            );
+            put_str(&mut object, tags::SOP_INSTANCE_UID, VR::UI, &new_sop_uid);
+            put_str(
+                &mut object,
+                tags::SERIES_INSTANCE_UID,
+                VR::UI,
+                &new_series_uid,
+            );
+            put_str(&mut object, tags::IMAGE_TYPE, VR::CS, image_type);
+            put_str(
+                &mut object,
+                tags::SERIES_DESCRIPTION,
+                VR::LO,
+                series_description,
+            );
+            put_str(
+                &mut object,
+                tags::DERIVATION_DESCRIPTION,
+                VR::ST,
+                derivation_description,
+            );
+            put_str(
+                &mut object,
+                tags::INSTANCE_NUMBER,
+                VR::IS,
+                (idx + 1).to_string(),
+            );
+            put_str(
+                &mut object,
+                tags::SLICE_LOCATION,
+                VR::DS,
+                format_ds(slice.projection),
+            );
+            put_str(&mut object, tags::ECHO_TIME, VR::DS, "");
+
+            let source_item = InMemDicomObject::from_element_iter([
+                DataElement::new(Tag(0x0008, 0x1150), VR::UI, CLASSIC_MR_IMAGE_STORAGE),
+                DataElement::new(Tag(0x0008, 0x1155), VR::UI, slice.sop_instance_uid),
+            ]);
+            object.put_element(DataElement::new(
+                tags::SOURCE_IMAGE_SEQUENCE,
+                VR::SQ,
+                DataSetSequence::from(vec![source_item]),
+            ));
+
+            if let Some(ref rwvm_item) = rwvm {
+                object.put_element(DataElement::new(
+                    tags::REAL_WORLD_VALUE_MAPPING_SEQUENCE,
+                    VR::SQ,
+                    DataSetSequence::from(vec![rwvm_item.clone()]),
+                ));
+            }
+            if is_quantitative {
+                put_u16(&mut object, tags::PIXEL_PADDING_VALUE, 0);
+            }
+
+            put_u16(&mut object, tags::BITS_ALLOCATED, 16);
+            put_u16(&mut object, tags::BITS_STORED, 16);
+            put_u16(&mut object, tags::HIGH_BIT, 15);
+            put_u16(&mut object, tags::PIXEL_REPRESENTATION, 0);
+            put_u16(&mut object, tags::SAMPLES_PER_PIXEL, 1);
+            put_str(
+                &mut object,
+                tags::PHOTOMETRIC_INTERPRETATION,
+                VR::CS,
+                "MONOCHROME2",
+            );
+            put_str(&mut object, tags::RESCALE_SLOPE, VR::DS, format_ds(slope));
+            put_str(
+                &mut object,
+                tags::RESCALE_INTERCEPT,
+                VR::DS,
+                format_ds(intercept),
+            );
+            put_str(&mut object, tags::RESCALE_TYPE, VR::LO, &rescale_type);
+
+            if let Some((ref wc, ref ww)) = window {
+                put_str(&mut object, tags::WINDOW_CENTER, VR::DS, wc);
+                put_str(&mut object, tags::WINDOW_WIDTH, VR::DS, ww);
+            }
+
+            let win_pair = window.as_ref().map(|(c, w)| (c.as_str(), w.as_str()));
+            update_philips_derived_metadata(
+                &mut object,
+                idx + 1,
+                total_slices,
+                slope,
+                intercept,
+                win_pair,
+            )?;
+
+            object.put_element(DataElement::new(
+                tags::PIXEL_DATA,
+                VR::OW,
+                PrimitiveValue::U16(pixels.into()),
+            ));
+
+            let file = object
+                .with_meta(
+                    FileMetaTableBuilder::new()
+                        .transfer_syntax(uids::EXPLICIT_VR_LITTLE_ENDIAN)
+                        .media_storage_sop_class_uid(CLASSIC_MR_IMAGE_STORAGE)
+                        .media_storage_sop_instance_uid(&new_sop_uid),
+                )
+                .map_err(|err| DicomError::DicomWrite {
+                    path: output_dir.to_path_buf(),
+                    detail: err.to_string(),
+                })?;
+
+            let out_path = output_dir.join(derived_filename(series_index, idx + 1));
+            let out_file = OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&out_path)
+                .map_err(|err| {
+                    if err.kind() == io::ErrorKind::AlreadyExists {
+                        DicomError::OutputNotEmpty {
+                            path: out_path.clone(),
+                        }
+                    } else {
+                        DicomError::Io {
+                            action: "creating derived DICOM file",
+                            path: out_path.clone(),
+                            source: err,
+                        }
+                    }
+                })?;
+            created_files.push(out_path.clone());
+            file.write_all(BufWriter::new(out_file))
+                .map_err(|err| DicomError::DicomWrite {
+                    path: out_path,
+                    detail: err.to_string(),
+                })?;
+        }
+        Ok(())
+    })();
+
+    if let Err(err) = write_result {
+        for owned in &created_files {
+            let _ = fs::remove_file(owned);
+        }
+        return Err(err);
+    }
+
+    Ok(created_files)
+}
+
+/// Write a single burned-in monochrome QC summary frame as a Classic MR Standard Extended image
+/// (`S{series_index:02}_IM_0001.dcm`) routed through the same stale-tag stripping and Philips
+/// private metadata normalization as derived image stacks.
+///
+/// Resets Philips private `ScaleSlope`/`ScaleIntercept` and windows to identity (`1.0`/`0.0`,
+/// window `2048`/`4096`), mints a fresh `FrameOfReferenceUID`, sets synthetic unit Image Plane
+/// geometry (`IOP = 1\0\0\0\1\0`, `IPP = 0\0\0`, `PixelSpacing = 1\1`, `SliceThickness = 1`),
+/// and marks `BurnedInAnnotation = YES`.
+///
+/// # Errors
+/// Returns [`DicomError`] if `mode` is not [`DerivedOutputMode::BurnedInReport`], if `pixels.len()`
+/// does not equal `rows * columns`, if the reference slice is invalid, or if output already exists.
+pub fn write_burned_in_classic_report(
+    pixels: &[u16],
+    rows: u16,
+    columns: u16,
+    reference_slice_path: &Path,
+    output_dir: &Path,
+    series_index: usize,
+    mode: &DerivedOutputMode,
+) -> Result<PathBuf> {
+    let DerivedOutputMode::BurnedInReport {
+        series_description,
+        image_type,
+        derivation_description,
+    } = mode
+    else {
+        return Err(DicomError::InvalidGeometry {
+            reason: "write_burned_in_classic_report requires DerivedOutputMode::BurnedInReport"
+                .to_string(),
+        });
+    };
+
+    let expected_pixels = usize::from(rows) * usize::from(columns);
+    if rows == 0 || columns == 0 || pixels.len() != expected_pixels {
+        return Err(DicomError::InvalidGeometry {
+            reason: format!(
+                "burned-in report pixel buffer length {} does not match {}x{}",
+                pixels.len(),
+                rows,
+                columns
+            ),
+        });
+    }
+
+    let mut slices = load_and_validate_stack(&[reference_slice_path.to_path_buf()])?;
+    let mut object = slices.remove(0).object;
+    strip_stale_source_tags(&mut object);
+    object.remove_element(tags::SOURCE_IMAGE_SEQUENCE);
+    object.remove_element(tags::SPACING_BETWEEN_SLICES);
+
+    let new_series_uid = new_uid();
+    let new_sop_uid = new_uid();
+    let fresh_for_uid = new_uid();
+
+    put_str(
+        &mut object,
+        tags::SOP_CLASS_UID,
+        VR::UI,
+        CLASSIC_MR_IMAGE_STORAGE,
+    );
+    put_str(&mut object, tags::SOP_INSTANCE_UID, VR::UI, &new_sop_uid);
+    put_str(
+        &mut object,
+        tags::SERIES_INSTANCE_UID,
+        VR::UI,
+        &new_series_uid,
+    );
+    put_str(
+        &mut object,
+        tags::FRAME_OF_REFERENCE_UID,
+        VR::UI,
+        &fresh_for_uid,
+    );
+    put_str(&mut object, tags::IMAGE_TYPE, VR::CS, image_type);
+    put_str(
+        &mut object,
+        tags::SERIES_DESCRIPTION,
+        VR::LO,
+        series_description,
+    );
+    put_str(
+        &mut object,
+        tags::DERIVATION_DESCRIPTION,
+        VR::ST,
+        derivation_description,
+    );
+    put_str(&mut object, tags::BURNED_IN_ANNOTATION, VR::CS, "YES");
+    put_str(&mut object, tags::INSTANCE_NUMBER, VR::IS, "1");
+    put_str(
+        &mut object,
+        tags::IMAGE_ORIENTATION_PATIENT,
+        VR::DS,
+        "1\\0\\0\\0\\1\\0",
+    );
+    put_str(&mut object, tags::IMAGE_POSITION_PATIENT, VR::DS, "0\\0\\0");
+    put_str(&mut object, tags::PIXEL_SPACING, VR::DS, "1\\1");
+    put_str(&mut object, tags::SLICE_THICKNESS, VR::DS, "1");
+    put_str(&mut object, tags::SLICE_LOCATION, VR::DS, "0");
+    put_str(&mut object, tags::ECHO_TIME, VR::DS, "");
+
+    put_u16(&mut object, tags::ROWS, rows);
+    put_u16(&mut object, tags::COLUMNS, columns);
+    put_u16(&mut object, tags::BITS_ALLOCATED, 16);
+    put_u16(&mut object, tags::BITS_STORED, 16);
+    put_u16(&mut object, tags::HIGH_BIT, 15);
+    put_u16(&mut object, tags::PIXEL_REPRESENTATION, 0);
+    put_u16(&mut object, tags::SAMPLES_PER_PIXEL, 1);
+    put_str(
+        &mut object,
+        tags::PHOTOMETRIC_INTERPRETATION,
+        VR::CS,
+        "MONOCHROME2",
+    );
+    put_str(&mut object, tags::RESCALE_SLOPE, VR::DS, "1");
+    put_str(&mut object, tags::RESCALE_INTERCEPT, VR::DS, "0");
+    put_str(&mut object, tags::RESCALE_TYPE, VR::LO, "US");
+    put_str(&mut object, tags::WINDOW_CENTER, VR::DS, "2048");
+    put_str(&mut object, tags::WINDOW_WIDTH, VR::DS, "4096");
+
+    update_philips_derived_metadata(&mut object, 1, 1, 1.0, 0.0, Some(("2048", "4096")))?;
+
+    object.put_element(DataElement::new(
+        tags::PIXEL_DATA,
+        VR::OW,
+        PrimitiveValue::U16(pixels.to_vec().into()),
+    ));
+
+    fs::create_dir_all(output_dir).map_err(|source| DicomError::Io {
+        action: "creating derived DICOM directory",
+        path: output_dir.to_path_buf(),
+        source,
+    })?;
+
+    let file = object
+        .with_meta(
+            FileMetaTableBuilder::new()
+                .transfer_syntax(uids::EXPLICIT_VR_LITTLE_ENDIAN)
+                .media_storage_sop_class_uid(CLASSIC_MR_IMAGE_STORAGE)
+                .media_storage_sop_instance_uid(&new_sop_uid),
+        )
+        .map_err(|err| DicomError::DicomWrite {
+            path: output_dir.to_path_buf(),
+            detail: err.to_string(),
+        })?;
+
+    let out_path = output_dir.join(derived_filename(series_index, 1));
+    let out_file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&out_path)
+        .map_err(|err| {
+            if err.kind() == io::ErrorKind::AlreadyExists {
+                DicomError::OutputNotEmpty {
+                    path: out_path.clone(),
+                }
+            } else {
+                DicomError::Io {
+                    action: "creating derived DICOM report file",
+                    path: out_path.clone(),
+                    source: err,
+                }
+            }
+        })?;
+    if let Err(err) = file.write_all(BufWriter::new(out_file)) {
+        let _ = fs::remove_file(&out_path);
+        return Err(DicomError::DicomWrite {
+            path: out_path,
+            detail: err.to_string(),
+        });
+    }
+    Ok(out_path)
 }
 
 fn load_and_validate_stack(paths: &[PathBuf]) -> Result<Vec<ValidatedSourceSlice>> {
@@ -3360,5 +3870,190 @@ mod tests {
             );
             assert!(obj.element(tags::SOURCE_IMAGE_SEQUENCE).is_err());
         }
+    }
+
+    fn write_philips_source_slice(
+        dir: &Path,
+        name: &str,
+        sop_uid: &str,
+        z: f64,
+        scale_slope: f32,
+    ) -> PathBuf {
+        use crate::philips::{
+            private_tag, PHILIPS_MR_GROUP, PHILIPS_MR_IMAGING_DD_001, PHILIPS_MR_SCALE_INTERCEPT,
+            PHILIPS_MR_SCALE_SLOPE,
+        };
+        let mut obj = InMemDicomObject::new_empty();
+        put_str(
+            &mut obj,
+            tags::SOP_CLASS_UID,
+            VR::UI,
+            CLASSIC_MR_IMAGE_STORAGE,
+        );
+        put_str(&mut obj, tags::SOP_INSTANCE_UID, VR::UI, sop_uid);
+        put_str(&mut obj, tags::STUDY_INSTANCE_UID, VR::UI, "2.25.9100");
+        put_str(&mut obj, tags::SERIES_INSTANCE_UID, VR::UI, "2.25.9101");
+        put_str(&mut obj, tags::FRAME_OF_REFERENCE_UID, VR::UI, "2.25.9102");
+        put_str(&mut obj, tags::PATIENT_ID, VR::LO, "PAT-CE");
+        put_str(&mut obj, tags::PATIENT_NAME, VR::PN, "CELL^EXACT");
+        put_str(
+            &mut obj,
+            tags::IMAGE_ORIENTATION_PATIENT,
+            VR::DS,
+            "1\\0\\0\\0\\1\\0",
+        );
+        put_str(
+            &mut obj,
+            tags::IMAGE_POSITION_PATIENT,
+            VR::DS,
+            format!("0\\0\\{z}"),
+        );
+        put_str(&mut obj, tags::PIXEL_SPACING, VR::DS, "1.0\\1.0");
+        put_str(&mut obj, tags::SLICE_THICKNESS, VR::DS, "3.0");
+        put_str(&mut obj, tags::RESCALE_SLOPE, VR::DS, "1");
+        put_str(&mut obj, tags::RESCALE_INTERCEPT, VR::DS, "0");
+        put_str(
+            &mut obj,
+            Tag(PHILIPS_MR_GROUP, 0x0010),
+            VR::LO,
+            PHILIPS_MR_IMAGING_DD_001,
+        );
+        obj.put_element(DataElement::new(
+            private_tag(PHILIPS_MR_GROUP, 0x10, PHILIPS_MR_SCALE_INTERCEPT),
+            VR::FL,
+            PrimitiveValue::from(0.0_f32),
+        ));
+        obj.put_element(DataElement::new(
+            private_tag(PHILIPS_MR_GROUP, 0x10, PHILIPS_MR_SCALE_SLOPE),
+            VR::FL,
+            PrimitiveValue::from(scale_slope),
+        ));
+        put_u16(&mut obj, tags::ROWS, 2);
+        put_u16(&mut obj, tags::COLUMNS, 2);
+        put_u16(&mut obj, tags::BITS_ALLOCATED, 16);
+        put_u16(&mut obj, tags::BITS_STORED, 16);
+        put_u16(&mut obj, tags::HIGH_BIT, 15);
+        put_u16(&mut obj, tags::PIXEL_REPRESENTATION, 0);
+        put_u16(&mut obj, tags::SAMPLES_PER_PIXEL, 1);
+        put_str(
+            &mut obj,
+            tags::PHOTOMETRIC_INTERPRETATION,
+            VR::CS,
+            "MONOCHROME2",
+        );
+        obj.put_element(DataElement::new(
+            tags::PIXEL_DATA,
+            VR::OW,
+            PrimitiveValue::U16(vec![100, 110, 120, 130].into()),
+        ));
+        let path = dir.join(name);
+        obj.with_meta(
+            FileMetaTableBuilder::new()
+                .transfer_syntax(uids::EXPLICIT_VR_LITTLE_ENDIAN)
+                .media_storage_sop_class_uid(CLASSIC_MR_IMAGE_STORAGE)
+                .media_storage_sop_instance_uid(sop_uid),
+        )
+        .unwrap()
+        .write_to_file(&path)
+        .unwrap();
+        path
+    }
+
+    #[test]
+    fn cell_exact_writer_preserves_nan_adjacent_cartilage_values_without_trilinear_erosion() {
+        let temp = tempfile::tempdir().unwrap();
+        let src_dir = temp.path().join("src");
+        fs::create_dir_all(&src_dir).unwrap();
+        let s0 = write_philips_source_slice(&src_dir, "s0.dcm", "2.25.9101", 0.0, 2.5);
+        let s1 = write_philips_source_slice(&src_dir, "s1.dcm", "2.25.9102", 3.0, 2.5);
+
+        let mut map = Array3::from_elem((2, 2, 2), f32::NAN);
+        map[[0, 0, 0]] = 42.35;
+        map[[1, 1, 1]] = 38.10;
+
+        let mode = DerivedOutputMode::QuantitativeMap {
+            series_description: "MAPSS T1rho (ms)".to_string(),
+            image_type: "DERIVED\\PRIMARY\\OTHER\\T1RHO".to_string(),
+            derivation_description: "Cell-exact MAPSS T1rho fit".to_string(),
+            rescale_type: "MS".to_string(),
+            lut_label: "T1RHO_MS".to_string(),
+            lut_explanation: "T1rho relaxation time in ms".to_string(),
+            ucum_code: "ms".to_string(),
+            ucum_meaning: "millisecond".to_string(),
+            fixed_rescale: Some((0.01, 0.0)),
+            window: Some(("50".to_string(), "100".to_string())),
+        };
+        let out_dir = temp.path().join("out");
+        let written = write_cell_exact_classic_series(&map, &[s0, s1], &out_dir, 2, &mode).unwrap();
+        assert_eq!(written.len(), 2);
+
+        let obj0 = open_file(&written[0]).unwrap();
+        let bytes0 = obj0.element(tags::PIXEL_DATA).unwrap().to_bytes().unwrap();
+        let px0: Vec<u16> = bytes0
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|&[lo, hi]| u16::from_le_bytes([lo, hi]))
+            .collect();
+        // (col=0, row=0) -> 42.35 / 0.01 = 4235; neighbors were NaN -> PixelPaddingValue 0!
+        assert_eq!(px0, vec![4235, 0, 0, 0]);
+        assert_eq!(
+            obj0.element(tags::PIXEL_PADDING_VALUE)
+                .unwrap()
+                .to_int::<u16>()
+                .unwrap(),
+            0
+        );
+        // Philips private ScaleSlope must be updated to 1/0.01 = 100.0 (not inherited 2.5).
+        let scaling = crate::philips::PhilipsIntensityScaling::from_object(&obj0).unwrap();
+        assert!((scaling.scale_slope.unwrap() - 100.0).abs() < 1e-3);
+    }
+
+    #[test]
+    fn burned_in_report_resets_philips_scaling_and_sets_synthetic_frame() {
+        let temp = tempfile::tempdir().unwrap();
+        let src_dir = temp.path().join("src");
+        fs::create_dir_all(&src_dir).unwrap();
+        let s0 = write_philips_source_slice(&src_dir, "s0.dcm", "2.25.9201", 0.0, 7.5);
+        let src_obj = open_file(&s0).unwrap();
+        let src_for = read_trimmed_str(&src_obj, tags::FRAME_OF_REFERENCE_UID).unwrap();
+
+        let pixels = vec![1024_u16; 16 * 16];
+        let mode = DerivedOutputMode::BurnedInReport {
+            series_description: "QIBA MSK QC Report".to_string(),
+            image_type: "DERIVED\\SECONDARY\\OTHER".to_string(),
+            derivation_description: "Burned-in QIBA MSK cartilage QC summary".to_string(),
+        };
+        let out_dir = temp.path().join("out");
+        let report_path =
+            write_burned_in_classic_report(&pixels, 16, 16, &s0, &out_dir, 4, &mode).unwrap();
+        assert!(report_path
+            .file_name()
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .starts_with("S04_IM_0001"));
+
+        let rep = open_file(&report_path).unwrap();
+        assert_eq!(
+            read_trimmed_str(&rep, tags::BURNED_IN_ANNOTATION).as_deref(),
+            Some("YES")
+        );
+        assert_ne!(
+            read_trimmed_str(&rep, tags::FRAME_OF_REFERENCE_UID).as_deref(),
+            Some(src_for.as_str())
+        );
+        assert_eq!(
+            read_trimmed_str(&rep, tags::IMAGE_POSITION_PATIENT).as_deref(),
+            Some("0\\0\\0")
+        );
+        assert_eq!(
+            read_trimmed_str(&rep, tags::IMAGE_ORIENTATION_PATIENT).as_deref(),
+            Some("1\\0\\0\\0\\1\\0")
+        );
+        assert!(rep.element(tags::SOURCE_IMAGE_SEQUENCE).is_err());
+        let scaling = crate::philips::PhilipsIntensityScaling::from_object(&rep).unwrap();
+        assert!((scaling.rescale_slope - 1.0).abs() < 1e-6);
+        assert!((scaling.scale_slope.unwrap() - 1.0).abs() < 1e-6);
     }
 }

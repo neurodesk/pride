@@ -1,0 +1,1069 @@
+//! Phase 2 QIBA MSK quantitative knee cartilage engine (`apps/qiba-msk`).
+//!
+//! Orchestrates:
+//! 1. Deterministic one-to-one role assignment (`dess`, `mapss_t1rho`, optional `mapss_t2`).
+//! 2. Classic MR Philips Floating-Point (FP) decoding (2-echo RSS for DESS; explicit
+//!    `TimingSource`-driven 4D assembly for MAPSS T1rho and optional T2).
+//! 3. DESS cartilage segmentation via [`CartilageSegmenter`] (bundled portable CPU ONNX CLI in
+//!    production; in-memory trait implementation in cross-platform CI tests).
+//! 4. `for-identity` LPS projection with dynamic per-axis supersampling onto the MAPSS grid.
+//! 5. Variable-projection 1-D bounded Brent mono-exponential T1rho / T2 fitting (`NaN` on boundary
+//!    hits or `R^2 < 0.70`).
+//! 6. Per-label & aggregate compartment statistics, `qiba-msk-metrics.json`, and 512x512 burned-in
+//!    QC summary report.
+//! 7. Fixed-index derived Classic MR series export (`S01` labels, `S02` T1rho, optional `S03` T2,
+//!    `S04` QC report) and atomic PRIDE publication.
+
+use std::ffi::OsStr;
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use anyhow::{bail, Context, Result};
+use ndarray::Array3;
+use pride_core::manifest::{InputRoleSpec, OutputSeriesSpec};
+use pride_core::process::run_captured;
+use pride_core::publish::publish_derived_dicoms;
+use pride_core::roles::{assign_input_roles, SeriesRoleCandidate};
+use pride_dicom::grid::NiftiVolume;
+use pride_dicom::pixels::{
+    assemble_dess_rss_volume, assemble_multi_contrast_volume, estimate_series_contrast_count,
+    SingleVolume,
+};
+use pride_dicom::writer::{
+    write_burned_in_classic_report, write_cell_exact_classic_series, DerivedOutputMode,
+};
+use pride_qiba::align::{project_labels_for_identity, AlignmentMode};
+use pride_qiba::compartments::{compute_compartment_stats, LabelSchema};
+use pride_qiba::fit::{fit_relaxation_volume, RelaxationFitConfig};
+use pride_qiba::report::{render_qc_report_512, QibaMetricsReport, REPORT_HEIGHT, REPORT_WIDTH};
+
+use super::{resolve_bundled_asset, EngineContext};
+
+const ROLE_DESS: &str = "dess";
+const ROLE_MAPSS_T1RHO: &str = "mapss_t1rho";
+const ROLE_MAPSS_T2: &str = "mapss_t2";
+
+const OUTPUT_CARTILAGE_LABELS: &str = "cartilage_labels";
+const OUTPUT_T1RHO_MAP: &str = "t1rho_map";
+const OUTPUT_T2_MAP: &str = "t2_map";
+const OUTPUT_QC_REPORT: &str = "qc_report";
+
+const SERIES_IDX_LABELS: usize = 1;
+const SERIES_IDX_T1RHO: usize = 2;
+const SERIES_IDX_T2: usize = 3;
+const SERIES_IDX_QC_REPORT: usize = 4;
+
+const DEFAULT_FIXED_SLOPE_MS: f64 = 0.01;
+
+const ASSET_QIBA_SEG_CLI: &str = "qiba-seg-cli";
+const ASSET_DOSMA_MODEL: &str = "dosma-goyal-sagittal-onnx";
+
+const LABELS_IMAGE_TYPE: &str = "DERIVED\\PRIMARY\\OTHER\\SEGMENTATION";
+const LABELS_DERIVATION: &str =
+    "QIBA MSK DESS cartilage segmentation projected onto MAPSS T1rho grid (for-identity)";
+const T1RHO_IMAGE_TYPE: &str = "DERIVED\\PRIMARY\\OTHER\\T1RHO";
+const T1RHO_DERIVATION: &str =
+    "QIBA MSK MAPSS T1rho mono-exponential relaxation map in ms (Philips FP signal space)";
+const T2_IMAGE_TYPE: &str = "DERIVED\\PRIMARY\\OTHER\\T2";
+const T2_DERIVATION: &str =
+    "QIBA MSK MAPSS T2 mono-exponential relaxation map in ms (Philips FP signal space)";
+const QC_IMAGE_TYPE: &str = "DERIVED\\SECONDARY\\OTHER";
+const QC_DERIVATION: &str = "QIBA MSK burned-in cartilage T1rho/T2 quantitative QC report";
+
+/// Trait boundary for DESS cartilage segmentation (portable CPU ONNX CLI in production;
+/// deterministic in-memory segmenters in cross-platform unit/integration tests).
+pub trait CartilageSegmenter {
+    /// Segment `dess_volume` (`(columns, rows, slices)`) and return an integer label map of the
+    /// exact same 3D shape (`0` = background, positive values = cartilage labels).
+    ///
+    /// # Errors
+    /// Returns an error if segmentation fails or returns a mismatched volume shape.
+    fn segment_dess(
+        &self,
+        dess_volume: &SingleVolume,
+        work_dir: &Path,
+        seg_model: &str,
+    ) -> Result<Array3<u16>>;
+}
+
+/// Production [`CartilageSegmenter`] invoking the bundle-confined portable CPU ONNX CLI
+/// (`qiba-seg/qiba-seg.exe`) with the pinned ONNX model (`models/goyal_sagittal.onnx`).
+pub struct CliCartilageSegmenter {
+    cli_exe: PathBuf,
+    model_path: PathBuf,
+}
+
+impl CliCartilageSegmenter {
+    /// Resolve `qiba-seg-cli` and `dosma-goyal-sagittal-onnx` inside `bundle_dir`.
+    ///
+    /// # Errors
+    /// Returns an error if either asset is missing, undeclared, a symlink, or escapes `bundle_dir`.
+    pub fn from_bundle(ctx: &EngineContext<'_>) -> Result<Self> {
+        let cli_exe = resolve_bundled_asset(ctx.manifest, ctx.bundle_dir, ASSET_QIBA_SEG_CLI)?;
+        let model_path = resolve_bundled_asset(ctx.manifest, ctx.bundle_dir, ASSET_DOSMA_MODEL)?;
+        Ok(Self {
+            cli_exe,
+            model_path,
+        })
+    }
+}
+
+impl CartilageSegmenter for CliCartilageSegmenter {
+    fn segment_dess(
+        &self,
+        dess_volume: &SingleVolume,
+        work_dir: &Path,
+        seg_model: &str,
+    ) -> Result<Array3<u16>> {
+        let seg_dir = work_dir.join("seg");
+        fs::create_dir_all(&seg_dir).with_context(|| format!("creating {}", seg_dir.display()))?;
+        let dess_nifti = seg_dir.join("dess_rss.nii.gz");
+        let labels_nifti = seg_dir.join("dess_labels.nii.gz");
+        let seg_log = work_dir.join("qiba-seg.log");
+
+        NiftiVolume::write_f32(
+            &dess_nifti,
+            &dess_volume.data,
+            dess_volume.geometry.voxel_to_ras_affine_mm(),
+        )
+        .with_context(|| format!("writing DESS RSS NIfTI {}", dess_nifti.display()))?;
+
+        run_captured(
+            &self.cli_exe,
+            [
+                OsStr::new("--input"),
+                dess_nifti.as_os_str(),
+                OsStr::new("--output"),
+                labels_nifti.as_os_str(),
+                OsStr::new("--model"),
+                self.model_path.as_os_str(),
+                OsStr::new("--model-id"),
+                OsStr::new(seg_model),
+            ],
+            &seg_log,
+        )
+        .context("running QIBA MSK cartilage segmentation CLI")?;
+
+        let label_vol = NiftiVolume::read(&labels_nifti)
+            .with_context(|| format!("reading segmentation labels {}", labels_nifti.display()))?;
+        let expected_shape = dess_volume.geometry.shape();
+        if label_vol.shape() != expected_shape {
+            bail!(
+                "qiba-seg output shape {:?} does not match DESS volume shape {:?}",
+                label_vol.shape(),
+                expected_shape
+            );
+        }
+        let (nx, ny, nz) = expected_shape;
+        let labels = Array3::from_shape_fn((nx, ny, nz), |(c, r, k)| {
+            let v = label_vol.voxel(c, r, k);
+            if v.is_finite() && v > 0.0 {
+                v.round().clamp(0.0, f32::from(u16::MAX)) as u16
+            } else {
+                0
+            }
+        });
+        Ok(labels)
+    }
+}
+
+/// Execute the QIBA MSK PRIDE workflow using the bundled portable ONNX CLI segmenter.
+///
+/// # Errors
+/// Returns an error if bundled assets are missing, inputs fail role/timing/geometry validation,
+/// segmentation/fitting fails, or DICOM export/publication fails.
+pub fn run(ctx: &EngineContext<'_>) -> Result<Vec<PathBuf>> {
+    let segmenter = CliCartilageSegmenter::from_bundle(ctx)?;
+    run_with_segmenter(ctx, &segmenter)
+}
+
+/// Execute the QIBA MSK PRIDE workflow with a caller-provided [`CartilageSegmenter`].
+///
+/// Separated from [`run`] so cross-platform integration tests can exercise the complete DICOM
+/// ingestion, Philips FP decoding, alignment, relaxation fitting, statistics, burned-in report,
+/// and atomic publication pipeline on both Linux and Windows CI without external model binaries.
+///
+/// # Errors
+/// Returns an error on invalid options, role assignment failure, missing timing tags, mismatched
+/// `FrameOfReferenceUID`, segmentation/fitting error, or DICOM publication error.
+pub fn run_with_segmenter(
+    ctx: &EngineContext<'_>,
+    segmenter: &dyn CartilageSegmenter,
+) -> Result<Vec<PathBuf>> {
+    let seg_model = ctx
+        .resolved_options
+        .get("seg_model")
+        .map(String::as_str)
+        .unwrap_or("goyal_sagittal");
+    let registration_raw = ctx
+        .resolved_options
+        .get("registration")
+        .map(String::as_str)
+        .unwrap_or("for-identity");
+    let _alignment_mode =
+        AlignmentMode::parse(registration_raw).context("parsing QIBA MSK registration option")?;
+
+    // 1. Deterministic one-to-one role assignment using hint specificity + slice contrast counts.
+    let candidates: Vec<SeriesRoleCandidate> = ctx
+        .catalog
+        .series
+        .iter()
+        .map(|(uid, frames)| {
+            let first = frames.first();
+            SeriesRoleCandidate {
+                series_uid: uid.clone(),
+                series_description: first.and_then(|f| f.series_description.clone()),
+                protocol_name: first.and_then(|f| f.protocol_name.clone()),
+                contrast_count: estimate_series_contrast_count(frames),
+            }
+        })
+        .collect();
+    let assigned = assign_input_roles(&ctx.manifest.inputs.roles, &candidates)
+        .context("assigning exported series to QIBA MSK input roles")?;
+
+    let dess_uid = assigned
+        .get(ROLE_DESS)
+        .ok_or_else(|| anyhow::anyhow!("required role '{ROLE_DESS}' was not assigned"))?;
+    let t1rho_uid = assigned
+        .get(ROLE_MAPSS_T1RHO)
+        .ok_or_else(|| anyhow::anyhow!("required role '{ROLE_MAPSS_T1RHO}' was not assigned"))?;
+    let t2_uid = assigned.get(ROLE_MAPSS_T2);
+
+    let t1rho_role = find_role_spec(&ctx.manifest.inputs.roles, ROLE_MAPSS_T1RHO)?;
+    let t1rho_timing = t1rho_role.timing_source.ok_or_else(|| {
+        anyhow::anyhow!(
+            "manifest role '{ROLE_MAPSS_T1RHO}' must configure an explicit timing_source"
+        )
+    })?;
+
+    // 2. Decode DESS (1- or 2-echo RSS) and MAPSS T1rho (and optional T2) in Philips FP space.
+    let dess_frames =
+        ctx.catalog.series.get(dess_uid).ok_or_else(|| {
+            anyhow::anyhow!("assigned DESS series '{dess_uid}' missing from catalog")
+        })?;
+    let dess_vol = assemble_dess_rss_volume(dess_frames)
+        .with_context(|| format!("decoding DESS series '{dess_uid}'"))?;
+
+    let t1rho_frames = ctx.catalog.series.get(t1rho_uid).ok_or_else(|| {
+        anyhow::anyhow!("assigned MAPSS T1rho series '{t1rho_uid}' missing from catalog")
+    })?;
+    let t1rho_mc =
+        assemble_multi_contrast_volume(t1rho_frames, t1rho_timing, t1rho_role.min_contrasts)
+            .with_context(|| {
+                format!("decoding MAPSS T1rho series '{t1rho_uid}' using {t1rho_timing:?}")
+            })?;
+
+    let t2_mc = if let Some(uid) = t2_uid {
+        let t2_role = find_role_spec(&ctx.manifest.inputs.roles, ROLE_MAPSS_T2)?;
+        let t2_timing = t2_role.timing_source.ok_or_else(|| {
+            anyhow::anyhow!(
+                "manifest role '{ROLE_MAPSS_T2}' must configure an explicit timing_source"
+            )
+        })?;
+        let t2_frames = ctx.catalog.series.get(uid).ok_or_else(|| {
+            anyhow::anyhow!("assigned MAPSS T2 series '{uid}' missing from catalog")
+        })?;
+        let mc = assemble_multi_contrast_volume(t2_frames, t2_timing, t2_role.min_contrasts)
+            .with_context(|| format!("decoding MAPSS T2 series '{uid}' using {t2_timing:?}"))?;
+        Some(mc)
+    } else {
+        None
+    };
+
+    // 3. Segment DESS volume via CartilageSegmenter.
+    let dess_labels = segmenter
+        .segment_dess(&dess_vol, &ctx.workspace.work_dir, seg_model)
+        .context("segmenting DESS cartilage volume")?;
+    if dess_labels.dim() != dess_vol.geometry.shape() {
+        bail!(
+            "segmenter returned label shape {:?}, expected DESS shape {:?}",
+            dess_labels.dim(),
+            dess_vol.geometry.shape()
+        );
+    }
+
+    // 4. Project DESS cartilage labels onto MAPSS T1rho (and MAPSS T2 when present).
+    let t1rho_proj =
+        project_labels_for_identity(&dess_labels, &dess_vol.geometry, &t1rho_mc.geometry)
+            .context("projecting DESS labels onto MAPSS T1rho grid")?;
+
+    // 5. Variable-projection mono-exponential fitting for T1rho and optional T2.
+    let t1rho_cfg = RelaxationFitConfig::t1rho_default();
+    let t1rho_fit = fit_relaxation_volume(
+        &t1rho_mc.times_ms,
+        &t1rho_mc.volumes,
+        &t1rho_proj.labels,
+        &t1rho_cfg,
+    )
+    .context("fitting MAPSS T1rho relaxation map")?;
+
+    let label_schema = LabelSchema::generic();
+    let t1rho_compartments = compute_compartment_stats(
+        &t1rho_proj.labels,
+        &t1rho_fit.t_map_ms,
+        &t1rho_fit.r2_map,
+        t1rho_mc.geometry.voxel_volume_mm3(),
+        &label_schema,
+    )
+    .context("computing T1rho compartment statistics")?;
+
+    let t2_results = if let Some(ref mc_t2) = t2_mc {
+        let t2_proj =
+            project_labels_for_identity(&dess_labels, &dess_vol.geometry, &mc_t2.geometry)
+                .context("projecting DESS labels onto MAPSS T2 grid")?;
+        let t2_cfg = RelaxationFitConfig::t2_default();
+        let t2_fit =
+            fit_relaxation_volume(&mc_t2.times_ms, &mc_t2.volumes, &t2_proj.labels, &t2_cfg)
+                .context("fitting MAPSS T2 relaxation map")?;
+        let t2_stats = compute_compartment_stats(
+            &t2_proj.labels,
+            &t2_fit.t_map_ms,
+            &t2_fit.r2_map,
+            mc_t2.geometry.voxel_volume_mm3(),
+            &label_schema,
+        )
+        .context("computing T2 compartment statistics")?;
+        Some((mc_t2, t2_cfg, t2_fit, t2_stats))
+    } else {
+        None
+    };
+
+    // 6. Write de-identified JSON metrics report and render 512x512 burned-in QC summary.
+    let metrics_report = QibaMetricsReport {
+        app_version: ctx.manifest.version.clone(),
+        seg_model: seg_model.to_string(),
+        registration: registration_raw.to_string(),
+        dess_echo_count: dess_vol.echo_count,
+        supersample_factors: t1rho_proj.supersample_factors,
+        t1rho_times_ms: t1rho_mc.times_ms.clone(),
+        t1rho_fit_config: t1rho_cfg,
+        t1rho_compartments,
+        t2_times_ms: t2_results.as_ref().map(|(mc, _, _, _)| mc.times_ms.clone()),
+        t2_fit_config: t2_results.as_ref().map(|(_, cfg, _, _)| *cfg),
+        t2_compartments: t2_results.as_ref().map(|(_, _, _, stats)| stats.clone()),
+    };
+    let metrics_path = ctx.workspace.work_dir.join("qiba-msk-metrics.json");
+    let metrics_json = serde_json::to_string_pretty(&metrics_report)?;
+    fs::write(&metrics_path, format!("{metrics_json}\n"))
+        .with_context(|| format!("writing {}", metrics_path.display()))?;
+
+    let (cols, rows, slices) = t1rho_mc.geometry.shape();
+    let mid_slice = slices / 2;
+    let mut anatomy_mid = Vec::with_capacity(cols * rows);
+    let mut labels_mid = Vec::with_capacity(cols * rows);
+    for r in 0..rows {
+        for c in 0..cols {
+            anatomy_mid.push(t1rho_mc.volumes[0][[c, r, mid_slice]]);
+            labels_mid.push(t1rho_proj.labels[[c, r, mid_slice]]);
+        }
+    }
+    let qc_pixels = render_qc_report_512(&metrics_report, &anatomy_mid, &labels_mid, cols, rows)
+        .context("rendering 512x512 burned-in QIBA MSK QC report")?;
+
+    // 7. Write derived Classic MR series at fixed indices S01..S04 (S03 omitted when T2 absent).
+    let labels_spec = find_output_spec(&ctx.manifest.outputs, OUTPUT_CARTILAGE_LABELS);
+    let t1rho_spec = find_output_spec(&ctx.manifest.outputs, OUTPUT_T1RHO_MAP);
+    let t2_spec = find_output_spec(&ctx.manifest.outputs, OUTPUT_T2_MAP);
+    let qc_spec = find_output_spec(&ctx.manifest.outputs, OUTPUT_QC_REPORT);
+
+    let labels_f32 = t1rho_proj.labels.mapv(f32::from);
+    let labels_mode = DerivedOutputMode::LabelMap {
+        series_description: labels_spec
+            .map(|s| s.series_description.clone())
+            .unwrap_or_else(|| "QIBA MSK Cartilage Labels".to_string()),
+        image_type: LABELS_IMAGE_TYPE.to_string(),
+        derivation_description: LABELS_DERIVATION.to_string(),
+    };
+    write_cell_exact_classic_series(
+        &labels_f32,
+        &t1rho_mc.earliest_contrast_slice_paths,
+        &ctx.workspace.derived_dir,
+        SERIES_IDX_LABELS,
+        &labels_mode,
+    )
+    .context("writing S01 cartilage label DICOM series")?;
+
+    let t1rho_slope = parse_output_fixed_slope(t1rho_spec)?;
+    let t1rho_mode = DerivedOutputMode::QuantitativeMap {
+        series_description: t1rho_spec
+            .map(|s| s.series_description.clone())
+            .unwrap_or_else(|| "MAPSS T1rho (ms)".to_string()),
+        image_type: T1RHO_IMAGE_TYPE.to_string(),
+        derivation_description: T1RHO_DERIVATION.to_string(),
+        rescale_type: "MS".to_string(),
+        lut_label: "T1RHO_MS".to_string(),
+        lut_explanation: "Cartilage T1rho relaxation time in milliseconds".to_string(),
+        ucum_code: t1rho_spec
+            .and_then(|s| s.ucum_unit.clone())
+            .unwrap_or_else(|| "ms".to_string()),
+        ucum_meaning: "millisecond".to_string(),
+        fixed_rescale: Some((t1rho_slope, 0.0)),
+        window: Some(("50".to_string(), "100".to_string())),
+    };
+    write_cell_exact_classic_series(
+        &t1rho_fit.t_map_ms,
+        &t1rho_mc.earliest_contrast_slice_paths,
+        &ctx.workspace.derived_dir,
+        SERIES_IDX_T1RHO,
+        &t1rho_mode,
+    )
+    .context("writing S02 MAPSS T1rho DICOM series")?;
+
+    if let Some((mc_t2, _, ref t2_fit, _)) = t2_results {
+        let t2_slope = parse_output_fixed_slope(t2_spec)?;
+        let t2_mode = DerivedOutputMode::QuantitativeMap {
+            series_description: t2_spec
+                .map(|s| s.series_description.clone())
+                .unwrap_or_else(|| "MAPSS T2 (ms)".to_string()),
+            image_type: T2_IMAGE_TYPE.to_string(),
+            derivation_description: T2_DERIVATION.to_string(),
+            rescale_type: "MS".to_string(),
+            lut_label: "T2_MS".to_string(),
+            lut_explanation: "Cartilage T2 relaxation time in milliseconds".to_string(),
+            ucum_code: t2_spec
+                .and_then(|s| s.ucum_unit.clone())
+                .unwrap_or_else(|| "ms".to_string()),
+            ucum_meaning: "millisecond".to_string(),
+            fixed_rescale: Some((t2_slope, 0.0)),
+            window: Some(("40".to_string(), "80".to_string())),
+        };
+        write_cell_exact_classic_series(
+            &t2_fit.t_map_ms,
+            &mc_t2.earliest_contrast_slice_paths,
+            &ctx.workspace.derived_dir,
+            SERIES_IDX_T2,
+            &t2_mode,
+        )
+        .context("writing S03 MAPSS T2 DICOM series")?;
+    }
+
+    let qc_mode = DerivedOutputMode::BurnedInReport {
+        series_description: qc_spec
+            .map(|s| s.series_description.clone())
+            .unwrap_or_else(|| "QIBA MSK QC Report".to_string()),
+        image_type: QC_IMAGE_TYPE.to_string(),
+        derivation_description: QC_DERIVATION.to_string(),
+    };
+    write_burned_in_classic_report(
+        &qc_pixels,
+        REPORT_HEIGHT,
+        REPORT_WIDTH,
+        &t1rho_mc.earliest_contrast_slice_paths[0],
+        &ctx.workspace.derived_dir,
+        SERIES_IDX_QC_REPORT,
+        &qc_mode,
+    )
+    .context("writing S04 QIBA MSK burned-in QC report DICOM")?;
+
+    // 8. Atomically publish derived DICOMs into PRIDE output directory.
+    let published = publish_derived_dicoms(&ctx.workspace.derived_dir, &ctx.workspace.output_dir)
+        .context("publishing QIBA MSK derived DICOM series to PRIDE output")?;
+    println!(
+        "Published {} QIBA MSK derived DICOM image(s) (seg_model={seg_model}, registration={registration_raw}, valid_t1rho={}/{}) to {}; metrics in {}",
+        published.len(),
+        t1rho_fit.valid_fit_voxels,
+        t1rho_fit.roi_voxels,
+        ctx.workspace.output_dir.display(),
+        metrics_path.display()
+    );
+    Ok(published)
+}
+
+fn find_role_spec<'a>(roles: &'a [InputRoleSpec], role_id: &str) -> Result<&'a InputRoleSpec> {
+    roles
+        .iter()
+        .find(|r| r.id == role_id)
+        .ok_or_else(|| anyhow::anyhow!("app manifest is missing input role '{role_id}'"))
+}
+
+fn find_output_spec<'a>(
+    outputs: &'a [OutputSeriesSpec],
+    output_id: &str,
+) -> Option<&'a OutputSeriesSpec> {
+    outputs.iter().find(|o| o.id == output_id)
+}
+
+fn parse_output_fixed_slope(spec: Option<&OutputSeriesSpec>) -> Result<f64> {
+    match spec.and_then(|s| s.fixed_slope.as_deref()) {
+        Some(raw) => {
+            let parsed: f64 = raw
+                .parse()
+                .with_context(|| format!("parsing fixed_slope '{raw}'"))?;
+            if !parsed.is_finite() || parsed <= 0.0 {
+                bail!("fixed_slope must be finite and positive, got {parsed}");
+            }
+            Ok(parsed)
+        }
+        None => Ok(DEFAULT_FIXED_SLOPE_MS),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    use std::collections::BTreeMap;
+
+    use dicom::core::{DataElement, PrimitiveValue, Tag, VR};
+    use dicom::dictionary_std::{tags, uids};
+    use dicom::object::{open_file, FileMetaTableBuilder, InMemDicomObject};
+    use pride_core::args::JobInvocation;
+    use pride_core::manifest::AppManifest;
+    use pride_core::paths::{JobWorkspace, PrideEnvironment};
+    use pride_dicom::philips::{
+        private_tag, PhilipsIntensityScaling, PHILIPS_MR_GROUP, PHILIPS_MR_IMAGING_DD_001,
+        PHILIPS_MR_SCALE_INTERCEPT, PHILIPS_MR_SCALE_SLOPE,
+    };
+    use pride_dicom::probe::probe_directory;
+    use pride_dicom::CLASSIC_MR_IMAGE_STORAGE;
+
+    struct StaticSegmenter {
+        labels: Array3<u16>,
+    }
+
+    impl CartilageSegmenter for StaticSegmenter {
+        fn segment_dess(
+            &self,
+            _dess_volume: &SingleVolume,
+            _work_dir: &Path,
+            _seg_model: &str,
+        ) -> Result<Array3<u16>> {
+            Ok(self.labels.clone())
+        }
+    }
+
+    struct SynthSlice<'a> {
+        path: &'a Path,
+        series_uid: &'a str,
+        series_desc: &'a str,
+        frame_of_ref: &'a str,
+        sop_uid: &'a str,
+        rows: u16,
+        cols: u16,
+        pixel_mm: f64,
+        slice_z: f64,
+        thickness_mm: f64,
+        trigger_ms: Option<f64>,
+        echo_ms: f64,
+        philips_scale_slope: f64,
+        pixels: Vec<u16>,
+    }
+
+    fn put_s(obj: &mut InMemDicomObject, tag: Tag, vr: VR, val: &str) {
+        obj.put_element(DataElement::new(tag, vr, PrimitiveValue::from(val)));
+    }
+
+    fn write_synth_mr(spec: SynthSlice<'_>) {
+        let mut obj = InMemDicomObject::new_empty();
+        put_s(
+            &mut obj,
+            tags::SOP_CLASS_UID,
+            VR::UI,
+            CLASSIC_MR_IMAGE_STORAGE,
+        );
+        put_s(&mut obj, tags::SOP_INSTANCE_UID, VR::UI, spec.sop_uid);
+        put_s(&mut obj, tags::STUDY_INSTANCE_UID, VR::UI, "2.25.9500");
+        put_s(&mut obj, tags::SERIES_INSTANCE_UID, VR::UI, spec.series_uid);
+        put_s(
+            &mut obj,
+            tags::FRAME_OF_REFERENCE_UID,
+            VR::UI,
+            spec.frame_of_ref,
+        );
+        put_s(&mut obj, tags::PATIENT_ID, VR::LO, "QIBA-PAT-1");
+        put_s(&mut obj, tags::PATIENT_NAME, VR::PN, "QIBA^KNEE");
+        put_s(&mut obj, tags::SERIES_DESCRIPTION, VR::LO, spec.series_desc);
+        put_s(
+            &mut obj,
+            tags::IMAGE_TYPE,
+            VR::CS,
+            "ORIGINAL\\PRIMARY\\M\\NONE",
+        );
+        put_s(
+            &mut obj,
+            tags::IMAGE_ORIENTATION_PATIENT,
+            VR::DS,
+            "1\\0\\0\\0\\1\\0",
+        );
+        put_s(
+            &mut obj,
+            tags::IMAGE_POSITION_PATIENT,
+            VR::DS,
+            &format!("0\\0\\{}", spec.slice_z),
+        );
+        put_s(
+            &mut obj,
+            tags::PIXEL_SPACING,
+            VR::DS,
+            &format!("{}\\{}", spec.pixel_mm, spec.pixel_mm),
+        );
+        put_s(
+            &mut obj,
+            tags::SLICE_THICKNESS,
+            VR::DS,
+            &format!("{}", spec.thickness_mm),
+        );
+        put_s(
+            &mut obj,
+            tags::ECHO_TIME,
+            VR::DS,
+            &format!("{}", spec.echo_ms),
+        );
+        if let Some(tt) = spec.trigger_ms {
+            put_s(&mut obj, tags::TRIGGER_TIME, VR::DS, &format!("{tt}"));
+        }
+        put_s(&mut obj, tags::RESCALE_SLOPE, VR::DS, "1");
+        put_s(&mut obj, tags::RESCALE_INTERCEPT, VR::DS, "0");
+
+        put_s(
+            &mut obj,
+            Tag(PHILIPS_MR_GROUP, 0x0010),
+            VR::LO,
+            PHILIPS_MR_IMAGING_DD_001,
+        );
+        obj.put_element(DataElement::new(
+            private_tag(PHILIPS_MR_GROUP, 0x10, PHILIPS_MR_SCALE_INTERCEPT),
+            VR::FL,
+            PrimitiveValue::from(0.0_f32),
+        ));
+        obj.put_element(DataElement::new(
+            private_tag(PHILIPS_MR_GROUP, 0x10, PHILIPS_MR_SCALE_SLOPE),
+            VR::FL,
+            PrimitiveValue::from(spec.philips_scale_slope as f32),
+        ));
+
+        obj.put_element(DataElement::new(
+            tags::ROWS,
+            VR::US,
+            PrimitiveValue::from(spec.rows),
+        ));
+        obj.put_element(DataElement::new(
+            tags::COLUMNS,
+            VR::US,
+            PrimitiveValue::from(spec.cols),
+        ));
+        obj.put_element(DataElement::new(
+            tags::BITS_ALLOCATED,
+            VR::US,
+            PrimitiveValue::from(16_u16),
+        ));
+        obj.put_element(DataElement::new(
+            tags::BITS_STORED,
+            VR::US,
+            PrimitiveValue::from(16_u16),
+        ));
+        obj.put_element(DataElement::new(
+            tags::HIGH_BIT,
+            VR::US,
+            PrimitiveValue::from(15_u16),
+        ));
+        obj.put_element(DataElement::new(
+            tags::PIXEL_REPRESENTATION,
+            VR::US,
+            PrimitiveValue::from(0_u16),
+        ));
+        obj.put_element(DataElement::new(
+            tags::SAMPLES_PER_PIXEL,
+            VR::US,
+            PrimitiveValue::from(1_u16),
+        ));
+        put_s(
+            &mut obj,
+            tags::PHOTOMETRIC_INTERPRETATION,
+            VR::CS,
+            "MONOCHROME2",
+        );
+        obj.put_element(DataElement::new(
+            tags::PIXEL_DATA,
+            VR::OW,
+            PrimitiveValue::U16(spec.pixels.into()),
+        ));
+
+        obj.with_meta(
+            FileMetaTableBuilder::new()
+                .transfer_syntax(uids::EXPLICIT_VR_LITTLE_ENDIAN)
+                .media_storage_sop_class_uid(CLASSIC_MR_IMAGE_STORAGE)
+                .media_storage_sop_instance_uid(spec.sop_uid),
+        )
+        .unwrap()
+        .write_to_file(spec.path)
+        .unwrap();
+    }
+
+    fn build_synthetic_qiba_fixture(
+        export_dir: &Path,
+        include_t2: bool,
+        dess_for: &str,
+        mapss_for: &str,
+        omit_t1rho_trigger_time: bool,
+    ) -> (Array3<u16>, String) {
+        let dess_uid = "2.25.9501";
+        let t1rho_uid = "2.25.9502";
+        let t2_uid = "2.25.9503";
+
+        // 2-echo high-res DESS: 8x8, 0.5 mm in-plane, 6 slices at z = 0, 1, 2, 3, 4, 5 mm.
+        for (ei, (te, ss, fp)) in [(5.0, 2.0, 300.0_f64), (25.0, 1.5, 400.0_f64)]
+            .iter()
+            .enumerate()
+        {
+            for k in 0..6 {
+                let sv = (fp * ss).round() as u16;
+                write_synth_mr(SynthSlice {
+                    path: &export_dir.join(format!("dess_e{ei}_s{k}.dcm")),
+                    series_uid: dess_uid,
+                    series_desc: "3D_qDESS_sag",
+                    frame_of_ref: dess_for,
+                    sop_uid: &format!("2.25.9501.{ei}.{k}"),
+                    rows: 8,
+                    cols: 8,
+                    pixel_mm: 0.5,
+                    slice_z: k as f64,
+                    thickness_mm: 1.0,
+                    trigger_ms: None,
+                    echo_ms: *te,
+                    philips_scale_slope: *ss,
+                    pixels: vec![sv; 64],
+                });
+            }
+        }
+
+        // Ground-truth DESS labels:
+        // - Label 1 covers MAPSS voxel (col=1, row=1, slice=0) completely (DESS c in 1..4, r in 1..4, k in 0..3).
+        // - Label 2 covers MAPSS voxel (col=2, row=2, slice=1) completely (DESS c in 3..6, r in 3..6, k in 3..6).
+        let mut dess_labels = Array3::<u16>::zeros((8, 8, 6));
+        for k in 0..3 {
+            for r in 1..4 {
+                for c in 1..4 {
+                    dess_labels[[c, r, k]] = 1;
+                }
+            }
+        }
+        for k in 3..6 {
+            for r in 3..6 {
+                for c in 3..6 {
+                    dess_labels[[c, r, k]] = 2;
+                }
+            }
+        }
+
+        // MAPSS T1rho: 4x4, 1.0 mm in-plane, 2 slices at z = 1.0, 4.0 mm (3 mm step).
+        // Varying Philips ScaleSlope across TSLs tests true FP decoding!
+        let t1rho_tsls: [(f64, f64); 4] = [(0.0, 2.0), (10.0, 4.5), (40.0, 1.25), (80.0, 3.0)];
+        for (ti, &(tsl, ss)) in t1rho_tsls.iter().enumerate() {
+            for (k, &z) in [1.0, 4.0].iter().enumerate() {
+                let mut px = vec![(50.0 * ss).round() as u16; 16];
+                // (col=1, row=1, k=0) -> Label 1: T1rho = 42.5 ms, S0 = 900.
+                if k == 0 {
+                    let s = 900.0 * (-tsl / 42.5_f64).exp();
+                    px[5] = (s * ss).round() as u16;
+                }
+                // (col=2, row=2, k=1) -> Label 2: T1rho = 35.0 ms, S0 = 800.
+                if k == 1 {
+                    let s = 800.0 * (-tsl / 35.0_f64).exp();
+                    px[10] = (s * ss).round() as u16;
+                }
+                write_synth_mr(SynthSlice {
+                    path: &export_dir.join(format!("t1rho_c{ti}_s{k}.dcm")),
+                    series_uid: t1rho_uid,
+                    series_desc: "MAPSS_T1rho_sag",
+                    frame_of_ref: mapss_for,
+                    sop_uid: &format!("2.25.9502.{ti}.{k}"),
+                    rows: 4,
+                    cols: 4,
+                    pixel_mm: 1.0,
+                    slice_z: z,
+                    thickness_mm: 3.0,
+                    trigger_ms: (!omit_t1rho_trigger_time).then_some(tsl),
+                    echo_ms: 6.0,
+                    philips_scale_slope: ss,
+                    pixels: px,
+                });
+            }
+        }
+
+        if include_t2 {
+            let t2_tes: [(f64, f64); 4] = [(0.0, 3.0), (13.7, 1.5), (27.3, 5.0), (54.7, 2.2)];
+            for (ti, &(te, ss)) in t2_tes.iter().enumerate() {
+                for (k, &z) in [1.0, 4.0].iter().enumerate() {
+                    let mut px = vec![(40.0 * ss).round() as u16; 16];
+                    if k == 0 {
+                        let s = 750.0 * (-te / 31.2_f64).exp();
+                        px[5] = (s * ss).round() as u16;
+                    }
+                    if k == 1 {
+                        let s = 700.0 * (-te / 27.8_f64).exp();
+                        px[10] = (s * ss).round() as u16;
+                    }
+                    write_synth_mr(SynthSlice {
+                        path: &export_dir.join(format!("t2_c{ti}_s{k}.dcm")),
+                        series_uid: t2_uid,
+                        series_desc: "MAPSS_T2_sag",
+                        frame_of_ref: mapss_for,
+                        sop_uid: &format!("2.25.9503.{ti}.{k}"),
+                        rows: 4,
+                        cols: 4,
+                        pixel_mm: 1.0,
+                        slice_z: z,
+                        thickness_mm: 3.0,
+                        trigger_ms: None,
+                        echo_ms: te,
+                        philips_scale_slope: ss,
+                        pixels: px,
+                    });
+                }
+            }
+            (dess_labels, format!("{dess_uid},{t1rho_uid},{t2_uid}"))
+        } else {
+            (dess_labels, format!("{dess_uid},{t1rho_uid}"))
+        }
+    }
+
+    fn load_qiba_manifest() -> AppManifest {
+        AppManifest::load(Path::new(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../apps/qiba-msk/app.toml"
+        )))
+        .unwrap()
+    }
+
+    #[test]
+    fn qiba_msk_engine_end_to_end_recovers_t1rho_and_t2_across_varying_philips_scale_slopes() {
+        let temp = tempfile::tempdir().unwrap();
+        let input_root = temp.path().join("input");
+        let output_root = temp.path().join("output");
+        fs::create_dir_all(&input_root).unwrap();
+        fs::create_dir_all(&output_root).unwrap();
+
+        let env = PrideEnvironment {
+            input_root,
+            output_root,
+            exporter: temp.path().join("unused_exporter"),
+        };
+        let workspace = JobWorkspace::prepare(&env, "job-qiba-1", "qiba-msk-work").unwrap();
+        let export_dir = workspace.input_dir.join("DICOM_0001");
+        fs::create_dir_all(&export_dir).unwrap();
+
+        let (dess_labels, uid_list) =
+            build_synthetic_qiba_fixture(&export_dir, true, "2.25.9900", "2.25.9900", false);
+        let (catalog, probe_report) = probe_directory(&export_dir, false).unwrap();
+        let invocation = JobInvocation::parse("job-qiba-1", &uid_list, &[]).unwrap();
+        let manifest = load_qiba_manifest();
+        let opts = manifest.resolve_options(&invocation).unwrap();
+
+        let ctx = EngineContext {
+            manifest: &manifest,
+            bundle_dir: temp.path(),
+            workspace: &workspace,
+            export_dir: &export_dir,
+            catalog: &catalog,
+            probe_report: &probe_report,
+            invocation: &invocation,
+            resolved_options: &opts,
+        };
+        let seg = StaticSegmenter {
+            labels: dess_labels,
+        };
+
+        let published = run_with_segmenter(&ctx, &seg).unwrap();
+        // S01 (2) + S02 (2) + S03 (2) + S04 (1) = 7 Classic MR derived DICOMs.
+        assert_eq!(published.len(), 7);
+
+        let by_name: BTreeMap<String, PathBuf> = published
+            .into_iter()
+            .map(|p| (p.file_name().unwrap().to_string_lossy().into_owned(), p))
+            .collect();
+        assert!(by_name.contains_key("S01_IM_0001.dcm"));
+        assert!(by_name.contains_key("S02_IM_0001.dcm"));
+        assert!(by_name.contains_key("S03_IM_0001.dcm"));
+        assert!(by_name.contains_key("S04_IM_0001.dcm"));
+
+        // Verify S02 T1rho slice 0 (Label 1 = 42.5 ms) & slice 1 (Label 2 = 35.0 ms) within < 0.5 ms!
+        let read_u16_px = |path: &Path| -> Vec<u16> {
+            let obj = open_file(path).unwrap();
+            obj.element(tags::PIXEL_DATA)
+                .unwrap()
+                .to_bytes()
+                .unwrap()
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|&[lo, hi]| u16::from_le_bytes([lo, hi]))
+                .collect()
+        };
+        let t1rho_s0 = read_u16_px(&by_name["S02_IM_0001.dcm"]);
+        let t1rho_s1 = read_u16_px(&by_name["S02_IM_0002.dcm"]);
+        let t1rho_lbl1_ms = f64::from(t1rho_s0[5]) * 0.01;
+        let t1rho_lbl2_ms = f64::from(t1rho_s1[10]) * 0.01;
+        assert!(
+            (t1rho_lbl1_ms - 42.5).abs() < 0.5,
+            "got T1rho Label 1 = {t1rho_lbl1_ms} ms"
+        );
+        assert!(
+            (t1rho_lbl2_ms - 35.0).abs() < 0.5,
+            "got T1rho Label 2 = {t1rho_lbl2_ms} ms"
+        );
+        // Background voxel must be PixelPaddingValue = 0.
+        assert_eq!(t1rho_s0[0], 0);
+
+        // Verify S03 T2 slice 0 (Label 1 = 31.2 ms) & slice 1 (Label 2 = 27.8 ms) within < 0.5 ms!
+        let t2_s0 = read_u16_px(&by_name["S03_IM_0001.dcm"]);
+        let t2_s1 = read_u16_px(&by_name["S03_IM_0002.dcm"]);
+        let t2_lbl1_ms = f64::from(t2_s0[5]) * 0.01;
+        let t2_lbl2_ms = f64::from(t2_s1[10]) * 0.01;
+        assert!(
+            (t2_lbl1_ms - 31.2).abs() < 0.5,
+            "got T2 Label 1 = {t2_lbl1_ms} ms"
+        );
+        assert!(
+            (t2_lbl2_ms - 27.8).abs() < 0.5,
+            "got T2 Label 2 = {t2_lbl2_ms} ms"
+        );
+
+        // Verify S04 burned-in QC report metadata & reset Philips ScaleSlope.
+        let qc_obj = open_file(&by_name["S04_IM_0001.dcm"]).unwrap();
+        assert_eq!(
+            qc_obj
+                .element(tags::BURNED_IN_ANNOTATION)
+                .unwrap()
+                .to_str()
+                .unwrap()
+                .trim(),
+            "YES"
+        );
+        assert_eq!(
+            qc_obj.element(tags::ROWS).unwrap().to_int::<u16>().unwrap(),
+            512
+        );
+        assert_eq!(
+            qc_obj
+                .element(tags::COLUMNS)
+                .unwrap()
+                .to_int::<u16>()
+                .unwrap(),
+            512
+        );
+        let qc_scale = PhilipsIntensityScaling::from_object(&qc_obj).unwrap();
+        assert!((qc_scale.scale_slope.unwrap() - 1.0).abs() < 1e-6);
+
+        // Verify qiba-msk-metrics.json exists and contains valid T1rho & T2 summaries.
+        let metrics_raw =
+            fs::read_to_string(workspace.work_dir.join("qiba-msk-metrics.json")).unwrap();
+        let metrics: serde_json::Value = serde_json::from_str(&metrics_raw).unwrap();
+        assert_eq!(metrics["dess_echo_count"], 2);
+        assert!(metrics["t2_compartments"].is_array());
+    }
+
+    #[test]
+    fn qiba_msk_engine_without_t2_preserves_fixed_series_indices_s01_s02_s04() {
+        let temp = tempfile::tempdir().unwrap();
+        let input_root = temp.path().join("input");
+        let output_root = temp.path().join("output");
+        fs::create_dir_all(&input_root).unwrap();
+        fs::create_dir_all(&output_root).unwrap();
+
+        let env = PrideEnvironment {
+            input_root,
+            output_root,
+            exporter: temp.path().join("unused_exporter"),
+        };
+        let workspace = JobWorkspace::prepare(&env, "job-qiba-2", "qiba-msk-work").unwrap();
+        let export_dir = workspace.input_dir.join("DICOM_0001");
+        fs::create_dir_all(&export_dir).unwrap();
+
+        let (dess_labels, uid_list) =
+            build_synthetic_qiba_fixture(&export_dir, false, "2.25.9901", "2.25.9901", false);
+        let (catalog, probe_report) = probe_directory(&export_dir, false).unwrap();
+        let invocation = JobInvocation::parse("job-qiba-2", &uid_list, &[]).unwrap();
+        let manifest = load_qiba_manifest();
+        let opts = manifest.resolve_options(&invocation).unwrap();
+
+        let ctx = EngineContext {
+            manifest: &manifest,
+            bundle_dir: temp.path(),
+            workspace: &workspace,
+            export_dir: &export_dir,
+            catalog: &catalog,
+            probe_report: &probe_report,
+            invocation: &invocation,
+            resolved_options: &opts,
+        };
+        let seg = StaticSegmenter {
+            labels: dess_labels,
+        };
+
+        let published = run_with_segmenter(&ctx, &seg).unwrap();
+        // S01 (2) + S02 (2) + S04 (1) = 5 files; S03 must be intentionally absent.
+        assert_eq!(published.len(), 5);
+        let names: Vec<String> = published
+            .iter()
+            .map(|p| p.file_name().unwrap().to_string_lossy().into_owned())
+            .collect();
+        assert!(names.iter().any(|n| n.starts_with("S01_")));
+        assert!(names.iter().any(|n| n.starts_with("S02_")));
+        assert!(!names.iter().any(|n| n.starts_with("S03_")));
+        assert!(names.iter().any(|n| n.starts_with("S04_")));
+    }
+
+    #[test]
+    fn qiba_msk_engine_rejects_mismatched_frame_of_reference_and_missing_timing() {
+        let manifest = load_qiba_manifest();
+
+        // Case 1: Mismatched FrameOfReferenceUID between DESS and MAPSS.
+        let temp1 = tempfile::tempdir().unwrap();
+        let env1 = PrideEnvironment {
+            input_root: temp1.path().join("in"),
+            output_root: temp1.path().join("out"),
+            exporter: temp1.path().join("unused"),
+        };
+        fs::create_dir_all(&env1.input_root).unwrap();
+        fs::create_dir_all(&env1.output_root).unwrap();
+        let ws1 = JobWorkspace::prepare(&env1, "job-qiba-badfor", "qiba-msk-work").unwrap();
+        let exp1 = ws1.input_dir.join("DICOM_0001");
+        fs::create_dir_all(&exp1).unwrap();
+        let (labels1, uids1) =
+            build_synthetic_qiba_fixture(&exp1, false, "2.25.1111", "2.25.2222", false);
+        let (cat1, rep1) = probe_directory(&exp1, false).unwrap();
+        let inv1 = JobInvocation::parse("job-qiba-badfor", &uids1, &[]).unwrap();
+        let opts1 = manifest.resolve_options(&inv1).unwrap();
+        let ctx1 = EngineContext {
+            manifest: &manifest,
+            bundle_dir: temp1.path(),
+            workspace: &ws1,
+            export_dir: &exp1,
+            catalog: &cat1,
+            probe_report: &rep1,
+            invocation: &inv1,
+            resolved_options: &opts1,
+        };
+        assert!(run_with_segmenter(&ctx1, &StaticSegmenter { labels: labels1 }).is_err());
+
+        // Case 2: Missing TriggerTime on MAPSS T1rho (must fail closed rather than guess EchoTime).
+        let temp2 = tempfile::tempdir().unwrap();
+        let env2 = PrideEnvironment {
+            input_root: temp2.path().join("in"),
+            output_root: temp2.path().join("out"),
+            exporter: temp2.path().join("unused"),
+        };
+        fs::create_dir_all(&env2.input_root).unwrap();
+        fs::create_dir_all(&env2.output_root).unwrap();
+        let ws2 = JobWorkspace::prepare(&env2, "job-qiba-nott", "qiba-msk-work").unwrap();
+        let exp2 = ws2.input_dir.join("DICOM_0001");
+        fs::create_dir_all(&exp2).unwrap();
+        let (labels2, uids2) =
+            build_synthetic_qiba_fixture(&exp2, false, "2.25.3333", "2.25.3333", true);
+        let (cat2, rep2) = probe_directory(&exp2, false).unwrap();
+        let inv2 = JobInvocation::parse("job-qiba-nott", &uids2, &[]).unwrap();
+        let opts2 = manifest.resolve_options(&inv2).unwrap();
+        let ctx2 = EngineContext {
+            manifest: &manifest,
+            bundle_dir: temp2.path(),
+            workspace: &ws2,
+            export_dir: &exp2,
+            catalog: &cat2,
+            probe_report: &rep2,
+            invocation: &inv2,
+            resolved_options: &opts2,
+        };
+        assert!(run_with_segmenter(&ctx2, &StaticSegmenter { labels: labels2 }).is_err());
+    }
+}

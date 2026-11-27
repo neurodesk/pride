@@ -1,0 +1,277 @@
+//! Configurable label-schema compartment statistics and aggregate cartilage summaries.
+//!
+//! Avoids hardcoding unverified anatomical channel assumptions: any positive segmentation label ID
+//! receives exact per-label statistics (named via [`LabelSchema`] or `"Label <id>"` by default),
+//! followed by an aggregate `"Whole Cartilage"` summary across all positive label voxels.
+
+use std::collections::BTreeMap;
+
+use ndarray::Array3;
+use serde::Serialize;
+
+use crate::{QibaError, Result};
+
+/// Mapping from positive integer segmentation label codes to human-readable compartment names.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+pub struct LabelSchema {
+    /// Name of the segmentation schema (e.g. `"generic"`, or a verified model-specific schema).
+    pub schema_name: String,
+    /// Optional human-readable names keyed by positive label ID.
+    pub names: BTreeMap<u16, String>,
+}
+
+impl LabelSchema {
+    /// Generic schema that names every observed positive label `"Label <id>"` without assuming an
+    /// unverified channel-to-anatomy convention.
+    pub fn generic() -> Self {
+        Self {
+            schema_name: "generic".to_string(),
+            names: BTreeMap::new(),
+        }
+    }
+
+    /// Resolve a display name for `label_id`.
+    pub fn label_name(&self, label_id: u16) -> String {
+        self.names
+            .get(&label_id)
+            .cloned()
+            .unwrap_or_else(|| format!("Label {label_id}"))
+    }
+}
+
+/// Quantitative summary statistics for one segmentation label (or the `"Whole Cartilage"` aggregate).
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct CompartmentStats {
+    /// Segmentation label ID (`None` for the aggregate `"Whole Cartilage"` row).
+    pub label_id: Option<u16>,
+    /// Compartment display name.
+    pub name: String,
+    /// Total MAPSS voxels carrying this label.
+    pub voxel_count: usize,
+    /// Total MAPSS volume (`voxel_count * voxel_volume_mm3`) in cubic millimeters.
+    pub volume_mm3: f64,
+    /// Count of voxels inside this compartment with a valid finite relaxation fit.
+    pub valid_fit_count: usize,
+    /// Fraction `valid_fit_count / voxel_count` (`0.0` if `voxel_count == 0`).
+    pub valid_fit_fraction: f64,
+    /// Arithmetic mean of valid relaxation times (ms).
+    pub mean_ms: Option<f64>,
+    /// Sample standard deviation of valid relaxation times (ms; `0.0` for `n == 1`).
+    pub std_ms: Option<f64>,
+    /// Median of valid relaxation times (ms).
+    pub median_ms: Option<f64>,
+    /// Interquartile range (`Q3 - Q1`) of valid relaxation times (ms).
+    pub iqr_ms: Option<f64>,
+    /// Arithmetic mean `R^2` across valid fits in this compartment.
+    pub mean_r2: Option<f64>,
+}
+
+/// Compute per-label and aggregate `"Whole Cartilage"` statistics on the MAPSS grid.
+///
+/// # Errors
+/// Returns [`QibaError::DimensionMismatch`] or [`QibaError::InvalidFitConfig`].
+pub fn compute_compartment_stats(
+    labels: &Array3<u16>,
+    t_map_ms: &Array3<f32>,
+    r2_map: &Array3<f32>,
+    voxel_volume_mm3: f64,
+    schema: &LabelSchema,
+) -> Result<Vec<CompartmentStats>> {
+    if labels.dim() != t_map_ms.dim() || labels.dim() != r2_map.dim() {
+        return Err(QibaError::DimensionMismatch {
+            reason: format!(
+                "labels {:?}, t_map {:?}, and r2_map {:?} shapes must match",
+                labels.dim(),
+                t_map_ms.dim(),
+                r2_map.dim()
+            ),
+        });
+    }
+    if !voxel_volume_mm3.is_finite() || voxel_volume_mm3 <= 0.0 {
+        return Err(QibaError::InvalidFitConfig {
+            reason: format!("voxel_volume_mm3 must be finite positive, got {voxel_volume_mm3}"),
+        });
+    }
+
+    struct Bucket {
+        voxel_count: usize,
+        t_values: Vec<f64>,
+        r2_values: Vec<f64>,
+    }
+
+    let mut per_label: BTreeMap<u16, Bucket> = BTreeMap::new();
+    let mut whole = Bucket {
+        voxel_count: 0,
+        t_values: Vec::new(),
+        r2_values: Vec::new(),
+    };
+
+    let (nx, ny, nz) = labels.dim();
+    for k in 0..nz {
+        for r in 0..ny {
+            for c in 0..nx {
+                let lbl = labels[[c, r, k]];
+                if lbl == 0 {
+                    continue;
+                }
+                let entry = per_label.entry(lbl).or_insert_with(|| Bucket {
+                    voxel_count: 0,
+                    t_values: Vec::new(),
+                    r2_values: Vec::new(),
+                });
+                entry.voxel_count += 1;
+                whole.voxel_count += 1;
+
+                let t_val = t_map_ms[[c, r, k]];
+                let r2_val = r2_map[[c, r, k]];
+                if t_val.is_finite() && r2_val.is_finite() {
+                    entry.t_values.push(f64::from(t_val));
+                    entry.r2_values.push(f64::from(r2_val));
+                    whole.t_values.push(f64::from(t_val));
+                    whole.r2_values.push(f64::from(r2_val));
+                }
+            }
+        }
+    }
+
+    let mut rows = Vec::with_capacity(per_label.len() + 1);
+    for (label_id, bucket) in per_label {
+        rows.push(summarize_bucket(
+            Some(label_id),
+            schema.label_name(label_id),
+            bucket.voxel_count,
+            bucket.t_values,
+            &bucket.r2_values,
+            voxel_volume_mm3,
+        ));
+    }
+    rows.push(summarize_bucket(
+        None,
+        "Whole Cartilage".to_string(),
+        whole.voxel_count,
+        whole.t_values,
+        &whole.r2_values,
+        voxel_volume_mm3,
+    ));
+
+    Ok(rows)
+}
+
+fn summarize_bucket(
+    label_id: Option<u16>,
+    name: String,
+    voxel_count: usize,
+    mut t_values: Vec<f64>,
+    r2_values: &[f64],
+    voxel_volume_mm3: f64,
+) -> CompartmentStats {
+    let valid_fit_count = t_values.len();
+    let valid_fit_fraction = if voxel_count > 0 {
+        (valid_fit_count as f64) / (voxel_count as f64)
+    } else {
+        0.0
+    };
+    let volume_mm3 = (voxel_count as f64) * voxel_volume_mm3;
+
+    if valid_fit_count == 0 {
+        return CompartmentStats {
+            label_id,
+            name,
+            voxel_count,
+            volume_mm3,
+            valid_fit_count: 0,
+            valid_fit_fraction,
+            mean_ms: None,
+            std_ms: None,
+            median_ms: None,
+            iqr_ms: None,
+            mean_r2: None,
+        };
+    }
+
+    let n = valid_fit_count as f64;
+    let mean = t_values.iter().sum::<f64>() / n;
+    let std = if valid_fit_count >= 2 {
+        let var = t_values.iter().map(|v| (v - mean).powi(2)).sum::<f64>() / (n - 1.0);
+        var.max(0.0).sqrt()
+    } else {
+        0.0
+    };
+    t_values.sort_by(f64::total_cmp);
+    let median = percentile_sorted(&t_values, 0.50);
+    let q1 = percentile_sorted(&t_values, 0.25);
+    let q3 = percentile_sorted(&t_values, 0.75);
+    let mean_r2 = r2_values.iter().sum::<f64>() / (r2_values.len() as f64);
+
+    CompartmentStats {
+        label_id,
+        name,
+        voxel_count,
+        volume_mm3,
+        valid_fit_count,
+        valid_fit_fraction,
+        mean_ms: Some(mean),
+        std_ms: Some(std),
+        median_ms: Some(median),
+        iqr_ms: Some((q3 - q1).max(0.0)),
+        mean_r2: Some(mean_r2),
+    }
+}
+
+fn percentile_sorted(sorted: &[f64], p: f64) -> f64 {
+    if sorted.len() == 1 {
+        return sorted[0];
+    }
+    let pos = p * ((sorted.len() - 1) as f64);
+    let lo = pos.floor() as usize;
+    let hi = pos.ceil() as usize;
+    let frac = pos - (lo as f64);
+    sorted[lo] * (1.0 - frac) + sorted[hi] * frac
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn computes_exact_per_label_and_whole_cartilage_summaries() {
+        let mut labels = Array3::<u16>::zeros((2, 2, 1));
+        let mut t_map = Array3::from_elem((2, 2, 1), f32::NAN);
+        let mut r2_map = Array3::from_elem((2, 2, 1), f32::NAN);
+
+        labels[[0, 0, 0]] = 1;
+        t_map[[0, 0, 0]] = 40.0;
+        r2_map[[0, 0, 0]] = 0.98;
+
+        labels[[1, 0, 0]] = 1;
+        t_map[[1, 0, 0]] = 44.0;
+        r2_map[[1, 0, 0]] = 0.96;
+
+        // Label 2 has 1 valid and 1 NaN (failed fit).
+        labels[[0, 1, 0]] = 2;
+        t_map[[0, 1, 0]] = 30.0;
+        r2_map[[0, 1, 0]] = 0.90;
+        labels[[1, 1, 0]] = 2;
+
+        let stats =
+            compute_compartment_stats(&labels, &t_map, &r2_map, 0.75, &LabelSchema::generic())
+                .unwrap();
+        assert_eq!(stats.len(), 3);
+        assert_eq!(stats[0].name, "Label 1");
+        assert_eq!(stats[0].voxel_count, 2);
+        assert_eq!(stats[0].valid_fit_count, 2);
+        assert!((stats[0].mean_ms.unwrap() - 42.0).abs() < 1e-6);
+        assert!((stats[0].median_ms.unwrap() - 42.0).abs() < 1e-6);
+        assert!((stats[0].volume_mm3 - 1.5).abs() < 1e-6);
+
+        assert_eq!(stats[1].name, "Label 2");
+        assert_eq!(stats[1].voxel_count, 2);
+        assert_eq!(stats[1].valid_fit_count, 1);
+        assert!((stats[1].valid_fit_fraction - 0.5).abs() < 1e-6);
+
+        assert_eq!(stats[2].name, "Whole Cartilage");
+        assert_eq!(stats[2].label_id, None);
+        assert_eq!(stats[2].voxel_count, 4);
+        assert_eq!(stats[2].valid_fit_count, 3);
+    }
+}

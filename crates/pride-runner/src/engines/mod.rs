@@ -1,5 +1,6 @@
 //! App execution engines dispatched by `pride-runner run`.
 
+pub mod qiba_msk;
 pub mod qsmxt;
 pub mod synthseg;
 
@@ -15,7 +16,7 @@ use pride_dicom::catalog::DicomCatalog;
 use pride_dicom::probe::ProbeReport;
 
 /// Supported app IDs implemented in `pride-runner run`.
-pub const SUPPORTED_ENGINE_IDS: &[&str] = &["probe", "qsmxt", "synthseg"];
+pub const SUPPORTED_ENGINE_IDS: &[&str] = &["probe", "qsmxt", "synthseg", "qiba-msk"];
 
 /// Shared validated context passed to each app engine after PRIDE export and source-integrity
 /// preflight succeed.
@@ -54,6 +55,7 @@ pub fn execute_engine(ctx: &EngineContext<'_>) -> Result<Vec<PathBuf>> {
         }
         "qsmxt" => qsmxt::run(ctx),
         "synthseg" => synthseg::run(ctx),
+        "qiba-msk" => qiba_msk::run(ctx),
         other => bail!(
             "app engine '{other}' is not yet implemented in pride-runner (supported: {:?})",
             SUPPORTED_ENGINE_IDS
@@ -80,11 +82,15 @@ pub fn resolve_bundled_asset(
             )
         })?;
 
-    let mut candidates = vec![bundle_dir.join(&asset.relative_path)];
     #[cfg(not(windows))]
-    if let Some(stripped) = asset.relative_path.strip_suffix(".exe") {
-        candidates.push(bundle_dir.join(stripped));
-    }
+    let fallback = asset
+        .relative_path
+        .strip_suffix(".exe")
+        .map(|stripped| bundle_dir.join(stripped));
+    #[cfg(windows)]
+    let fallback: Option<PathBuf> = None;
+
+    let candidates = std::iter::once(bundle_dir.join(&asset.relative_path)).chain(fallback);
 
     let canon_bundle = fs::canonicalize(bundle_dir).with_context(|| {
         format!(

@@ -1509,6 +1509,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "pride-qiba"
+version = "0.1.0"
+dependencies = [
+ "ndarray",
+ "pride-dicom",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+]
+
+[[package]]
 name = "pride-runner"
 version = "0.1.0"
 dependencies = [
@@ -1519,6 +1530,7 @@ dependencies = [
  "nifti",
  "pride-core",
  "pride-dicom",
+ "pride-qiba",
  "serde_json",
  "sysinfo",
  "tempfile",

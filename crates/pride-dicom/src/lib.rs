@@ -8,6 +8,7 @@ pub mod catalog;
 pub mod encode;
 pub mod grid;
 pub mod philips;
+pub mod pixels;
 pub mod probe;
 pub mod provenance;
 pub mod writer;

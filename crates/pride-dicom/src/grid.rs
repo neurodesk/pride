@@ -113,6 +113,61 @@ impl NiftiVolume {
         })
     }
 
+    /// Write a 3D `f32` volume to a `.nii` or `.nii.gz` file with an explicit coded sform RAS
+    /// affine in millimeters.
+    ///
+    /// # Errors
+    /// Returns [`DicomError::Nifti`] if the affine contains non-finite values or writing fails.
+    pub fn write_f32(path: &Path, data: &Array3<f32>, affine_ras_mm: [[f64; 4]; 4]) -> Result<()> {
+        if affine_ras_mm.iter().flatten().any(|v| !v.is_finite()) {
+            return Err(DicomError::Nifti {
+                path: path.to_path_buf(),
+                detail: "cannot write NIfTI with non-finite affine entries".to_string(),
+            });
+        }
+        let col_step = [
+            affine_ras_mm[0][0],
+            affine_ras_mm[1][0],
+            affine_ras_mm[2][0],
+        ];
+        let row_step = [
+            affine_ras_mm[0][1],
+            affine_ras_mm[1][1],
+            affine_ras_mm[2][1],
+        ];
+        let slice_step = [
+            affine_ras_mm[0][2],
+            affine_ras_mm[1][2],
+            affine_ras_mm[2][2],
+        ];
+        let header = NiftiHeader {
+            xyzt_units: NIFTI_UNITS_MM,
+            sform_code: 1,
+            qform_code: 0,
+            pixdim: [
+                1.0,
+                norm(col_step) as f32,
+                norm(row_step) as f32,
+                norm(slice_step) as f32,
+                0.0,
+                0.0,
+                0.0,
+                0.0,
+            ],
+            srow_x: affine_ras_mm[0].map(|v| v as f32),
+            srow_y: affine_ras_mm[1].map(|v| v as f32),
+            srow_z: affine_ras_mm[2].map(|v| v as f32),
+            ..Default::default()
+        };
+        nifti::writer::WriterOptions::new(path)
+            .reference_header(&header)
+            .write_nifti(data)
+            .map_err(|err| DicomError::Nifti {
+                path: path.to_path_buf(),
+                detail: err.to_string(),
+            })
+    }
+
     /// 3D voxel dimensions `(nx, ny, nz)`.
     pub fn shape(&self) -> (usize, usize, usize) {
         self.data.dim()
@@ -335,7 +390,7 @@ pub fn norm(v: [f64; 3]) -> f64 {
     dot(v, v).sqrt()
 }
 
-fn invert_4x4(m: [[f64; 4]; 4]) -> Option<[[f64; 4]; 4]> {
+pub(crate) fn invert_4x4(m: [[f64; 4]; 4]) -> Option<[[f64; 4]; 4]> {
     let mut aug = [[0.0_f64; 8]; 4];
     for r in 0..4 {
         for c in 0..4 {

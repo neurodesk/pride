@@ -10,8 +10,10 @@ work_dir_name = "qiba-msk-work"
 
 [inputs]
 min_series = 2
-max_series = 4
-allow_enhanced_mr = true
+max_series = 3
+# Classic MR Image Storage only for Phase 2; Enhanced MR input requires a dedicated Enhanced
+# reference writer and Phase 0 scanner verification before enabling.
+allow_enhanced_mr = false
 
 [[inputs.roles]]
 id = "dess"
@@ -22,14 +24,18 @@ min_contrasts = 1
 [[inputs.roles]]
 id = "mapss_t1rho"
 required = true
-description_hints = ["t1rho", "t1_rho", "mapss"]
+description_hints = ["t1rho", "t1_rho"]
 min_contrasts = 3
+# Explicit timing attribute carrying TSL (ms); confirm on target Philips host via Phase 0 probe.
+timing_source = "trigger_time"
 
 [[inputs.roles]]
 id = "mapss_t2"
 required = false
-description_hints = ["t2", "mapss"]
+description_hints = ["t2"]
 min_contrasts = 3
+# Explicit timing attribute carrying T2-prep TE (ms); confirm on target Philips host via Phase 0 probe.
+timing_source = "echo_time"
 
 [self_check]
 min_free_ram_mib = 4096
@@ -44,7 +50,7 @@ description = "DOSMA 2D U-Net segmentation checkpoint (ONNX CPU)"
 [[options]]
 name = "registration"
 default = "for-identity"
-allowed_values = ["for-identity", "rigid"]
+allowed_values = ["for-identity"]
 expose_in_xml = true
 description = "DESS-to-MAPSS alignment mode (QIBA MSK §3.7 aligns to first T1rho volume)"
 
@@ -72,7 +78,15 @@ id = "qc_report"
 series_description = "QIBA MSK QC Report"
 encoding = "burned-in-report"
 
+# Release gate: pin file_sha256, archive_sha256, and source_url for both qiba-seg-cli and the
+# exported ONNX weights (plus DOSMA Python parity fixture and GPL-3.0 licensing sign-off) before
+# deploying an offline Windows bundle (`pride-runner self-check` rejects unpinned assets).
+[[assets]]
+id = "qiba-seg-cli"
+relative_path = "qiba-seg/qiba-seg.exe"
+license = "Apache-2.0 (portable CPU ONNX segmenter CLI; pin file_sha256/archive_sha256/source_url at bundle release)"
+
 [[assets]]
 id = "dosma-goyal-sagittal-onnx"
 relative_path = "models/goyal_sagittal.onnx"
-license = "See docs/architecture.md and upstream DOSMA / OpenMSK provenance (pin file_sha256 after Phase 2 ONNX export)"
+license = "GPL-3.0-only (upstream DOSMA model weights; requires deliberate licensing decision, parity fixture, and pinned file_sha256 before offline bundle release)"

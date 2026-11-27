@@ -9,6 +9,7 @@ pub mod manifest;
 pub mod paths;
 pub mod process;
 pub mod publish;
+pub mod roles;
 
 use std::path::PathBuf;
 
@@ -53,6 +54,10 @@ pub enum PrideError {
         max: usize,
         actual: usize,
     },
+
+    /// Exported series could not be unambiguously assigned one-to-one to declared input roles.
+    #[error("input series role assignment failed: {reason}")]
+    RoleAssignment { reason: String },
 
     /// Manifest file failed to parse or failed semantic validation.
     #[error("invalid app manifest {path}: {reason}")]
