@@ -8,9 +8,10 @@ use pride_dicom::pixels::StackGeometry;
 
 use crate::{QibaError, Result};
 
-const MIN_SUPERSAMPLE_FACTOR: usize = 4;
+const MIN_SUPERSAMPLE_FACTOR: usize = 9;
 const MAX_SUPERSAMPLE_FACTOR: usize = 16;
-const BOUNDARY_OVERSAMPLE_MULTIPLIER: f64 = 4.0;
+const BOUNDARY_OVERSAMPLE_MULTIPLIER: f64 = 8.0;
+const AXIS_ALIGNED_TOLERANCE: f64 = 1e-4;
 
 /// Supported DESS-to-MAPSS alignment strategies.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -83,7 +84,9 @@ pub fn project_labels_for_identity(
         });
     }
 
-    let [sub_col, sub_row, sub_slc] = jacobian_supersample_factors(source_geom, target_geom)?;
+    let jacobian = target_to_source_jacobian(source_geom, target_geom);
+    let axis_aligned = is_axis_or_permutation_aligned(&jacobian);
+    let [sub_col, sub_row, sub_slc] = jacobian_supersample_factors(&jacobian)?;
     let total_sub = sub_col * sub_row * sub_slc;
     let col_offsets = subvoxel_offsets(sub_col);
     let row_offsets = subvoxel_offsets(sub_row);
@@ -94,13 +97,13 @@ pub fn project_labels_for_identity(
     let mut out = Array3::<u16>::zeros((tgt_nx, tgt_ny, tgt_nz));
     let mut positive_voxels = 0usize;
     let mut counts: BTreeMap<u16, usize> = BTreeMap::new();
+    let mut frac_volumes: BTreeMap<u16, f64> = BTreeMap::new();
 
     for tk in 0..tgt_nz {
         for tr in 0..tgt_ny {
             for tc in 0..tgt_nx {
-                if let Some(fast_label) =
-                    fast_classify_target_voxel(source_labels, source_geom, target_geom, tc, tr, tk)
-                {
+                let bounds = target_voxel_source_bounds(source_geom, target_geom, tc, tr, tk);
+                if let Some(fast_label) = fast_classify_from_bounds(source_labels, &bounds) {
                     if fast_label > 0 {
                         out[[tc, tr, tk]] = fast_label;
                         positive_voxels += 1;
@@ -108,42 +111,46 @@ pub fn project_labels_for_identity(
                     continue;
                 }
 
-                counts.clear();
-                for &dk in &slc_offsets {
-                    for &dr in &row_offsets {
-                        for &dc in &col_offsets {
-                            let lps = target_geom.continuous_voxel_to_lps(
-                                tc as f64 + dc,
-                                tr as f64 + dr,
-                                tk as f64 + dk,
-                            );
-                            let sv = source_geom.lps_to_continuous_voxel(lps);
-                            let sc = sv[0].round();
-                            let sr = sv[1].round();
-                            let sk = sv[2].round();
-                            if sc < 0.0 || sr < 0.0 || sk < 0.0 {
-                                continue;
-                            }
-                            let (scu, sru, sku) = (sc as usize, sr as usize, sk as usize);
-                            if scu >= src_nx || sru >= src_ny || sku >= src_nz {
-                                continue;
-                            }
-                            let lbl = source_labels[[scu, sru, sku]];
-                            if lbl > 0 {
-                                *counts.entry(lbl).or_insert(0) += 1;
+                let winner = if axis_aligned {
+                    exact_axis_aligned_overlap_vote(source_labels, &bounds, &mut frac_volumes)
+                } else {
+                    counts.clear();
+                    for &dk in &slc_offsets {
+                        for &dr in &row_offsets {
+                            for &dc in &col_offsets {
+                                let lps = target_geom.continuous_voxel_to_lps(
+                                    tc as f64 + dc,
+                                    tr as f64 + dr,
+                                    tk as f64 + dk,
+                                );
+                                let sv = source_geom.lps_to_continuous_voxel(lps);
+                                let sc = sv[0].round();
+                                let sr = sv[1].round();
+                                let sk = sv[2].round();
+                                if sc < 0.0 || sr < 0.0 || sk < 0.0 {
+                                    continue;
+                                }
+                                let (scu, sru, sku) = (sc as usize, sr as usize, sk as usize);
+                                if scu >= src_nx || sru >= src_ny || sku >= src_nz {
+                                    continue;
+                                }
+                                let lbl = source_labels[[scu, sru, sku]];
+                                if lbl > 0 {
+                                    *counts.entry(lbl).or_insert(0) += 1;
+                                }
                             }
                         }
                     }
-                }
 
-                // Single unambiguous voting rule: positive label must occupy >= 50% of sub-voxels
-                // (deterministic tie-break by smallest label ID if two labels hit exact 50%).
-                let winner = counts
-                    .iter()
-                    .filter(|(_, &cnt)| cnt * 2 >= total_sub)
-                    .max_by(|(la, ca), (lb, cb)| ca.cmp(cb).then_with(|| lb.cmp(la)))
-                    .map(|(&lbl, _)| lbl)
-                    .unwrap_or(0);
+                    // Single unambiguous voting rule: positive label must occupy >= 50% of sub-voxels
+                    // (deterministic tie-break by smallest label ID if two labels hit exact 50%).
+                    counts
+                        .iter()
+                        .filter(|(_, &cnt)| cnt * 2 >= total_sub)
+                        .max_by(|(la, ca), (lb, cb)| ca.cmp(cb).then_with(|| lb.cmp(la)))
+                        .map(|(&lbl, _)| lbl)
+                        .unwrap_or(0)
+                };
 
                 if winner > 0 {
                     out[[tc, tr, tk]] = winner;
@@ -160,21 +167,18 @@ pub fn project_labels_for_identity(
     })
 }
 
-/// Fast exact classification of a target voxel by projecting its 8 corners into source voxel
-/// coordinates:
-/// - Returns `Some(0)` if the target voxel's bounding box contains no positive source labels.
-/// - Returns `Some(L)` if the target voxel lies completely inside the source volume and every
-///   source voxel in its bounding box carries the exact same positive label `L`.
-/// - Returns `None` for boundary/mixed voxels requiring fine sub-voxel quadrature.
-fn fast_classify_target_voxel(
-    source_labels: &Array3<u16>,
+struct SourceBounds {
+    min_s: [f64; 3],
+    max_s: [f64; 3],
+}
+
+fn target_voxel_source_bounds(
     source_geom: &StackGeometry,
     target_geom: &StackGeometry,
     tc: usize,
     tr: usize,
     tk: usize,
-) -> Option<u16> {
-    let (src_nx, src_ny, src_nz) = source_labels.dim();
+) -> SourceBounds {
     let mut min_s = [f64::INFINITY; 3];
     let mut max_s = [f64::NEG_INFINITY; 3];
     for dc in [-0.5_f64, 0.5] {
@@ -193,16 +197,26 @@ fn fast_classify_target_voxel(
             }
         }
     }
+    SourceBounds { min_s, max_s }
+}
 
+/// Fast exact classification of a target voxel from its projected 8-corner source bounding box:
+/// - Returns `Some(0)` if the bounding box contains no positive source labels.
+/// - Returns `Some(L)` if the target voxel lies completely inside the source volume and every
+///   source voxel in its bounding box carries the exact same positive label `L`.
+/// - Returns `None` for boundary/mixed voxels requiring exact overlap or sub-voxel quadrature.
+fn fast_classify_from_bounds(source_labels: &Array3<u16>, bounds: &SourceBounds) -> Option<u16> {
+    let (src_nx, src_ny, src_nz) = source_labels.dim();
     let dims = [src_nx, src_ny, src_nz];
-    let completely_inside = (0..3).all(|a| min_s[a] >= -0.5 && max_s[a] <= (dims[a] as f64) - 0.5);
+    let completely_inside =
+        (0..3).all(|a| bounds.min_s[a] >= -0.5 && bounds.max_s[a] <= (dims[a] as f64) - 0.5);
 
-    let lo_c = (min_s[0].floor() as isize - 1).max(0) as usize;
-    let hi_c = (max_s[0].ceil() as isize + 1).min(src_nx as isize - 1);
-    let lo_r = (min_s[1].floor() as isize - 1).max(0) as usize;
-    let hi_r = (max_s[1].ceil() as isize + 1).min(src_ny as isize - 1);
-    let lo_k = (min_s[2].floor() as isize - 1).max(0) as usize;
-    let hi_k = (max_s[2].ceil() as isize + 1).min(src_nz as isize - 1);
+    let lo_c = (bounds.min_s[0].floor() as isize - 1).max(0) as usize;
+    let hi_c = (bounds.max_s[0].ceil() as isize + 1).min(src_nx as isize - 1);
+    let lo_r = (bounds.min_s[1].floor() as isize - 1).max(0) as usize;
+    let hi_r = (bounds.max_s[1].ceil() as isize + 1).min(src_ny as isize - 1);
+    let lo_k = (bounds.min_s[2].floor() as isize - 1).max(0) as usize;
+    let hi_k = (bounds.max_s[2].ceil() as isize + 1).min(src_nz as isize - 1);
 
     if hi_c < lo_c as isize || hi_r < lo_r as isize || hi_k < lo_k as isize {
         return Some(0);
@@ -234,23 +248,120 @@ fn fast_classify_target_voxel(
     }
 }
 
+/// Exact analytical 3D box-intersection occupancy vote for axis-aligned or permutation-aligned
+/// target/source grids (zero quadrature error at the 50% coverage cutoff).
+fn exact_axis_aligned_overlap_vote(
+    source_labels: &Array3<u16>,
+    bounds: &SourceBounds,
+    volumes: &mut BTreeMap<u16, f64>,
+) -> u16 {
+    volumes.clear();
+    let total_vol = (bounds.max_s[0] - bounds.min_s[0])
+        * (bounds.max_s[1] - bounds.min_s[1])
+        * (bounds.max_s[2] - bounds.min_s[2]);
+    if !total_vol.is_finite() || total_vol <= 0.0 {
+        return 0;
+    }
+
+    let (src_nx, src_ny, src_nz) = source_labels.dim();
+    let lo_c = (bounds.min_s[0] + 0.5).floor().max(0.0) as usize;
+    let hi_c = ((bounds.max_s[0] + 0.5).ceil() as isize - 1).min(src_nx as isize - 1);
+    let lo_r = (bounds.min_s[1] + 0.5).floor().max(0.0) as usize;
+    let hi_r = ((bounds.max_s[1] + 0.5).ceil() as isize - 1).min(src_ny as isize - 1);
+    let lo_k = (bounds.min_s[2] + 0.5).floor().max(0.0) as usize;
+    let hi_k = ((bounds.max_s[2] + 0.5).ceil() as isize - 1).min(src_nz as isize - 1);
+
+    if hi_c < lo_c as isize || hi_r < lo_r as isize || hi_k < lo_k as isize {
+        return 0;
+    }
+
+    for sk in lo_k..=(hi_k as usize) {
+        let ov_k =
+            (bounds.max_s[2].min(sk as f64 + 0.5) - bounds.min_s[2].max(sk as f64 - 0.5)).max(0.0);
+        if ov_k <= 0.0 {
+            continue;
+        }
+        for sr in lo_r..=(hi_r as usize) {
+            let ov_r = (bounds.max_s[1].min(sr as f64 + 0.5)
+                - bounds.min_s[1].max(sr as f64 - 0.5))
+            .max(0.0);
+            if ov_r <= 0.0 {
+                continue;
+            }
+            for sc in lo_c..=(hi_c as usize) {
+                let lbl = source_labels[[sc, sr, sk]];
+                if lbl == 0 {
+                    continue;
+                }
+                let ov_c = (bounds.max_s[0].min(sc as f64 + 0.5)
+                    - bounds.min_s[0].max(sc as f64 - 0.5))
+                .max(0.0);
+                if ov_c > 0.0 {
+                    *volumes.entry(lbl).or_insert(0.0) += ov_c * ov_r * ov_k;
+                }
+            }
+        }
+    }
+
+    let threshold = total_vol * (0.5 - 1e-12);
+    volumes
+        .iter()
+        .filter(|(_, &vol)| vol >= threshold)
+        .max_by(|(la, va), (lb, vb)| va.total_cmp(vb).then_with(|| lb.cmp(la)))
+        .map(|(&lbl, _)| lbl)
+        .unwrap_or(0)
+}
+
+fn target_to_source_jacobian(
+    source_geom: &StackGeometry,
+    target_geom: &StackGeometry,
+) -> [[f64; 3]; 3] {
+    let inv_src = source_geom.inv_lps_affine();
+    let tgt = target_geom.lps_affine();
+    std::array::from_fn(|src_axis| {
+        std::array::from_fn(|tgt_axis| {
+            (0..3)
+                .map(|k| inv_src[src_axis][k] * tgt[k][tgt_axis])
+                .sum::<f64>()
+        })
+    })
+}
+
+/// Returns `true` when every column of `jacobian` has exactly one dominant non-zero entry (i.e.
+/// the target grid axes are parallel/anti-parallel to source grid axes, including 90-degree
+/// axis permutations such as axial-to-sagittal).
+fn is_axis_or_permutation_aligned(jacobian: &[[f64; 3]; 3]) -> bool {
+    let mut used_src_axes = [false; 3];
+    for tgt_axis in 0..3 {
+        let mut max_abs = 0.0_f64;
+        let mut max_row = 0usize;
+        let mut sum_abs = 0.0_f64;
+        for (src_axis, row) in jacobian.iter().enumerate() {
+            let v = row[tgt_axis].abs();
+            sum_abs += v;
+            if v > max_abs {
+                max_abs = v;
+                max_row = src_axis;
+            }
+        }
+        if max_abs <= 0.0 || (sum_abs - max_abs) > max_abs * AXIS_ALIGNED_TOLERANCE {
+            return false;
+        }
+        if used_src_axes[max_row] {
+            return false;
+        }
+        used_src_axes[max_row] = true;
+    }
+    true
+}
+
 /// Compute per-axis sub-voxel supersampling factors from the 3x3 target-to-source Jacobian
 /// `J = inv(source_lps_affine) * target_lps_affine` so cross-axis resolution ratios on oblique
 /// stacks are captured accurately.
-fn jacobian_supersample_factors(
-    source_geom: &StackGeometry,
-    target_geom: &StackGeometry,
-) -> Result<[usize; 3]> {
-    let inv_src = source_geom.inv_lps_affine();
-    let tgt = target_geom.lps_affine();
-
+fn jacobian_supersample_factors(jacobian: &[[f64; 3]; 3]) -> Result<[usize; 3]> {
     let mut factors = [MIN_SUPERSAMPLE_FACTOR; 3];
     for (tgt_axis, factor_slot) in factors.iter_mut().enumerate() {
-        let mut sq_norm = 0.0_f64;
-        for inv_row in inv_src.iter().take(3) {
-            let j_entry = (0..3).map(|k| inv_row[k] * tgt[k][tgt_axis]).sum::<f64>();
-            sq_norm += j_entry * j_entry;
-        }
+        let sq_norm: f64 = jacobian.iter().map(|row| row[tgt_axis].powi(2)).sum();
         let span = sq_norm.sqrt();
         if !span.is_finite() || span <= 0.0 {
             return Err(QibaError::InvalidAlignment {
@@ -382,18 +493,48 @@ mod tests {
         dess_labels[[6, 6, 4]] = 2;
 
         let proj = project_labels_for_identity(&dess_labels, &dess_geom, &mapss_geom).unwrap();
-        assert_eq!(proj.supersample_factors, [8, 8, 16]);
+        assert_eq!(proj.supersample_factors, [16, 16, 16]);
         assert_eq!(proj.labels[[1, 1, 0]], 1);
         assert_eq!(proj.labels[[3, 3, 1]], 0);
     }
 
     #[test]
-    fn translated_grid_rejects_37_percent_overlap_and_accepts_above_50_percent() {
+    fn translated_grid_rejects_37_and_38_percent_overlap_and_accepts_above_50_percent() {
         // Source: 1 mm isotropic cells at x = 0, 1, 2; label 1 only at (0, 0, 0) covering x in [-0.5, 0.5].
         let src_geom = make_geom("2.25.777", 3, 2, 1.0, &[0.0, 1.0], 1.0);
         let mut src_labels = Array3::<u16>::zeros((3, 2, 2));
         src_labels[[0, 0, 0]] = 1;
         src_labels[[0, 1, 0]] = 1;
+
+        // Equal 1 mm grid shifted to x = 0.62 -> spans [0.12, 1.12], overlapping [-0.5, 0.5]
+        // by exactly 0.38 / 1.0 = 38% (< 50%) -> MUST be rejected (0).
+        let tgt_38 = make_oriented_geom(TestStackSpec {
+            for_uid: "2.25.777",
+            cols: 2,
+            rows: 1,
+            pixel_mm: 1.0,
+            origin_xy: [0.62, 0.0],
+            iop: [1.0, 0.0, 0.0, 0.0, 1.0, 0.0],
+            slice_origins: &[[0.0, 0.0, 0.0], [0.0, 0.0, 1.0]],
+            thickness_mm: 1.0,
+        });
+        let proj_38 = project_labels_for_identity(&src_labels, &src_geom, &tgt_38).unwrap();
+        assert_eq!(proj_38.labels[[0, 0, 0]], 0);
+
+        // Equal 1 mm grid shifted to x = 0.49 -> spans [-0.01, 0.99], overlapping [-0.5, 0.5]
+        // by 0.51 / 1.0 = 51% (>= 50%) -> MUST be accepted (1).
+        let tgt_51 = make_oriented_geom(TestStackSpec {
+            for_uid: "2.25.777",
+            cols: 2,
+            rows: 1,
+            pixel_mm: 1.0,
+            origin_xy: [0.49, 0.0],
+            iop: [1.0, 0.0, 0.0, 0.0, 1.0, 0.0],
+            slice_origins: &[[0.0, 0.0, 0.0], [0.0, 0.0, 1.0]],
+            thickness_mm: 1.0,
+        });
+        let proj_51 = project_labels_for_identity(&src_labels, &src_geom, &tgt_51).unwrap();
+        assert_eq!(proj_51.labels[[0, 0, 0]], 1);
 
         // Target cell width = 2 mm centered at x = 0.76 -> spans [-0.24, 1.76], overlapping source
         // cell [-0.5, 0.5] by 0.74 / 2.0 = 37% (< 50%) -> MUST be rejected (0).
@@ -465,6 +606,37 @@ mod tests {
         assert_eq!(proj.labels[[0, 0, 1]], 1);
         // Target slice 0 sits at x=2, z in [-0.25, 1.75] (25% label 2) -> rejected as 0.
         assert_eq!(proj.labels[[0, 0, 0]], 0);
+    }
+
+    #[test]
+    fn tilted_oblique_grid_uses_odd_supersampling_and_classifies_rotated_boundary() {
+        // 30-degree in-plane rotation (non-axis-aligned -> exercises the odd-9+ quadrature path).
+        let src_geom = make_geom("2.25.889", 6, 6, 1.0, &[0.0, 1.0], 1.0);
+        let mut src_labels = Array3::<u16>::zeros((6, 6, 2));
+        // Solid 3x3 block of label 1 over x in [0..=2], y in [0..=2], z=0.
+        for r in 0..3 {
+            for c in 0..3 {
+                src_labels[[c, r, 0]] = 1;
+            }
+        }
+        let cos30 = 30.0_f64.to_radians().cos();
+        let sin30 = 30.0_f64.to_radians().sin();
+        let tgt_geom = make_oriented_geom(TestStackSpec {
+            for_uid: "2.25.889",
+            cols: 4,
+            rows: 4,
+            pixel_mm: 1.0,
+            origin_xy: [1.0, 1.0],
+            iop: [cos30, sin30, 0.0, -sin30, cos30, 0.0],
+            slice_origins: &[[0.0, 0.0, 0.0], [0.0, 0.0, 1.0]],
+            thickness_mm: 1.0,
+        });
+        let proj = project_labels_for_identity(&src_labels, &src_geom, &tgt_geom).unwrap();
+        assert!(proj.supersample_factors.iter().all(|&f| f >= 9));
+        // Voxel (0, 0, 0) centered at (1, 1, 0) is strictly inside the 3x3 block -> label 1.
+        assert_eq!(proj.labels[[0, 0, 0]], 1);
+        // Voxel (3, 3, 0) is well outside the block -> label 0.
+        assert_eq!(proj.labels[[3, 3, 0]], 0);
     }
 
     #[test]

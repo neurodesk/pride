@@ -178,14 +178,15 @@ fn load_validated_cli_labels(
                 );
             }
         }
-        let origin_diff = (actual_affine[r][3] - expected_affine[r][3]).abs();
-        if !origin_diff.is_finite() || origin_diff > NIFTI_AFFINE_ORIGIN_TOLERANCE_MM {
-            bail!(
-                "qiba-seg output NIfTI affine origin mismatch on axis {r}: got {} mm, expected {} mm",
-                actual_affine[r][3],
-                expected_affine[r][3]
-            );
-        }
+    }
+    let dx = actual_affine[0][3] - expected_affine[0][3];
+    let dy = actual_affine[1][3] - expected_affine[1][3];
+    let dz = actual_affine[2][3] - expected_affine[2][3];
+    let origin_dist = (dx * dx + dy * dy + dz * dz).sqrt();
+    if !origin_dist.is_finite() || origin_dist > NIFTI_AFFINE_ORIGIN_TOLERANCE_MM {
+        bail!(
+            "qiba-seg output NIfTI affine origin displacement {origin_dist:.4} mm exceeds {NIFTI_AFFINE_ORIGIN_TOLERANCE_MM} mm tolerance"
+        );
     }
 
     let (nx, ny, nz) = expected_shape;
@@ -1133,6 +1134,15 @@ mod tests {
         let trans_path = temp.path().join("translated.nii.gz");
         NiftiVolume::write_f32(&trans_path, &asym, translated).unwrap();
         assert!(load_validated_cli_labels(&trans_path, &dess.geometry).is_err());
+
+        // Same shape, diagonal origin shift of 0.049 mm per axis (~0.085 mm Euclidean > 0.05 mm) -> must fail closed.
+        let mut diag_shift = affine;
+        diag_shift[0][3] += 0.049;
+        diag_shift[1][3] += 0.049;
+        diag_shift[2][3] += 0.049;
+        let diag_path = temp.path().join("diag_shift.nii.gz");
+        NiftiVolume::write_f32(&diag_path, &asym, diag_shift).unwrap();
+        assert!(load_validated_cli_labels(&diag_path, &dess.geometry).is_err());
     }
 
     #[cfg(unix)]

@@ -19,7 +19,7 @@ use crate::{DicomError, Result};
 const ORIENTATION_TOLERANCE: f64 = 1e-4;
 const PIXEL_SPACING_TOLERANCE_MM: f64 = 1e-3;
 const SLICE_POSITION_TOLERANCE_MM: f64 = 0.05;
-const SLICE_SPACING_TOLERANCE_MM: f64 = 0.05;
+const SLICE_SPACING_TOLERANCE_MM: f64 = 0.02;
 const TIMING_QUANT_US: f64 = 1000.0;
 const TIMING_SPREAD_TOLERANCE_MS: f64 = 1e-3;
 
@@ -149,7 +149,12 @@ impl StackGeometry {
                 (p_last[2] - p0[2]) / span,
             ];
             let step_normal = (projections[n - 1] - projections[0]) / span;
-            if !step_normal.is_finite() || step_normal <= SLICE_POSITION_TOLERANCE_MM {
+            let first_step = projections[1] - projections[0];
+            if !step_normal.is_finite()
+                || step_normal <= SLICE_POSITION_TOLERANCE_MM
+                || !first_step.is_finite()
+                || first_step <= SLICE_SPACING_TOLERANCE_MM
+            {
                 return Err(DicomError::InvalidGeometry {
                     reason: format!(
                         "slices are duplicate or not strictly ascending along slice normal (step={step_normal:.4} mm)"
@@ -177,10 +182,11 @@ impl StackGeometry {
                 ]);
                 if delta > SLICE_POSITION_TOLERANCE_MM
                     || (d_proj - step_normal).abs() > SLICE_SPACING_TOLERANCE_MM
+                    || (d_proj - first_step).abs() > SLICE_SPACING_TOLERANCE_MM
                 {
                     return Err(DicomError::InvalidGeometry {
                         reason: format!(
-                            "non-uniform slice geometry at slice {i}: step {d_proj:.4} mm vs mean {step_normal:.4} mm (affine residual {delta:.4} mm > {SLICE_POSITION_TOLERANCE_MM} mm)"
+                            "non-uniform slice geometry at slice {i}: step {d_proj:.4} mm vs first {first_step:.4} mm / mean {step_normal:.4} mm (affine residual {delta:.4} mm)"
                         ),
                     });
                 }
@@ -325,18 +331,19 @@ pub struct MultiContrastVolume {
     pub earliest_contrast_slice_paths: Vec<PathBuf>,
 }
 
-/// Estimate the contrast/echo count of a series by clustering frames whose physical LPS positions
-/// coincide within [`SLICE_POSITION_TOLERANCE_MM`] (`0.05 mm`), taking the minimum count across
-/// unique slice clusters.
+/// Estimate the contrast/echo count of a series by order-independent single-linkage clustering of
+/// frames whose physical LPS positions are within [`SLICE_POSITION_TOLERANCE_MM`] (`0.05 mm`),
+/// taking the minimum count across connected slice clusters.
 ///
-/// Matches the same `0.05 mm` Euclidean tolerance enforced during multi-contrast stack assembly so
-/// rounding-bin boundaries (e.g. `0.049`, `0.050`, `0.051 mm`) never split a single physical slice.
-/// Returns `0` if `frames` is empty or any frame lacks finite `ImagePositionPatient`.
+/// Matches the `0.05 mm` Euclidean tolerance enforced during multi-contrast stack assembly without
+/// depending on frame visitation order (so e.g. `+0.049`, `-0.049`, and `0.000 mm` always merge
+/// into one slice cluster of count `3`). Returns `0` if `frames` is empty or any frame lacks
+/// finite `ImagePositionPatient`.
 pub fn estimate_series_contrast_count(frames: &[FrameRecord]) -> usize {
     if frames.is_empty() {
         return 0;
     }
-    let mut clusters: Vec<([f64; 3], usize)> = Vec::new();
+    let mut positions = Vec::with_capacity(frames.len());
     for frame in frames {
         let Some(pos) = frame.position_lps else {
             return 0;
@@ -344,16 +351,41 @@ pub fn estimate_series_contrast_count(frames: &[FrameRecord]) -> usize {
         if !pos.iter().all(|v| v.is_finite()) {
             return 0;
         }
-        if let Some((_, count)) = clusters.iter_mut().find(|(anchor, _)| {
-            norm([pos[0] - anchor[0], pos[1] - anchor[1], pos[2] - anchor[2]])
-                <= SLICE_POSITION_TOLERANCE_MM
-        }) {
-            *count += 1;
-        } else {
-            clusters.push((pos, 1));
-        }
+        positions.push(pos);
     }
-    clusters.iter().map(|(_, count)| *count).min().unwrap_or(0)
+
+    let n = positions.len();
+    let mut visited = vec![false; n];
+    let mut stack = Vec::new();
+    let mut min_cluster = usize::MAX;
+
+    for start in 0..n {
+        if visited[start] {
+            continue;
+        }
+        visited[start] = true;
+        stack.push(start);
+        let mut count = 0usize;
+        while let Some(idx) = stack.pop() {
+            count += 1;
+            let p = positions[idx];
+            for (other_idx, &q) in positions.iter().enumerate() {
+                if !visited[other_idx]
+                    && norm([p[0] - q[0], p[1] - q[1], p[2] - q[2]]) <= SLICE_POSITION_TOLERANCE_MM
+                {
+                    visited[other_idx] = true;
+                    stack.push(other_idx);
+                }
+            }
+        }
+        min_cluster = min_cluster.min(count);
+    }
+
+    if min_cluster == usize::MAX {
+        0
+    } else {
+        min_cluster
+    }
 }
 
 /// Decode one uncompressed Classic MR frame from disk into Philips Floating-Point (FP) signal
@@ -498,11 +530,11 @@ fn decode_uncompressed_pixels_fp(
         Ok(fp32)
     };
 
-    let mut out = Vec::with_capacity(pixel_count);
     if bits_allocated == 16 {
         // dicom-rs already decodes `VR::OW` PixelData into native-endian `PrimitiveValue::U16`
         // words even for Explicit VR Big Endian transfer syntaxes; only raw byte buffers (`VR::OB`
         // / `PrimitiveValue::U8`) require transfer-syntax endianness decoding.
+        // Always validate payload length BEFORE reserving output memory for `pixel_count`.
         match pixel_el.value().primitive() {
             Some(PrimitiveValue::U16(words)) => {
                 if words.len() != pixel_count {
@@ -517,9 +549,11 @@ fn decode_uncompressed_pixels_fp(
                         ),
                     });
                 }
+                let mut out = Vec::with_capacity(pixel_count);
                 for &word in words {
                     out.push(decode_sample(u32::from(word))?);
                 }
+                Ok(out)
             }
             Some(PrimitiveValue::U8(raw_bytes)) => {
                 if raw_bytes.len() < expected_bytes || raw_bytes.len() > expected_bytes + 1 {
@@ -536,6 +570,7 @@ fn decode_uncompressed_pixels_fp(
                         ),
                     });
                 }
+                let mut out = Vec::with_capacity(pixel_count);
                 for &[b0, b1] in raw_bytes[..expected_bytes].as_chunks::<2>().0 {
                     let raw_u16 = if big_endian {
                         u16::from_be_bytes([b0, b1])
@@ -544,14 +579,13 @@ fn decode_uncompressed_pixels_fp(
                     };
                     out.push(decode_sample(u32::from(raw_u16))?);
                 }
+                Ok(out)
             }
-            _ => {
-                return Err(DicomError::InvalidAttribute {
-                    path: frame.path.clone(),
-                    attribute: "PixelData",
-                    detail: "unsupported uncompressed 16-bit PixelData representation".to_string(),
-                });
-            }
+            _ => Err(DicomError::InvalidAttribute {
+                path: frame.path.clone(),
+                attribute: "PixelData",
+                detail: "unsupported uncompressed 16-bit PixelData representation".to_string(),
+            }),
         }
     } else {
         let raw_bytes = pixel_el
@@ -575,12 +609,12 @@ fn decode_uncompressed_pixels_fp(
                 ),
             });
         }
+        let mut out = Vec::with_capacity(pixel_count);
         for &byte in &raw_bytes[..expected_bytes] {
             out.push(decode_sample(u32::from(byte))?);
         }
+        Ok(out)
     }
-
-    Ok(out)
 }
 
 /// Assemble a multi-contrast 4D Philips FP volume from Classic MR frames using an explicit
@@ -1515,6 +1549,130 @@ mod tests {
             make_frame(2, 0.051),
         ];
         assert_eq!(estimate_series_contrast_count(&frames), 3);
+
+        // Order-independent single-linkage clustering: +0.049 and -0.049 both lie within 0.05 mm
+        // of 0.0, so even when +0.049 is visited first, all three merge into one slice cluster.
+        let spread_frames = vec![
+            make_frame(0, 0.049),
+            make_frame(1, -0.049),
+            make_frame(2, 0.000),
+        ];
+        assert_eq!(estimate_series_contrast_count(&spread_frames), 3);
+
+        // Gap mismatch [0.0, 0.96, 2.00] (0.08 mm step difference) must be rejected consistently
+        // with writer.rs's 0.02 mm spacing tolerance.
+        let uneven = [make_frame(0, 0.0), make_frame(1, 0.96), make_frame(2, 2.00)];
+        let uneven_refs: Vec<&FrameRecord> = uneven.iter().collect();
+        assert!(StackGeometry::from_ordered_frames(&uneven_refs).is_err());
+    }
+
+    #[test]
+    fn truncated_pixel_data_with_large_declared_dimensions_errors_before_allocating() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("trunc.dcm");
+        let mut obj = InMemDicomObject::new_empty();
+        put_s(
+            &mut obj,
+            tags::SOP_CLASS_UID,
+            VR::UI,
+            CLASSIC_MR_IMAGE_STORAGE,
+        );
+        put_s(&mut obj, tags::SOP_INSTANCE_UID, VR::UI, "2.25.850.1");
+        put_s(&mut obj, tags::STUDY_INSTANCE_UID, VR::UI, "2.25.850");
+        put_s(&mut obj, tags::SERIES_INSTANCE_UID, VR::UI, "2.25.851");
+        put_s(&mut obj, tags::FRAME_OF_REFERENCE_UID, VR::UI, "2.25.852");
+        obj.put_element(DataElement::new(
+            tags::ROWS,
+            VR::US,
+            PrimitiveValue::from(65535_u16),
+        ));
+        obj.put_element(DataElement::new(
+            tags::COLUMNS,
+            VR::US,
+            PrimitiveValue::from(65535_u16),
+        ));
+        obj.put_element(DataElement::new(
+            tags::BITS_ALLOCATED,
+            VR::US,
+            PrimitiveValue::from(16_u16),
+        ));
+        obj.put_element(DataElement::new(
+            tags::BITS_STORED,
+            VR::US,
+            PrimitiveValue::from(16_u16),
+        ));
+        obj.put_element(DataElement::new(
+            tags::HIGH_BIT,
+            VR::US,
+            PrimitiveValue::from(15_u16),
+        ));
+        obj.put_element(DataElement::new(
+            tags::PIXEL_REPRESENTATION,
+            VR::US,
+            PrimitiveValue::from(0_u16),
+        ));
+        obj.put_element(DataElement::new(
+            tags::SAMPLES_PER_PIXEL,
+            VR::US,
+            PrimitiveValue::from(1_u16),
+        ));
+        put_s(
+            &mut obj,
+            tags::PHOTOMETRIC_INTERPRETATION,
+            VR::CS,
+            "MONOCHROME2",
+        );
+        obj.put_element(DataElement::new(
+            tags::PIXEL_DATA,
+            VR::OW,
+            PrimitiveValue::U16(vec![1, 2, 3, 4].into()),
+        ));
+        obj.with_meta(
+            FileMetaTableBuilder::new()
+                .transfer_syntax(uids::EXPLICIT_VR_LITTLE_ENDIAN)
+                .media_storage_sop_class_uid(CLASSIC_MR_IMAGE_STORAGE)
+                .media_storage_sop_instance_uid("2.25.850.1"),
+        )
+        .unwrap()
+        .write_to_file(&path)
+        .unwrap();
+
+        let frame = FrameRecord {
+            path,
+            frame_index: 0,
+            storage_kind: MrStorageKind::ClassicMr,
+            sop_class_uid: CLASSIC_MR_IMAGE_STORAGE.to_string(),
+            sop_instance_uid: "2.25.850.1".to_string(),
+            study_instance_uid: "2.25.850".to_string(),
+            series_instance_uid: "2.25.851".to_string(),
+            frame_of_reference_uid: Some("2.25.852".to_string()),
+            series_number: Some(1),
+            series_description: None,
+            protocol_name: None,
+            image_type: None,
+            rows: Some(65535),
+            columns: Some(65535),
+            position_lps: Some([0.0, 0.0, 0.0]),
+            orientation_lps: Some([1.0, 0.0, 0.0, 0.0, 1.0, 0.0]),
+            pixel_spacing_mm: Some([1.0, 1.0]),
+            slice_thickness_mm: Some(1.0),
+            echo_time_ms: Some(5.0),
+            echo_number: None,
+            repetition_time_ms: None,
+            flip_angle_deg: None,
+            trigger_time_ms: None,
+            inversion_time_ms: None,
+            temporal_position: None,
+            in_stack_position_number: None,
+            intensity_scaling: crate::philips::PhilipsIntensityScaling {
+                rescale_slope: 1.0,
+                rescale_intercept: 0.0,
+                scale_slope: None,
+                scale_intercept: None,
+            },
+        };
+        let err = decode_classic_frame_fp(&frame).unwrap_err();
+        assert!(matches!(err, DicomError::InvalidAttribute { .. }));
     }
 
     #[test]
