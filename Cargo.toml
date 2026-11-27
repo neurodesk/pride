@@ -26,4 +26,5 @@ sysinfo = { version = "0.33", default-features = false, features = ["system"] }
 tempfile = { version = "3" }
 thiserror = "2"
 toml = "0.8"
+tract-onnx = { version = "0.23", default-features = false }
 uuid = { version = "1", features = ["v4"] }

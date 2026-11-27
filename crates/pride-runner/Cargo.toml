@@ -19,3 +19,4 @@ tempfile = { workspace = true }
 [dev-dependencies]
 dicom = { workspace = true }
 nifti = { workspace = true }
+pride-qiba = { path = "../pride-qiba", features = ["test-helpers"] }

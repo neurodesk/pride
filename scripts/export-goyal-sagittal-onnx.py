@@ -1,0 +1,124 @@
+#!/usr/bin/env python3
+"""Offline helper to convert DOSMA / OpenMSK `goyal_sagittal` Keras weights (.h5) to a pinned
+ONNX model for `apps/qiba-msk` (`models/goyal_sagittal.onnx`) and verify numerical parity.
+
+Per `gattia/OpenMSK` (`steps/segment.py`) and `gattia/DOSMA` (`StanfordQDessBoneUNet2DSagittal`):
+- The sagittal checkpoint expects NCHW input `(batch, 1, 512, 512)` (channels-first) when trained
+  with Keras `channels_first`, or NHWC `(batch, H, W, 1)` for `channels_last` checkpoints.
+- This script inspects `model.input_shape` directly from the loaded checkpoint (defaulting dynamic
+  spatial axes to 512x512) rather than hardcoding NHWC 384x384, and verifies numerical parity
+  against `onnxruntime` using DOSMA's exact preprocessing order (bicubic resize -> 3D whitening).
+
+Usage (on a workstation with tensorflow, tf2onnx, onnxruntime, numpy installed):
+    python3 scripts/export-goyal-sagittal-onnx.py \
+        --weights /path/to/sagittal_best_model.h5 \
+        --output models/goyal_sagittal.onnx
+"""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+from pathlib import Path
+import sys
+
+
+def derive_input_shape(model_input_shape, explicit_size: tuple[int, int] | None) -> tuple[tuple[int, int, int, int], str]:
+    if not isinstance(model_input_shape, (tuple, list)) or len(model_input_shape) != 4:
+        raise ValueError(f"Expected 4D model input_shape, got {model_input_shape!r}")
+    _, d1, d2, d3 = model_input_shape
+    if d1 == 1 and d3 != 1:
+        layout = "NCHW"
+        h = explicit_size[0] if explicit_size else (int(d2) if isinstance(d2, int) and d2 > 0 else 512)
+        w = explicit_size[1] if explicit_size else (int(d3) if isinstance(d3, int) and d3 > 0 else 512)
+        return (1, 1, h, w), layout
+    if d3 == 1 and d1 != 1:
+        layout = "NHWC"
+        h = explicit_size[0] if explicit_size else (int(d1) if isinstance(d1, int) and d1 > 0 else 512)
+        w = explicit_size[1] if explicit_size else (int(d2) if isinstance(d2, int) and d2 > 0 else 512)
+        return (1, h, w, 1), layout
+    raise ValueError(
+        f"Ambiguous channel dimension in model.input_shape={model_input_shape!r}; "
+        "expected NCHW (None, 1, H, W) or NHWC (None, H, W, 1)"
+    )
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description="Export DOSMA goyal_sagittal .h5 to ONNX")
+    parser.add_argument("--weights", required=True, type=Path, help="Path to DOSMA Keras .h5 file")
+    parser.add_argument("--output", required=True, type=Path, help="Destination .onnx path")
+    parser.add_argument(
+        "--input-size",
+        nargs=2,
+        type=int,
+        default=None,
+        metavar=("HEIGHT", "WIDTH"),
+        help="Optional override for dynamic 2D input dimensions (defaults to checkpoint shape or 512 512)",
+    )
+    parser.add_argument("--opset", type=int, default=13, help="ONNX opset version (default: 13)")
+    args = parser.parse_args()
+
+    try:
+        import numpy as np
+        import onnxruntime as ort
+        import tensorflow as tf
+        import tf2onnx
+    except ImportError as exc:
+        print(
+            f"Missing export dependency: {exc}. Install tensorflow, tf2onnx, onnxruntime, and numpy.",
+            file=sys.stderr,
+        )
+        return 1
+
+    if not args.weights.is_file():
+        print(f"Weights file not found: {args.weights}", file=sys.stderr)
+        return 1
+
+    model = tf.keras.models.load_model(args.weights, compile=False)
+    explicit_size = tuple(args.input_size) if args.input_size else None
+    shape, layout = derive_input_shape(model.input_shape, explicit_size)
+
+    spec = (tf.TensorSpec(shape, tf.float32, name="input"),)
+    args.output.parent.mkdir(parents=True, exist_ok=True)
+    tf2onnx.convert.from_keras(
+        model,
+        input_signature=spec,
+        opset=args.opset,
+        output_path=str(args.output),
+    )
+
+    # Verify numerical parity on whitened synthetic knee-like input.
+    rng = np.random.default_rng(42)
+    raw = rng.uniform(0.0, 1000.0, size=shape).astype(np.float32)
+    sample = ((raw - float(np.mean(raw))) / (float(np.std(raw)) + 1e-8)).astype(np.float32)
+
+    keras_out = model(sample, training=False).numpy()
+    sess = ort.InferenceSession(str(args.output), providers=["CPUExecutionProvider"])
+    in_name = sess.get_inputs()[0].name
+    onnx_out = sess.run(None, {in_name: sample})[0]
+    if keras_out.shape != onnx_out.shape:
+        print(
+            f"Output shape mismatch: keras={keras_out.shape}, onnx={onnx_out.shape}",
+            file=sys.stderr,
+        )
+        return 1
+    max_abs_diff = float(np.max(np.abs(keras_out - onnx_out)))
+    if max_abs_diff > 1e-4:
+        print(f"Parity check FAILED: max_abs_diff={max_abs_diff:.6g} > 1e-4", file=sys.stderr)
+        return 1
+
+    digest = hashlib.sha256(args.output.read_bytes()).hexdigest()
+    print(f"Exported:      {args.output}")
+    print(f"Input layout:  {layout} {shape}")
+    print(f"Output shape:  {onnx_out.shape}")
+    print(f"Max abs diff:  {max_abs_diff:.6g}")
+    print(f"file_sha256:   {digest}")
+    print(
+        "Pin this file_sha256 in apps/qiba-msk/app.toml (or pass -ModelPath/-ModelSha256 to build-bundle.ps1) "
+        "and run `pride-runner self-check --manifest apps/qiba-msk/app.toml` to verify tract-onnx execution."
+    )
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

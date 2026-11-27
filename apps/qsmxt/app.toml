@@ -32,6 +32,7 @@ ucum_unit = "10*-6"
 [[assets]]
 id = "qsmxt"
 relative_path = "qsmxt.exe"
+file_sha256 = "41312a86a75a41cb9818ed850a2cb790684dcb3a53b570ea5729ce00cc7cd165"
 archive_sha256 = "e96453c89c70fc5404394c6d3967b660cd539793ffcdb5993bb446d4d3a64da8"
 source_url = "https://github.com/QSMxT/QSMxT/releases/download/v9.22.0/qsmxt-v9.22.0-x86_64-pc-windows-msvc.zip"
 license = "GPL-3.0-only (see qsmxt.LICENSE)"
@@ -39,6 +40,13 @@ license = "GPL-3.0-only (see qsmxt.LICENSE)"
 [[assets]]
 id = "dcm2niix"
 relative_path = "dcm2niix.exe"
+file_sha256 = "de2466c1e31bb0114ad2c5a3fdfa08be62447b25beb4f4f6a426c314797e48d8"
 archive_sha256 = "e96453c89c70fc5404394c6d3967b660cd539793ffcdb5993bb446d4d3a64da8"
 source_url = "https://github.com/QSMxT/QSMxT/releases/download/v9.22.0/qsmxt-v9.22.0-x86_64-pc-windows-msvc.zip"
 license = "BSD-2-Clause (see dcm2niix.LICENSE)"
+
+[[assets]]
+id = "pipeline-config"
+relative_path = "pipeline-default.toml"
+file_sha256 = "9553c9ffe75fe772887fa8554cbe30122ad0a03f629d73259c51bcecf8e8cec7"
+license = "Apache-2.0 (see neurodesk-pride.LICENSE)"

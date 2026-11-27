@@ -1,0 +1,150 @@
+# Philips PRIDE Installation & Operator Guide
+
+This guide covers deploying, verifying, running, and troubleshooting **Neurodesk PRIDE** offline Windows packages on a Philips MRI scanner console or PRIDE workstation.
+
+> **Research Use Only:** All Neurodesk PRIDE packages are intended for research workflows only. Always review derived maps, segmentations, and QC reports before downstream use.
+
+---
+
+## 1. Host Prerequisites & Directory Layout
+
+Philips PRIDE scanner hosts are offline Windows systems with a fixed folder contract:
+
+| Path on Philips Host | Purpose |
+| :--- | :--- |
+| `E:\Research\PRIDE` (mapped to `G:\Patch` / `G:\Pride`) | Root deployment directory for PRIDE packages and `packageconfiguration\` XML files. |
+| `G:\Pride\<install_dir>\` | Per-app installation folder (`inlineNeurodeskProbe`, `inlineSynthSegPride`, `inlineQSMxTPride`, `inlineQibaMskPride`). |
+| `G:\Pride\packageconfiguration\<App>.xml` | PRIDE XML package registration file (generated from `app.toml`). |
+| `C:\Program Files (x86)\PMS\Mipnet91x64\PrideImportExport_win_cs.exe` | Philips PRIDE DICOM import/export utility (installed by Philips PRIDE). |
+| `G:\Pride\PrideInternalInputseries\<guid>\` | Per-job input workspace: contains `pride-launch.log`, `DICOM_<id>\`, and `<app>-work\`. |
+| `G:\Pride\PrideInternalOutputseries\<guid>\` | Per-job output directory: receives **only** completed, size-verified derived DICOM (`S01_IM_0001.dcm`, ...). |
+
+### Host Resource Budgets
+
+| Package | Install Folder | Minimum Free RAM | Visual C++ Runtime | Typical Runtime |
+| :--- | :--- | :---: | :--- | :--- |
+| **Phase 0 Probe** (`probe`) | `inlineNeurodeskProbe` | 512 MiB | None (`+crt-static`) | < 10 s |
+| **QSMxT** (`qsmxt`) | `inlineQSMxTPride` | 4 GiB | None (`+crt-static`) | 1–5 min |
+| **SynthSeg 2.0** (`synthseg`) | `inlineSynthSegPride` | 8 GiB | App-local VC++ 14.40+ bundled inside `synthseg\` | 1–4 min (`fast`) |
+| **QIBA MSK** (`qiba-msk`) | `inlineQibaMskPride` | 4 GiB | None (pure-Rust `tract-onnx`, `+crt-static`) | 1–3 min |
+
+---
+
+## 2. Installing an Offline Bundle
+
+1. **Download the release bundle and checksum** on an internet-connected workstation from the repository's GitHub Releases page (e.g. `neurodesk-pride-probe-<tag>-windows-x64.zip` and its `.sha256` file).
+2. **Verify the ZIP SHA-256** before transferring to the offline scanner host:
+   ```powershell
+   Get-FileHash .\neurodesk-pride-probe-v0.1.0-windows-x64.zip -Algorithm SHA256
+   ```
+   Confirm it matches the `.sha256` file verbatim.
+3. **Extract and verify `BUNDLE-MANIFEST.txt`** (on the staging workstation or scanner host):
+   ```powershell
+   Expand-Archive -LiteralPath .\neurodesk-pride-probe-v0.1.0-windows-x64.zip -DestinationPath .\bundle -Force
+   .\scripts\verify-bundle.ps1 -Bundle .\bundle
+   ```
+   Each bundle contains:
+   ```text
+   <bundle>\
+     <install_dir>\
+       pride-launch.pl
+       pride-runner.exe
+       app.toml
+       PACKAGE-MANIFEST.txt
+       neurodesk-pride.LICENSE
+       NOTICE
+       THIRD_PARTY_NOTICES.txt
+       ... (pinned app binaries, configs, models, and third-party licenses)
+     packageconfiguration\
+       <App>.xml
+     BUNDLE-MANIFEST.txt
+   ```
+4. **Copy to the Philips PRIDE deployment directory** (`E:\Research\PRIDE`, which maps to `G:\Pride`):
+   - Copy `<install_dir>\` into `E:\Research\PRIDE\<install_dir>\`.
+   - Copy `packageconfiguration\<App>.xml` into `E:\Research\PRIDE\packageconfiguration\`.
+   - **When upgrading an existing package:** delete and replace the entire `<install_dir>\` folder rather than merging files on top of an older installation.
+5. **Run the offline preflight self-check** on the scanner host before running any patient exam:
+   ```powershell
+   & G:\Pride\<install_dir>\pride-runner.exe self-check --manifest G:\Pride\<install_dir>\app.toml
+   ```
+   A passing self-check verifies bundle root integrity, free RAM budget, `PACKAGE-MANIFEST.txt` full-tree integrity (every deployed DLL, model, and script inside `<install_dir>\`), pinned `app.toml` asset hashes, ONNX model graph validity (for `qiba-msk`), and external runtime startup (`synthseg.exe self-check`, `qsmxt.exe --version`).
+6. **Optional offline dry-run on an anonymized exam** (before registering on a live scanner console):
+   ```powershell
+   & G:\Pride\<install_dir>\pride-runner.exe replay `
+       --manifest G:\Pride\<install_dir>\app.toml `
+       --input-dir C:\path\to\anonymized_DICOM_dir `
+       --output-dir C:\path\to\replay_output
+   ```
+7. **Register the package in Philips PRIDE** using the copied `packageconfiguration\<App>.xml` if PRIDE does not auto-discover new XML files in `packageconfiguration\`.
+
+---
+
+## 3. Running Packages in Philips PRIDE
+
+Select the required input series in the PRIDE browser and launch the corresponding package:
+
+### Phase 0: `Neurodesk PRIDE Scanner Probe` (`Probe.xml`)
+- **Select:** 1 to 16 MR series (Classic or Enhanced MR).
+- **Output:** Publishes **no** derived DICOM back to the database. Writes a strictly de-identified metadata report to:
+  ```text
+  G:\Pride\PrideInternalInputseries\<guid>\probe-work\dicom-probe.json
+  ```
+- **Sharing Phase 0 results safely:** By default, `dicom-probe.json` remaps all `SeriesInstanceUID` and `FrameOfReferenceUID` values to `series_01` / `for_01` and omits `SeriesDescription` and `ProtocolName` free text so it contains no PHI and can be shared for protocol verification (e.g., checking Classic vs Enhanced MR, MAPSS `TSL`/`TE` tags, and per-echo Philips `2005,100E` scaling).
+
+### `Inline SynthSeg Pride` (`SynthSeg.xml`)
+- **Select:** **Exactly 1** Classic MR 3D T1-weighted series. Enhanced MR and multi-series selections are rejected with an explicit error before processing.
+- **Output:** `S01_IM_0001.dcm` .. — derived Classic MR series (`SynthSeg 2.0 labels`) on the source slice geometry using FreeSurfer label IDs.
+- **Verification on first session:** Overlay `SynthSeg 2.0 labels` slice-by-slice against the source T1 and confirm left-hemisphere labels (e.g., `17` = left hippocampus) lie on the patient's **left** side.
+
+### `Inline QSMxT Pride` (`QSMxT.xml`)
+- **Select:** 1 to 8 Classic MR multi-echo GRE series containing magnitude + phase (or real + imaginary) images.
+- **Configuration:** Controlled by `G:\Pride\inlineQSMxTPride\pipeline-default.toml` (keep `export_dicom = false` so `pride-runner` writes and publishes the derived DICOM).
+- **Output:** `S01_IM_0001.dcm` .. — derived Classic MR quantitative susceptibility map (`QSM susceptibility map`) with unsigned 16-bit pixels (`PixelPaddingValue = 0`), public `RescaleSlope`/`RescaleIntercept`, `RealWorldValueMappingSequence` with UCUM `10*-6` (ppm), and consistent Philips private scaling.
+
+### `Inline QIBA MSK Pride` (`QIBA_MSK.xml`)
+- **Select:** 2 to 3 Classic MR series (`allow_enhanced_mr = false`) from the same study:
+  1. One DESS / qDESS series (`dess` or `qdess` in `SeriesDescription`/`ProtocolName`, 1 or 2 echoes).
+  2. One MAPSS T1rho series (`t1rho`/`t1_rho`, >= 3 spin-lock times; configured via `timing_source` in `app.toml`).
+  3. Optionally, one MAPSS T2 series (`t2`, >= 3 echo/prep times; configured via `timing_source` in `app.toml`).
+- **Options (`app.toml` / PRIDE `<CommandArguments>`):**
+  - `seg_model=goyal_sagittal`
+  - `registration=for-identity` (requires matching `FrameOfReferenceUID` between DESS and MAPSS)
+  - `laterality=auto` (default, non-XML option; resolves consistently across all selected series from DICOM `ImageLaterality`/`Laterality` or series description and refuses to guess or mix contradictory left/right knees; override with `laterality=left` or `laterality=right` when DICOM laterality is absent)
+- **Outputs (all projected onto the MAPSS grid at fixed series indices):**
+  - `S01_IM_*.dcm`: `QIBA MSK Cartilage Labels` (DOSMA 4-class knee cartilage labels via pure-Rust `tract-onnx`: `1=Patellar Cartilage`, `2=Femoral Cartilage`, `3=Medial Tibial Cartilage`, `4=Lateral Tibial Cartilage`)
+  - `S02_IM_*.dcm`: `MAPSS T1rho (ms)` (fixed slope `0.01 ms/step`, UCUM `ms`, `SV=0` invalid)
+  - `S03_IM_*.dcm`: `MAPSS T2 (ms)` (emitted when MAPSS T2 is selected; omitted otherwise)
+  - `S04_IM_0001.dcm`: `QIBA MSK QC Report` (fixed series index `S04` even when T2 is omitted; 512×512 patient-linked Classic MR DICOM inheriting Patient/Study metadata so PRIDE files it under the exam, with a fresh non-anatomical `FrameOfReferenceUID`, `QualityControlImage = YES`, and no PHI in its burned-in text)
+  - Retained JSON metrics: `<work_dir>\qiba-msk-metrics.json` (including per-label and aggregate `Whole Cartilage` summaries)
+
+---
+
+## 4. Logs, Retained Intermediates, and Troubleshooting
+
+Every job keeps full diagnostics under `G:\Pride\PrideInternalInputseries\<guid>\`:
+
+| File / Folder | What to check |
+| :--- | :--- |
+| `pride-launch.log` | Early Perl trampoline handoff and `pride-runner.exe` exit status. |
+| `<app>-work\self-check.log` | Preflight RAM, asset SHA-256, and external runtime checks (e.g., `synthseg.exe self-check`). |
+| `<app>-work\pride-export.log` | Exact output of `PrideImportExport_win_cs.exe`. |
+| `<app>-work\dcm2niix.log` / `dicom-convert.log` | NIfTI / BIDS conversion output. |
+| `<app>-work\synthseg.log` / `qsmxt-run.log` | Processing runtime, peak memory, and step logs. |
+| `<app>-work\derived-dicom\` | Permanent retained copy of every `S<nn>_IM_<nnnn>.dcm` copied to `PrideInternalOutputseries\<guid>`. |
+
+### Common Errors & Resolutions
+
+- **`ERR_DLOPEN_FAILED` / "DLL initialization routine failed" in `self-check.log` (`synthseg`)**
+  - The host's system Visual C++ runtime is older than 14.40 (e.g. VS 2019 / 14.29). Ensure the bundle was built with `-VcRuntimeDir` so the 8 Visual C++ 14.40+ DLLs sit inside `inlineSynthSegPride\synthseg\app\node_modules\onnxruntime-node\bin\napi-v6\win32\x64\`, and re-run `verify-bundle.ps1`.
+- **`free memory ... MiB is below required minimum 8192 MiB` in `self-check.log` (`synthseg`)**
+  - SynthSeg performs a preflight free-memory check (`8192 MiB`) before exporting DICOM to avoid launching on an already-saturated console (note: this is a point-in-time preflight check, not an OS memory limit; benchmark full-resolution peak memory on your target scanner console during commissioning). Close unused console tools or wait for background reconstruction jobs to finish before rerunning.
+- **`refusing to proceed because work directory ... already exists` or `output directory ... is not empty`**
+  - `pride-runner` intentionally refuses to reuse a job GUID workspace so results from different runs can never mix. Launch a fresh PRIDE job (which assigns a new GUID).
+- **`app 'synthseg' requires Classic MR Image Storage`**
+  - Philips exported the series as Enhanced MR (`1.2.840.10008.5.1.4.1.1.4.1`). Switch PRIDE export settings to Classic MR for SynthSeg/QSMxT, or inspect with `apps/probe`.
+- **`series lacks at least 3 distinct finite non-negative preparation times` (`qiba-msk`)**
+  - `pride-runner` never silently substitutes default spin-lock (`TSL`) or `TE` values. Run `apps/probe` on that exam and check `timing_scaling_groups` in `dicom-probe.json` to see which DICOM tag stores preparation timing on your Philips release.
+- **`FrameOfReferenceUID mismatch between DESS ... and MAPSS ...; cannot use for-identity alignment` (`qiba-msk`)**
+  - The patient moved or was repositioned between DESS and MAPSS acquisitions. Phase 2 requires a shared `FrameOfReferenceUID` (`registration=for-identity`); re-acquire aligned series or wait for Phase 2b rigid registration support.
+- **Derived series does not appear in the Philips database even though `pride-launch.log` succeeded**
+  - Inspect the retained files in `<app>-work\derived-dicom\` alongside the Philips PRIDE framework's own import logs. `pride-runner` guarantees completed, size-verified files were copied into `PrideInternalOutputseries\<guid>`, but database import rules depend on the host PRIDE configuration.

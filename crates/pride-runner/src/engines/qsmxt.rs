@@ -7,14 +7,16 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{bail, Context, Result};
 use pride_core::process::run_captured_status;
-use pride_core::publish::publish_derived_dicoms;
+use pride_core::publish::publish_derived_dicoms_with_validator;
 use pride_dicom::catalog::{FrameRecord, MrStorageKind};
 use pride_dicom::grid::NiftiVolume;
 use pride_dicom::provenance::{
     diagnose_dicom_convert_log, find_primary_chimaps, is_magnitude_image_type,
     verify_bids_provenance,
 };
-use pride_dicom::writer::{write_nifti_grid_classic_series, DerivedOutputMode};
+use pride_dicom::writer::{
+    validate_derived_classic_mr_files, write_nifti_grid_classic_series, DerivedOutputMode,
+};
 
 use super::{resolve_bundled_asset, EngineContext};
 
@@ -180,8 +182,24 @@ pub fn run(ctx: &EngineContext<'_>) -> Result<Vec<PathBuf>> {
         )
     })?;
 
-    let published = publish_derived_dicoms(&ctx.workspace.derived_dir, &ctx.workspace.output_dir)
-        .context("publishing QSMxT derived DICOM series to PRIDE output")?;
+    let expected_study_uid = ctx
+        .catalog
+        .series
+        .values()
+        .flatten()
+        .next()
+        .map(|f| f.study_instance_uid.clone())
+        .ok_or_else(|| anyhow::anyhow!("QSMxT input catalog has no frames"))?;
+
+    let published = publish_derived_dicoms_with_validator(
+        &ctx.workspace.derived_dir,
+        &ctx.workspace.output_dir,
+        |staged| {
+            validate_derived_classic_mr_files(staged, &expected_study_uid)
+                .map_err(|err| err.to_string())
+        },
+    )
+    .context("publishing QSMxT derived DICOM series to PRIDE output")?;
     println!(
         "Published {} QSMxT derived DICOM image(s) to {}; originals retained in {}",
         published.len(),

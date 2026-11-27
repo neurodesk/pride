@@ -1,6 +1,8 @@
 //! Pure-Rust QIBA MSK quantitative cartilage analysis library.
 //!
 //! Provides:
+//! - [`onnx`]: Pure-Rust CPU ONNX 2D sagittal U-Net cartilage segmentation (`tract-onnx`),
+//!   canonical DOSMA sagittal reorientation, bicubic resize-before-whitening, and knee laterality.
 //! - [`align`]: Frame-of-Reference identity label projection with dynamic per-axis supersampling.
 //! - [`fit`]: Variable-projection 1-D bounded Brent mono-exponential T1rho/T2 relaxation fitting.
 //! - [`compartments`]: Configurable label-schema compartment statistics and aggregate cartilage summary.
@@ -9,6 +11,7 @@
 pub mod align;
 pub mod compartments;
 pub mod fit;
+pub mod onnx;
 pub mod report;
 
 use thiserror::Error;
@@ -16,6 +19,14 @@ use thiserror::Error;
 /// Typed error surface for `pride-qiba`.
 #[derive(Debug, Error)]
 pub enum QibaError {
+    /// ONNX model loading, preflight validation, or inference error.
+    #[error("ONNX segmentation error: {detail}")]
+    Onnx { detail: String },
+
+    /// Missing or contradictory anatomical knee laterality (`left` vs `right`).
+    #[error("knee laterality error: {reason}")]
+    Laterality { reason: String },
+
     /// Invalid relaxation fitting configuration or input timing array.
     #[error("invalid relaxation fit configuration: {reason}")]
     InvalidFitConfig { reason: String },

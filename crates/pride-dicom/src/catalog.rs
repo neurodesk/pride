@@ -52,6 +52,9 @@ pub struct FrameRecord {
     pub protocol_name: Option<String>,
     /// `ImageType` string.
     pub image_type: Option<String>,
+    /// Anatomical laterality (`ImageLaterality (0020,0062)`, `Laterality (0020,0060)`, or
+    /// Enhanced `FrameLaterality (0020,9072)`) when present.
+    pub image_laterality: Option<String>,
     /// Rows and columns of the frame.
     pub rows: Option<usize>,
     pub columns: Option<usize>,
@@ -357,6 +360,8 @@ fn extract_mr_frames(
     let series_description = read_trimmed_str(inner, tags::SERIES_DESCRIPTION);
     let protocol_name = read_trimmed_str(inner, tags::PROTOCOL_NAME);
     let image_type = read_trimmed_str(inner, tags::IMAGE_TYPE);
+    let top_laterality = read_trimmed_str(inner, tags::IMAGE_LATERALITY)
+        .or_else(|| read_trimmed_str(inner, tags::LATERALITY));
     let rows = read_usize(inner, tags::ROWS);
     let columns = read_usize(inner, tags::COLUMNS);
 
@@ -379,6 +384,7 @@ fn extract_mr_frames(
                 series_description,
                 protocol_name,
                 image_type,
+                image_laterality: top_laterality,
                 rows,
                 columns,
                 position_lps: read_fixed_floats::<3>(inner, tags::IMAGE_POSITION_PATIENT),
@@ -444,6 +450,10 @@ fn extract_mr_frames(
                 let cardiac_sync = fg(tags::CARDIAC_SYNCHRONIZATION_SEQUENCE);
                 let pixel_xform = fg(tags::PIXEL_VALUE_TRANSFORMATION_SEQUENCE);
                 let frame_content = fg(tags::FRAME_CONTENT_SEQUENCE);
+                let frame_anatomy = fg(tags::FRAME_ANATOMY_SEQUENCE);
+                let image_laterality = frame_anatomy
+                    .and_then(|item| read_trimmed_str(item, tags::FRAME_LATERALITY))
+                    .or_else(|| top_laterality.clone());
 
                 let mut scopes: Vec<&InMemDicomObject> = Vec::with_capacity(4);
                 if let Some(pf) = per_frame {
@@ -490,6 +500,7 @@ fn extract_mr_frames(
                     series_description: series_description.clone(),
                     protocol_name: protocol_name.clone(),
                     image_type: image_type.clone(),
+                    image_laterality,
                     rows,
                     columns,
                     position_lps: plane_pos.and_then(|item| {

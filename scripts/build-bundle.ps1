@@ -1,13 +1,17 @@
 ﻿param(
     [Parameter(Mandatory = $true)]
-    # Only apps whose runtime assets and adapters are implemented may be packaged.
-    [ValidateSet('probe')]
+    [ValidateSet('probe', 'qsmxt', 'synthseg', 'qiba-msk')]
     [string]$App,
     [string]$OutDir = "dist\neurodesk-pride-$App",
     [string]$RunnerExe = "target\release\pride-runner.exe",
     [string]$VcRuntimeDir,
     [string]$VcRuntimeChecksums,
+    [switch]$AllowVsRedistDiscovery,
+    [string]$ModelPath,
+    [string]$ModelSha256,
+    [string]$DownloadCacheDir,
     [string]$Zip,
+    [switch]$SkipRamCheck,
     [switch]$Force
 )
 
@@ -92,6 +96,77 @@ function Assert-NoReparsePointInPath([string]$FullPath, [string]$Label) {
     }
 }
 
+function Get-PinnedDownload([string]$Url, [string]$ExpectedSha256, [string]$CacheDir, [string]$FileName, [string]$PrivateDest) {
+    Assert-NoReparsePointInPath $CacheDir 'download cache directory'
+    [void][IO.Directory]::CreateDirectory($CacheDir)
+    $Cached = Join-Path $CacheDir $FileName
+    Assert-NoReparsePointInPath $Cached "cached download $FileName"
+    $ExpectedUpper = $ExpectedSha256.ToUpperInvariant()
+    if (-not (Test-Path -LiteralPath $Cached -PathType Leaf) `
+        -or (Get-FileHash -LiteralPath $Cached -Algorithm SHA256).Hash.ToUpperInvariant() -ne $ExpectedUpper) {
+        Write-Host "Downloading $Url"
+        $Tmp = Join-Path $CacheDir ('.dl-' + [Guid]::NewGuid().ToString('N'))
+        try {
+            Invoke-WebRequest -Uri $Url -OutFile $Tmp
+            $Actual = (Get-FileHash -LiteralPath $Tmp -Algorithm SHA256).Hash.ToUpperInvariant()
+            if ($Actual -ne $ExpectedUpper) {
+                throw "SHA-256 mismatch for ${Url}: expected $ExpectedUpper, got $Actual"
+            }
+            if (Test-Path -LiteralPath $Cached) { Remove-Item -LiteralPath $Cached -Force }
+            [IO.File]::Move($Tmp, $Cached)
+        }
+        finally {
+            if (Test-Path -LiteralPath $Tmp) { Remove-Item -LiteralPath $Tmp -Force }
+        }
+    }
+    # Copy from the shared cache into our private staging area and verify SHA-256 on the private
+    # copy so another process cannot swap the cached file between verification and extraction.
+    $PrivateParent = Split-Path -Parent $PrivateDest
+    [void][IO.Directory]::CreateDirectory($PrivateParent)
+    Assert-NoReparsePointInPath $PrivateDest "private staged download $FileName"
+    Copy-Item -LiteralPath $Cached -Destination $PrivateDest -Force
+    $Verified = (Get-FileHash -LiteralPath $PrivateDest -Algorithm SHA256).Hash.ToUpperInvariant()
+    if ($Verified -ne $ExpectedUpper) {
+        throw "SHA-256 mismatch for staged download ${PrivateDest}: expected $ExpectedUpper, got $Verified"
+    }
+    return $PrivateDest
+}
+
+function Find-VsRedistCrtDir {
+    $VsWhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\Installer\vswhere.exe'
+    if (-not (Test-Path -LiteralPath $VsWhere -PathType Leaf)) {
+        throw 'vswhere.exe not found; pass -VcRuntimeDir and -VcRuntimeChecksums explicitly'
+    }
+    $VsPath = & $VsWhere -latest -products * -property installationPath
+    if ([string]::IsNullOrWhiteSpace($VsPath)) {
+        throw 'Visual Studio installation not found; pass -VcRuntimeDir and -VcRuntimeChecksums'
+    }
+    $Candidates = @(Get-ChildItem -Path (Join-Path $VsPath 'VC\Redist\MSVC\*\x64\Microsoft.VC14*.CRT') -Directory)
+    if ($Candidates.Count -eq 0) {
+        throw "No Microsoft.VC14x.CRT redistributable found under $VsPath"
+    }
+    $Candidates |
+        Sort-Object {
+            $Info = (Get-Item -LiteralPath (Join-Path $_.FullName 'msvcp140.dll')).VersionInfo
+            [version]('{0}.{1}.{2}.{3}' -f $Info.FileMajorPart, $Info.FileMinorPart, $Info.FileBuildPart, $Info.FilePrivatePart)
+        } |
+        Select-Object -Last 1 -ExpandProperty FullName
+}
+
+# Pinned upstream release coordinates (all verified by SHA-256).
+$QsmxtZipUrl         = 'https://github.com/QSMxT/QSMxT/releases/download/v9.22.0/qsmxt-v9.22.0-x86_64-pc-windows-msvc.zip'
+$QsmxtZipSha256      = 'E96453C89C70FC5404394C6D3967B660CD539793FFCDB5993BB446D4D3A64DA8'
+$QsmxtLicenseUrl     = 'https://raw.githubusercontent.com/QSMxT/QSMxT/v9.22.0/LICENSE'
+$QsmxtLicenseSha256  = '3972DC9744F6499F0F9B2DBF76696F2AE7AD8AF9B23DDE66D6AF86C9DFB36986'
+
+$SynthSegZipUrl      = 'https://github.com/neurodesk/webapps/releases/download/synthseg-v0.11.20261119/synthseg-0.11.20261119-windows-x64.zip'
+$SynthSegZipSha256   = 'AF03FCFFD3D33195AB3B880D805A34C65FD35EDF5A5644B24A6E9C235677E509'
+$Dcm2niixZipUrl      = 'https://github.com/rordenlab/dcm2niix/releases/download/v1.0.20261029/dcm2niix_win.zip'
+$Dcm2niixZipSha256   = '71AB03724075C2BF95841588A12EFA64C89AFF5CC52A36B04D40AC378E9C31FD'
+$Dcm2niixLicUrl      = 'https://raw.githubusercontent.com/rordenlab/dcm2niix/v1.0.20261029/license.txt'
+$Dcm2niixLicSha256   = 'BB1452A7FB8F9CD740C4E589DA43F2853490E7D251CED3CFE985E535B7EC39FC'
+$OnnxBindingRelDir   = Join-Path 'synthseg' (Join-Path 'app' (Join-Path 'node_modules' (Join-Path 'onnxruntime-node' (Join-Path 'bin' (Join-Path 'napi-v6' (Join-Path 'win32' 'x64'))))))
+
 # Resolve every path once against PowerShell's current filesystem location (never process CWD).
 $OutDirFull = Resolve-PSProviderPath $OutDir
 $RunnerExeFull = Resolve-PSProviderPath $RunnerExe
@@ -99,10 +174,13 @@ $AppDirFull = Resolve-PSProviderPath (Join-Path 'apps' $App)
 $ManifestPathFull = Join-Path $AppDirFull 'app.toml'
 $PerlLaunchFull = Resolve-PSProviderPath (Join-Path 'perl' 'pride-launch.pl')
 $LicenseFull = Resolve-PSProviderPath 'LICENSE'
+$NoticeFull = Resolve-PSProviderPath 'NOTICE'
 $NoticesFull = Resolve-PSProviderPath 'THIRD_PARTY_NOTICES.txt'
 $ZipFull = if ($Zip) { Resolve-PSProviderPath $Zip } else { $null }
 $VcRuntimeDirFull = if ($VcRuntimeDir) { Resolve-PSProviderPath $VcRuntimeDir } else { $null }
 $VcRuntimeChecksumsFull = if ($VcRuntimeChecksums) { Resolve-PSProviderPath $VcRuntimeChecksums } else { $null }
+$ModelPathFull = if ($ModelPath) { Resolve-PSProviderPath $ModelPath } else { $null }
+$CacheDirFull = if ($DownloadCacheDir) { Resolve-PSProviderPath $DownloadCacheDir } else { Join-Path ([IO.Path]::GetTempPath()) 'neurodesk-pride-downloads' }
 
 Assert-NoReparsePointInPath $RunnerExeFull 'runner executable'
 if (-not (Test-Path -LiteralPath $RunnerExeFull -PathType Leaf)) {
@@ -119,9 +197,13 @@ if ($XmlFiles.Count -ne 1) {
 Assert-NoReparsePointInPath $XmlFiles[0].FullName 'PRIDE XML'
 Assert-NoReparsePointInPath $PerlLaunchFull 'Perl launcher'
 Assert-NoReparsePointInPath $LicenseFull 'license file'
+Assert-NoReparsePointInPath $NoticeFull 'notice file'
 Assert-NoReparsePointInPath $NoticesFull 'third-party notices'
 if (-not (Test-Path -LiteralPath $NoticesFull -PathType Leaf)) {
     throw "Required third-party notices file not found: $NoticesFull"
+}
+if (-not (Test-Path -LiteralPath $NoticeFull -PathType Leaf)) {
+    throw "Required NOTICE file not found: $NoticeFull"
 }
 if ($ZipFull) {
     Assert-NoReparsePointInPath $ZipFull 'zip archive'
@@ -140,6 +222,19 @@ if ($ZipFull -and (Test-Path -LiteralPath $ZipFull) -and -not $Force) {
     throw "Zip archive '$Zip' already exists; pass -Force to overwrite it"
 }
 
+if ($App -eq 'qiba-msk') {
+    if ([string]::IsNullOrWhiteSpace($ModelPathFull)) {
+        throw "-App qiba-msk requires -ModelPath pointing to the exported models/goyal_sagittal.onnx file (see scripts/export-goyal-sagittal-onnx.py)"
+    }
+    Assert-NoReparsePointInPath $ModelPathFull 'ONNX model'
+    if (-not (Test-Path -LiteralPath $ModelPathFull -PathType Leaf)) {
+        throw "ONNX model not found: $ModelPath"
+    }
+    if ([string]::IsNullOrWhiteSpace($ModelSha256) -or $ModelSha256 -notmatch '^[0-9A-Fa-f]{64}$') {
+        throw "-App qiba-msk requires explicit -ModelSha256 (64 hex characters) to pin models/goyal_sagittal.onnx"
+    }
+}
+
 # Validate all VC++ runtime inputs and pinned checksums BEFORE mutating any output path.
 $MinimumVcRuntime = [version]'14.40.0.0'
 $VcDlls = @(
@@ -150,12 +245,24 @@ $VcDlls = @(
 $VcNoticeName = 'VC_REDIST_NOTICE.txt'
 $ExpectedVcFiles = @($VcDlls + $VcNoticeName)
 $PinnedVcHashes = New-Object 'System.Collections.Generic.Dictionary[string,string]' ([StringComparer]::OrdinalIgnoreCase)
+$UseVsRedistAuto = $false
 
 if ($VcRuntimeChecksumsFull -and [string]::IsNullOrWhiteSpace($VcRuntimeDirFull)) {
     throw "-VcRuntimeChecksums requires -VcRuntimeDir"
 }
 
-if ($VcRuntimeDirFull) {
+if ($App -eq 'synthseg' -and [string]::IsNullOrWhiteSpace($VcRuntimeDirFull)) {
+    if ($AllowVsRedistDiscovery) {
+        $VcRuntimeDirFull = Find-VsRedistCrtDir
+        $UseVsRedistAuto = $true
+        Write-Host "Using Visual Studio VC++ runtime directory: $VcRuntimeDirFull"
+    }
+    else {
+        throw "-App synthseg requires Visual C++ 14.40+ runtime DLLs: pass -VcRuntimeDir and -VcRuntimeChecksums (or -AllowVsRedistDiscovery on Windows with Visual Studio 2022)"
+    }
+}
+
+if ($VcRuntimeDirFull -and -not $UseVsRedistAuto) {
     if ([string]::IsNullOrWhiteSpace($VcRuntimeChecksumsFull)) {
         throw "-VcRuntimeChecksums (pinned SHA-256 manifest covering all 8 VC++ runtime DLLs and VC_REDIST_NOTICE.txt) is required when -VcRuntimeDir is set"
     }
@@ -218,6 +325,7 @@ Assert-NoReparsePointInPath $OutDirFull 'output directory'
 [void][IO.Directory]::CreateDirectory($OutParent)
 $StageDir = Join-Path $OutParent ('.stage-' + [Guid]::NewGuid().ToString('N'))
 $BackupDir = Join-Path $OutParent ('.backup-' + [Guid]::NewGuid().ToString('N'))
+$ExtractTmp = Join-Path $OutParent ('.extract-' + [Guid]::NewGuid().ToString('N'))
 
 try {
     $PackageDir = Join-Path $StageDir $InstallDirName
@@ -229,39 +337,176 @@ try {
     Copy-Item -LiteralPath $ManifestPathFull -Destination (Join-Path $PackageDir 'app.toml')
     Copy-Item -LiteralPath $RunnerExeFull -Destination (Join-Path $PackageDir 'pride-runner.exe')
     Copy-Item -LiteralPath $LicenseFull -Destination (Join-Path $PackageDir 'neurodesk-pride.LICENSE')
+    Copy-Item -LiteralPath $NoticeFull -Destination (Join-Path $PackageDir 'NOTICE')
     Copy-Item -LiteralPath $NoticesFull -Destination (Join-Path $PackageDir 'THIRD_PARTY_NOTICES.txt')
     Copy-Item -LiteralPath $XmlFiles[0].FullName -Destination $ConfigDir
 
-    if ($VcRuntimeDirFull) {
-        # Copy first, then verify the staged bytes (size, version, and SHA-256) against the
-        # pinned checksums so a concurrent modification in $VcRuntimeDir cannot enter the bundle.
-        foreach ($FileName in $ExpectedVcFiles) {
-            $SrcPath = Join-Path $VcRuntimeDirFull $FileName
-            $DstPath = Join-Path $PackageDir $FileName
-            Copy-Item -LiteralPath $SrcPath -Destination $DstPath
-            $StagedItem = Get-Item -LiteralPath $DstPath -Force
-            if (($StagedItem.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0) {
-                throw "Staged VC++ runtime file must not be a symbolic link or junction: $DstPath"
-            }
-            if ([String]::Equals($FileName, $VcNoticeName, [StringComparison]::OrdinalIgnoreCase) -and $StagedItem.Length -eq 0) {
-                throw "VC++ redistributable notice file must not be empty: $DstPath"
-            }
-            $StagedHash = (Get-FileHash -LiteralPath $DstPath -Algorithm SHA256).Hash.ToUpperInvariant()
-            $ExpectedHash = $PinnedVcHashes[$FileName]
-            if ($StagedHash -ne $ExpectedHash) {
-                throw "SHA-256 mismatch for staged VC++ runtime file ${FileName}: expected $ExpectedHash, got $StagedHash"
-            }
+    if ($App -eq 'qsmxt') {
+        $DownloadsDir = Join-Path $ExtractTmp 'downloads'
+        $QsmZip = Get-PinnedDownload $QsmxtZipUrl $QsmxtZipSha256 $CacheDirFull 'qsmxt-v9.22.0-x86_64-pc-windows-msvc.zip' (Join-Path $DownloadsDir 'qsmxt.zip')
+        $QsmLic = Get-PinnedDownload $QsmxtLicenseUrl $QsmxtLicenseSha256 $CacheDirFull 'qsmxt-v9.22.0.LICENSE' (Join-Path $DownloadsDir 'qsmxt.LICENSE')
+        $QsmExtract = Join-Path $ExtractTmp 'qsmxt'
+        [void][IO.Directory]::CreateDirectory($QsmExtract)
+        [System.IO.Compression.ZipFile]::ExtractToDirectory($QsmZip, $QsmExtract)
+        foreach ($Name in @('qsmxt.exe', 'dcm2niix.exe', 'dcm2niix.LICENSE')) {
+            Copy-Item -LiteralPath (Join-Path $QsmExtract $Name) -Destination (Join-Path $PackageDir $Name)
         }
-        $StagedMsvcp = Join-Path $PackageDir 'msvcp140.dll'
-        $Info = (Get-Item -LiteralPath $StagedMsvcp).VersionInfo
-        $VcVersion = [version]('{0}.{1}.{2}.{3}' -f $Info.FileMajorPart, $Info.FileMinorPart, $Info.FileBuildPart, $Info.FilePrivatePart)
-        if ($VcVersion -lt $MinimumVcRuntime) {
-            throw "Visual C++ runtime $VcVersion in $VcRuntimeDir is older than required $MinimumVcRuntime"
+        Copy-Item -LiteralPath $QsmLic -Destination (Join-Path $PackageDir 'qsmxt.LICENSE')
+        Copy-Item -LiteralPath (Join-Path $AppDirFull 'pipeline-default.toml') -Destination (Join-Path $PackageDir 'pipeline-default.toml')
+    }
+    elseif ($App -eq 'synthseg') {
+        $DownloadsDir = Join-Path $ExtractTmp 'downloads'
+        $SsZip = Get-PinnedDownload $SynthSegZipUrl $SynthSegZipSha256 $CacheDirFull 'synthseg-0.11.20261119-windows-x64.zip' (Join-Path $DownloadsDir 'synthseg.zip')
+        $D2nZip = Get-PinnedDownload $Dcm2niixZipUrl $Dcm2niixZipSha256 $CacheDirFull 'dcm2niix_win-v1.0.20261029.zip' (Join-Path $DownloadsDir 'dcm2niix.zip')
+        $D2nLic = Get-PinnedDownload $Dcm2niixLicUrl $Dcm2niixLicSha256 $CacheDirFull 'dcm2niix-v1.0.20261029.LICENSE' (Join-Path $DownloadsDir 'dcm2niix.LICENSE')
+
+        $SsExtract = Join-Path $ExtractTmp 'synthseg'
+        $D2nExtract = Join-Path $ExtractTmp 'dcm2niix'
+        [void][IO.Directory]::CreateDirectory($SsExtract)
+        [void][IO.Directory]::CreateDirectory($D2nExtract)
+        [System.IO.Compression.ZipFile]::ExtractToDirectory($SsZip, $SsExtract)
+        [System.IO.Compression.ZipFile]::ExtractToDirectory($D2nZip, $D2nExtract)
+
+        $SsTopDirs = @(Get-ChildItem -LiteralPath $SsExtract -Directory)
+        if ($SsTopDirs.Count -ne 1) {
+            throw "Expected one top-level directory inside SynthSeg archive; found $($SsTopDirs.Count)"
+        }
+        Copy-Item -LiteralPath $SsTopDirs[0].FullName -Destination (Join-Path $PackageDir 'synthseg') -Recurse
+        Copy-Item -LiteralPath (Join-Path $D2nExtract 'dcm2niix.exe') -Destination (Join-Path $PackageDir 'dcm2niix.exe')
+        Copy-Item -LiteralPath $D2nLic -Destination (Join-Path $PackageDir 'dcm2niix.LICENSE')
+    }
+    elseif ($App -eq 'qiba-msk') {
+        $ModelsDir = Join-Path $PackageDir 'models'
+        [void][IO.Directory]::CreateDirectory($ModelsDir)
+        $StagedModel = Join-Path $ModelsDir 'goyal_sagittal.onnx'
+        Copy-Item -LiteralPath $ModelPathFull -Destination $StagedModel
+        $ModelHashLower = (Get-FileHash -LiteralPath $StagedModel -Algorithm SHA256).Hash.ToLowerInvariant()
+        if ($ModelHashLower -ne $ModelSha256.ToLowerInvariant()) {
+            throw "SHA-256 mismatch for ONNX model ${ModelPath}: expected $ModelSha256, got $ModelHashLower"
+        }
+        # Pin file_sha256 strictly inside the dosma-goyal-sagittal-onnx [[assets]] block.
+        $StagedManifestPath = Join-Path $PackageDir 'app.toml'
+        $ManifestText = Get-Content -LiteralPath $StagedManifestPath -Raw -Encoding UTF8
+        $BlockPattern = '(?ms)(\[\[assets\]\]\s*\r?\n(?:(?!\[\[|\[).*\r?\n)*?id\s*=\s*"dosma-goyal-sagittal-onnx"[^\[]*)'
+        $BlockMatch = [regex]::Match($ManifestText, $BlockPattern)
+        if (-not $BlockMatch.Success) {
+            throw "Could not locate [[assets]] block for id = `"dosma-goyal-sagittal-onnx`" in $StagedManifestPath"
+        }
+        $Block = $BlockMatch.Groups[1].Value
+        if ($Block -match '(?m)^\s*file_sha256\s*=') {
+            $UpdatedBlock = [regex]::Replace($Block, '(?m)^\s*file_sha256\s*=\s*"[^"]*"', "file_sha256 = `"$ModelHashLower`"")
+        }
+        else {
+            $UpdatedBlock = $Block.TrimEnd() + "`nfile_sha256 = `"$ModelHashLower`"`n"
+        }
+        $ManifestText = $ManifestText.Substring(0, $BlockMatch.Index) + $UpdatedBlock + $ManifestText.Substring($BlockMatch.Index + $BlockMatch.Length)
+        Set-Content -LiteralPath $StagedManifestPath -Value $ManifestText -NoNewline -Encoding UTF8
+    }
+
+    $VcTargetDirs = @()
+    if ($VcRuntimeDirFull) {
+        if ($App -eq 'synthseg') {
+            $BindingDir = Join-Path $PackageDir $OnnxBindingRelDir
+            if (-not (Test-Path -LiteralPath $BindingDir -PathType Container)) {
+                throw "Expected ONNX Runtime native binding directory not found: $BindingDir"
+            }
+            # Place VC++ 14.40+ DLLs both next to onnxruntime_binding.node AND next to dcm2niix.exe.
+            $VcTargetDirs = @($BindingDir, $PackageDir)
+        }
+        else {
+            $VcTargetDirs = @($PackageDir)
+        }
+
+        foreach ($TargetDir in $VcTargetDirs) {
+            if ($UseVsRedistAuto) {
+                foreach ($DllName in $VcDlls) {
+                    $SrcPath = Join-Path $VcRuntimeDirFull $DllName
+                    if (-not (Test-Path -LiteralPath $SrcPath -PathType Leaf)) {
+                        throw "Required VC++ runtime DLL not found in VS redistributable: $SrcPath"
+                    }
+                    Copy-Item -LiteralPath $SrcPath -Destination (Join-Path $TargetDir $DllName) -Force
+                }
+                $StagedMsvcp = Join-Path $TargetDir 'msvcp140.dll'
+                $Info = (Get-Item -LiteralPath $StagedMsvcp).VersionInfo
+                $VcVersion = [version]('{0}.{1}.{2}.{3}' -f $Info.FileMajorPart, $Info.FileMinorPart, $Info.FileBuildPart, $Info.FilePrivatePart)
+                if ($VcVersion -lt $MinimumVcRuntime) {
+                    throw "Visual C++ runtime $VcVersion in $VcRuntimeDirFull is older than required $MinimumVcRuntime"
+                }
+                $NoticeText = @(
+                    "Microsoft Visual C++ Redistributable Runtime DLLs ($VcVersion)"
+                    'Unmodified redistributable files from Visual Studio 2022 VC\Redist\MSVC deployed app-locally.'
+                    'Redistributed under Microsoft Visual Studio 2022 redistribution terms:'
+                    'https://learn.microsoft.com/visualstudio/releases/2022/redistribution'
+                )
+                Set-Content -LiteralPath (Join-Path $TargetDir $VcNoticeName) -Value $NoticeText -Encoding UTF8
+            }
+            else {
+                foreach ($FileName in $ExpectedVcFiles) {
+                    $SrcPath = Join-Path $VcRuntimeDirFull $FileName
+                    $DstPath = Join-Path $TargetDir $FileName
+                    Copy-Item -LiteralPath $SrcPath -Destination $DstPath
+                    $StagedItem = Get-Item -LiteralPath $DstPath -Force
+                    if (($StagedItem.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0) {
+                        throw "Staged VC++ runtime file must not be a symbolic link or junction: $DstPath"
+                    }
+                    if ([String]::Equals($FileName, $VcNoticeName, [StringComparison]::OrdinalIgnoreCase) -and $StagedItem.Length -eq 0) {
+                        throw "VC++ redistributable notice file must not be empty: $DstPath"
+                    }
+                    $StagedHash = (Get-FileHash -LiteralPath $DstPath -Algorithm SHA256).Hash.ToUpperInvariant()
+                    $ExpectedHash = $PinnedVcHashes[$FileName]
+                    if ($StagedHash -ne $ExpectedHash) {
+                        throw "SHA-256 mismatch for staged VC++ runtime file ${FileName}: expected $ExpectedHash, got $StagedHash"
+                    }
+                }
+                $StagedMsvcp = Join-Path $TargetDir 'msvcp140.dll'
+                $Info = (Get-Item -LiteralPath $StagedMsvcp).VersionInfo
+                $VcVersion = [version]('{0}.{1}.{2}.{3}' -f $Info.FileMajorPart, $Info.FileMinorPart, $Info.FileBuildPart, $Info.FilePrivatePart)
+                if ($VcVersion -lt $MinimumVcRuntime) {
+                    throw "Visual C++ runtime $VcVersion in $VcRuntimeDir is older than required $MinimumVcRuntime"
+                }
+            }
         }
     }
 
-    # Verify the staged package passes self-check before writing BUNDLE-MANIFEST.txt.
-    & (Join-Path $PackageDir 'pride-runner.exe') self-check --manifest (Join-Path $PackageDir 'app.toml')
+    # Verify staging root, package dir, and every staged item BEFORE emitting PACKAGE-MANIFEST.txt
+    # and executing staged binaries.
+    Assert-NoReparsePointInPath $StageDir 'staging directory'
+    Assert-NoReparsePointInPath $PackageDir 'staged package directory'
+    foreach ($Item in @(Get-ChildItem -LiteralPath $StageDir -Recurse -Force)) {
+        if (($Item.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0) {
+            throw "Symbolic link or junction refused inside staged bundle before self-check: $($Item.FullName)"
+        }
+    }
+
+    # Emit PACKAGE-MANIFEST.txt inside $PackageDir so `pride-runner.exe self-check` verifies EVERY
+    # deployed file at runtime (including nested SynthSeg DLLs, .node bindings, .onnx weights, and
+    # app-local VC++ DLLs) before PRIDE DICOM export.
+    $PackageDirResolved = (Resolve-Path -LiteralPath $PackageDir).Path
+    $PackageDirWithSep = $PackageDirResolved.TrimEnd('\', '/') + [IO.Path]::DirectorySeparatorChar
+    $PackageCommit = (git rev-parse HEAD 2>$null)
+    $PackageManifestLines = @(
+        "Neurodesk PRIDE package: $App"
+        "Commit: $PackageCommit"
+        ''
+        'SHA-256  path'
+    )
+    $PackageManifestLines += @(Get-ChildItem -LiteralPath $PackageDirResolved -Recurse -Force) |
+        Where-Object { -not $_.PSIsContainer -and -not [String]::Equals($_.Name, 'PACKAGE-MANIFEST.txt', [StringComparison]::OrdinalIgnoreCase) } |
+        Sort-Object FullName |
+        ForEach-Object {
+            $PkgHash = (Get-FileHash -LiteralPath $_.FullName -Algorithm SHA256).Hash.ToUpperInvariant()
+            $PkgRel = $_.FullName.Substring($PackageDirWithSep.Length).Replace('\', '/')
+            '{0}  {1}' -f $PkgHash, $PkgRel
+        }
+    Set-Content -LiteralPath (Join-Path $PackageDir 'PACKAGE-MANIFEST.txt') -Value $PackageManifestLines -Encoding UTF8
+
+    # Verify the staged package passes self-check (including PACKAGE-MANIFEST.txt verification)
+    # before writing outer BUNDLE-MANIFEST.txt.
+    $SelfCheckArgs = @('self-check', '--manifest', (Join-Path $PackageDir 'app.toml'))
+    if ($SkipRamCheck) {
+        $SelfCheckArgs += '--skip-ram-check'
+    }
+    & (Join-Path $PackageDir 'pride-runner.exe') @SelfCheckArgs
     if ($LASTEXITCODE -ne 0) { throw "Staged bundle failed self-check" }
 
     # Re-verify staging root itself (and ancestors) as well as every descendant item.
@@ -271,7 +516,7 @@ try {
     $Commit = (git rev-parse HEAD 2>$null)
     $Root = (Resolve-Path -LiteralPath $StageDir).Path
     $RootWithSep = $Root.TrimEnd('\', '/') + [IO.Path]::DirectorySeparatorChar
-    $PackageDirResolved = (Resolve-Path -LiteralPath $PackageDir).Path
+    $VcTargetDirsResolved = @($VcTargetDirs | ForEach-Object { (Resolve-Path -LiteralPath $_).Path })
 
     $AllStagedItems = @(Get-ChildItem -LiteralPath $Root -Recurse -Force)
     foreach ($Item in $AllStagedItems) {
@@ -280,7 +525,11 @@ try {
         }
     }
 
-    $SeenVcHashes = New-Object 'System.Collections.Generic.Dictionary[string,string]' ([StringComparer]::OrdinalIgnoreCase)
+    $SeenVcByDir = @{}
+    foreach ($ResolvedTarget in $VcTargetDirsResolved) {
+        $SeenVcByDir[$ResolvedTarget] = New-Object 'System.Collections.Generic.Dictionary[string,string]' ([StringComparer]::OrdinalIgnoreCase)
+    }
+
     $Lines = @(
         "Neurodesk PRIDE bundle: $App"
         "Commit: $Commit"
@@ -292,7 +541,7 @@ try {
         Sort-Object FullName |
         ForEach-Object {
             $FileHash = (Get-FileHash -LiteralPath $_.FullName -Algorithm SHA256).Hash.ToUpperInvariant()
-            if ($VcRuntimeDirFull -and [String]::Equals($_.DirectoryName, $PackageDirResolved, [StringComparison]::Ordinal)) {
+            if ($VcRuntimeDirFull -and -not $UseVsRedistAuto -and $SeenVcByDir.ContainsKey($_.DirectoryName)) {
                 if ($PinnedVcHashes.ContainsKey($_.Name)) {
                     if ([String]::Equals($_.Name, $VcNoticeName, [StringComparison]::OrdinalIgnoreCase) -and $_.Length -eq 0) {
                         throw "Staged VC++ redistributable notice file became empty before publication"
@@ -300,25 +549,26 @@ try {
                     if ($FileHash -ne $PinnedVcHashes[$_.Name]) {
                         throw "Staged VC++ runtime file $($_.Name) changed after verification"
                     }
-                    $SeenVcHashes[$_.Name] = $FileHash
+                    $SeenVcByDir[$_.DirectoryName][$_.Name] = $FileHash
                 }
             }
             '{0}  {1}' -f $FileHash, $_.FullName.Substring($RootWithSep.Length)
         }
 
-    if ($VcRuntimeDirFull) {
-        foreach ($Name in $ExpectedVcFiles) {
-            if (-not $SeenVcHashes.ContainsKey($Name)) {
-                throw "Pinned VC++ runtime file '$Name' is missing from staged bundle before publication"
+    if ($VcRuntimeDirFull -and -not $UseVsRedistAuto) {
+        foreach ($ResolvedTarget in $VcTargetDirsResolved) {
+            foreach ($Name in $ExpectedVcFiles) {
+                if (-not $SeenVcByDir[$ResolvedTarget].ContainsKey($Name)) {
+                    throw "Pinned VC++ runtime file '$Name' is missing from '$ResolvedTarget' before publication"
+                }
             }
         }
     }
 
     Set-Content -LiteralPath (Join-Path $StageDir 'BUNDLE-MANIFEST.txt') -Value $Lines -Encoding UTF8
 
-    # Publish with atomic no-replace renames (renameat2 RENAME_NOREPLACE on Linux; MoveFileW on
-    # Windows) so an existing destination—even a concurrently created empty directory—is never
-    # silently replaced or nested, and any failed rollback still reports the preserved backup path.
+    # Publish with atomic no-replace renames so an existing destination is never silently replaced
+    # or nested, and any failed rollback still reports the preserved backup path.
     Assert-NoReparsePointInPath $OutDirFull 'output directory'
     $BackedUp = $false
     if ($Force -and (Test-Path -LiteralPath $OutDirFull)) {
@@ -354,6 +604,9 @@ finally {
     if (Test-Path -LiteralPath $StageDir) {
         Remove-Item -LiteralPath $StageDir -Recurse -Force
     }
+    if (Test-Path -LiteralPath $ExtractTmp) {
+        Remove-Item -LiteralPath $ExtractTmp -Recurse -Force
+    }
 }
 
 if ($ZipFull) {
@@ -366,8 +619,6 @@ if ($ZipFull) {
     $ZipBackup = Join-Path $ZipParent ('.zip-backup-' + [Guid]::NewGuid().ToString('N') + '.zip')
 
     try {
-        # Use ZipFile::CreateFromDirectory directly on literal paths (never Compress-Archive, which
-        # expands wildcards in -DestinationPath).
         [System.IO.Compression.ZipFile]::CreateFromDirectory(
             $OutDirFull,
             $ZipStage,

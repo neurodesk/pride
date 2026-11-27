@@ -7,10 +7,12 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{bail, Context, Result};
 use pride_core::process::run_captured;
-use pride_core::publish::publish_derived_dicoms;
+use pride_core::publish::publish_derived_dicoms_with_validator;
 use pride_dicom::catalog::MrStorageKind;
 use pride_dicom::grid::NiftiVolume;
-use pride_dicom::writer::{write_derived_classic_series, DerivedOutputMode};
+use pride_dicom::writer::{
+    validate_derived_classic_mr_files, write_derived_classic_series, DerivedOutputMode,
+};
 
 use super::{resolve_bundled_asset, EngineContext};
 
@@ -127,8 +129,20 @@ pub fn run(ctx: &EngineContext<'_>) -> Result<Vec<PathBuf>> {
         )
     })?;
 
-    let published = publish_derived_dicoms(&ctx.workspace.derived_dir, &ctx.workspace.output_dir)
-        .context("publishing SynthSeg derived DICOM series to PRIDE output")?;
+    let expected_study_uid = frames
+        .first()
+        .map(|f| f.study_instance_uid.clone())
+        .ok_or_else(|| anyhow::anyhow!("SynthSeg input series has no frames"))?;
+
+    let published = publish_derived_dicoms_with_validator(
+        &ctx.workspace.derived_dir,
+        &ctx.workspace.output_dir,
+        |staged| {
+            validate_derived_classic_mr_files(staged, &expected_study_uid)
+                .map_err(|err| err.to_string())
+        },
+    )
+    .context("publishing SynthSeg derived DICOM series to PRIDE output")?;
     println!(
         "Published {} SynthSeg derived DICOM image(s) (mode={mode_opt}) to {}; originals retained in {}",
         published.len(),

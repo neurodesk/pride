@@ -11,6 +11,117 @@ use serde::Serialize;
 
 use crate::{QibaError, Result};
 
+/// DOSMA / OpenMSK native upstream patellar cartilage label code.
+pub const DOSMA_PATELLAR_CARTILAGE: u16 = 1;
+/// DOSMA / OpenMSK native upstream femoral cartilage label code.
+pub const DOSMA_FEMORAL_CARTILAGE: u16 = 2;
+/// DOSMA / OpenMSK native upstream medial tibial cartilage label code.
+pub const DOSMA_MEDIAL_TIBIAL_CARTILAGE: u16 = 3;
+/// DOSMA / OpenMSK native upstream lateral tibial cartilage label code.
+pub const DOSMA_LATERAL_TIBIAL_CARTILAGE: u16 = 4;
+
+/// Anatomical knee laterality required to orient medial vs lateral in DICOM LPS coordinates
+/// (`+X` = patient Left, `-X` = patient Right).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum KneeLaterality {
+    /// Left knee: medial side is toward `-X` (smaller LPS X), lateral side is toward `+X`.
+    Left,
+    /// Right knee: medial side is toward `+X` (larger LPS X), lateral side is toward `-X`.
+    Right,
+}
+
+impl KneeLaterality {
+    /// Return `true` when medial cartilage has LARGER DICOM LPS `X` than lateral cartilage.
+    ///
+    /// In DICOM LPS (`+X` = Left), the body midline sits at smaller `X` for the left knee and at
+    /// larger `X` for the right knee.
+    pub fn medial_is_greater_x(self) -> bool {
+        matches!(self, Self::Right)
+    }
+
+    /// Resolve knee laterality from an explicit CLI/manifest option (`"left"`, `"right"`, `"auto"`),
+    /// DICOM `ImageLaterality`/`Laterality` (`"L"`/`"R"`), and optional series description/protocol
+    /// tokens. Returns an error when laterality is missing OR when explicit option and DICOM
+    /// metadata contradict each other.
+    ///
+    /// # Errors
+    /// Returns [`QibaError::Laterality`] if laterality is missing or conflicting.
+    pub fn resolve(
+        explicit_option: &str,
+        dicom_laterality: Option<&str>,
+        description_hint: Option<&str>,
+    ) -> Result<Self> {
+        let explicit = match explicit_option {
+            "left" => Some(Self::Left),
+            "right" => Some(Self::Right),
+            "auto" => None,
+            other => {
+                return Err(QibaError::Laterality {
+                    reason: format!("unsupported laterality option '{other}'"),
+                });
+            }
+        };
+
+        let dicom_side =
+            dicom_laterality.and_then(|raw| match raw.trim().to_ascii_uppercase().as_str() {
+                "L" | "LEFT" => Some(Self::Left),
+                "R" | "RIGHT" => Some(Self::Right),
+                _ => None,
+            });
+
+        if let (Some(exp), Some(dcm)) = (explicit, dicom_side) {
+            if exp != dcm {
+                return Err(QibaError::Laterality {
+                    reason: format!(
+                        "explicit laterality option '{explicit_option}' contradicts DICOM \
+                         ImageLaterality/Laterality ({dcm:?}); refusing to override conflicting \
+                         knee side"
+                    ),
+                });
+            }
+            return Ok(exp);
+        }
+        if let Some(exp) = explicit {
+            return Ok(exp);
+        }
+        if let Some(dcm) = dicom_side {
+            return Ok(dcm);
+        }
+
+        if let Some(desc) = description_hint {
+            let tokens: Vec<String> = desc
+                .split(|c: char| !c.is_ascii_alphanumeric())
+                .filter(|t| !t.is_empty())
+                .map(|t| t.to_ascii_lowercase())
+                .collect();
+            let has_left = tokens.iter().any(|t| t == "left" || t == "lt" || t == "l");
+            let has_right = tokens.iter().any(|t| t == "right" || t == "rt" || t == "r");
+            if has_left && !has_right {
+                return Ok(Self::Left);
+            }
+            if has_right && !has_left {
+                return Ok(Self::Right);
+            }
+            if has_left && has_right {
+                return Err(QibaError::Laterality {
+                    reason:
+                        "series description mentions both left and right knee; refusing to guess"
+                            .to_string(),
+                });
+            }
+        }
+
+        Err(QibaError::Laterality {
+            reason: "cannot determine knee laterality (left vs right) from DICOM \
+                     ImageLaterality/Laterality or SeriesDescription; refusing to guess \
+                     medial/lateral orientation (pass laterality=left or laterality=right \
+                     explicitly)"
+                .to_string(),
+        })
+    }
+}
+
 /// Mapping from positive integer segmentation label codes to human-readable compartment names.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
 pub struct LabelSchema {
@@ -27,6 +138,26 @@ impl LabelSchema {
         Self {
             schema_name: "generic".to_string(),
             names: BTreeMap::new(),
+        }
+    }
+
+    /// Verified DOSMA `goyal_sagittal` 4-class knee cartilage schema (after laterality-aware
+    /// medial/lateral tibial splitting).
+    pub fn dosma_knee() -> Self {
+        let mut names = BTreeMap::new();
+        names.insert(DOSMA_PATELLAR_CARTILAGE, "Patellar Cartilage".to_string());
+        names.insert(DOSMA_FEMORAL_CARTILAGE, "Femoral Cartilage".to_string());
+        names.insert(
+            DOSMA_MEDIAL_TIBIAL_CARTILAGE,
+            "Medial Tibial Cartilage".to_string(),
+        );
+        names.insert(
+            DOSMA_LATERAL_TIBIAL_CARTILAGE,
+            "Lateral Tibial Cartilage".to_string(),
+        );
+        Self {
+            schema_name: "dosma_goyal_sagittal".to_string(),
+            names,
         }
     }
 

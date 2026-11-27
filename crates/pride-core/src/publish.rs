@@ -48,6 +48,23 @@ pub fn is_valid_derived_filename(name: &str) -> bool {
 /// Returns [`PrideError::DirectoryNotClean`], [`PrideError::NoDerivedDicoms`],
 /// [`PrideError::SymlinkRefused`], [`PrideError::PublishSizeMismatch`], or [`PrideError::Io`].
 pub fn publish_derived_dicoms(derived_dir: &Path, output_dir: &Path) -> Result<Vec<PathBuf>> {
+    publish_derived_dicoms_with_validator(derived_dir, output_dir, |_| Ok(()))
+}
+
+/// Stage and publish all derived DICOM files (`S<nn>_IM_<nnnn>.dcm`) from `derived_dir` into an
+/// empty `output_dir`, invoking `validate_staged` on the exact private staged copies **after**
+/// copying/flushing and **immediately before** atomic exposure into `output_dir`.
+///
+/// # Errors
+/// Returns [`PrideError`] if validation, staging, or atomic exposure fails.
+pub fn publish_derived_dicoms_with_validator<F>(
+    derived_dir: &Path,
+    output_dir: &Path,
+    validate_staged: F,
+) -> Result<Vec<PathBuf>>
+where
+    F: FnOnce(&[PathBuf]) -> std::result::Result<(), String>,
+{
     reject_if_symlink(derived_dir)?;
     reject_if_symlink(output_dir)?;
     ensure_empty_dir(output_dir)?;
@@ -91,10 +108,17 @@ pub fn publish_derived_dicoms(derived_dir: &Path, output_dir: &Path) -> Result<V
         });
     }
 
-    publish_verified_list(&sources, output_dir)
+    publish_verified_list_with_validator(&sources, output_dir, validate_staged)
 }
 
-fn publish_verified_list(sources: &[PathBuf], output_dir: &Path) -> Result<Vec<PathBuf>> {
+fn publish_verified_list_with_validator<F>(
+    sources: &[PathBuf],
+    output_dir: &Path,
+    validate_staged: F,
+) -> Result<Vec<PathBuf>>
+where
+    F: FnOnce(&[PathBuf]) -> std::result::Result<(), String>,
+{
     let staging_parent = output_dir.parent().unwrap_or(output_dir);
     let nonce = STAGING_NONCE.fetch_add(1, Ordering::Relaxed);
     let staging_dir = staging_parent.join(format!(
@@ -118,6 +142,11 @@ fn publish_verified_list(sources: &[PathBuf], output_dir: &Path) -> Result<Vec<P
             copy_exclusive_verified(source, &staged_path)?;
             staged_files.push((staged_path, file_name.to_os_string()));
         }
+
+        // Phase 1b: validate the exact private staged copies BEFORE exposing any file.
+        let staged_paths: Vec<PathBuf> = staged_files.iter().map(|(p, _)| p.clone()).collect();
+        validate_staged(&staged_paths)
+            .map_err(|detail| PrideError::PublishValidationFailed { detail })?;
 
         // Phase 2: atomically expose completed files into output_dir, tracking only files created
         // by THIS call so rollback never deletes another writer's pre-existing file.
@@ -283,7 +312,7 @@ mod tests {
         let other_writers_file = output.join(derived_filename(2, 1));
         fs::write(&other_writers_file, b"do-not-delete").unwrap();
 
-        let err = publish_verified_list(&[f1, f2], &output).unwrap_err();
+        let err = publish_verified_list_with_validator(&[f1, f2], &output, |_| Ok(())).unwrap_err();
         assert!(matches!(err, PrideError::DirectoryNotClean { .. }));
         // S01 created by this call was rolled back, while the other writer's S02 remains untouched.
         assert!(!output.join(derived_filename(1, 1)).exists());

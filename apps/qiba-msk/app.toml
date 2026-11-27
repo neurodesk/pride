@@ -38,9 +38,9 @@ min_contrasts = 3
 timing_source = "echo_time"
 
 [self_check]
-# Verifies bundled qiba-seg CLI + ONNX runtime load before touching PrideImportExport_win_cs.exe.
-command = "qiba-seg/qiba-seg.exe"
-args = ["--self-check"]
+# Pure-Rust CPU ONNX inference via tract-onnx (no external segmenter executable or VC++ DLLs);
+# `pride-runner self-check` automatically verifies SHA-256 and runs a 1-slice ONNX smoke forward
+# pass on `dosma-goyal-sagittal-onnx` before touching PrideImportExport_win_cs.exe.
 min_free_ram_mib = 4096
 
 [[options]]
@@ -56,6 +56,13 @@ default = "for-identity"
 allowed_values = ["for-identity"]
 expose_in_xml = true
 description = "DESS-to-MAPSS alignment mode (QIBA MSK §3.7 aligns to first T1rho volume)"
+
+[[options]]
+name = "laterality"
+default = "auto"
+allowed_values = ["auto", "left", "right"]
+expose_in_xml = false
+description = "Knee laterality (auto reads DICOM ImageLaterality/Laterality or SeriesDescription; left/right overrides when absent)"
 
 [[outputs]]
 id = "cartilage_labels"
@@ -81,14 +88,9 @@ id = "qc_report"
 series_description = "QIBA MSK QC Report"
 encoding = "burned-in-report"
 
-# Release gate: pin file_sha256, archive_sha256, and source_url for both qiba-seg-cli and the
-# exported ONNX weights (plus DOSMA Python parity fixture and GPL-3.0 licensing sign-off) before
-# deploying an offline Windows bundle (`pride-runner self-check` rejects unpinned assets).
-[[assets]]
-id = "qiba-seg-cli"
-relative_path = "qiba-seg/qiba-seg.exe"
-license = "Apache-2.0 (portable CPU ONNX segmenter CLI; pin file_sha256/archive_sha256/source_url at bundle release)"
-
+# Release gate: pin file_sha256, archive_sha256, and source_url for the exported ONNX weights
+# (plus DOSMA Python parity fixture and GPL-3.0 licensing sign-off) before deploying an offline
+# Windows bundle (`pride-runner self-check` rejects unpinned assets).
 [[assets]]
 id = "dosma-goyal-sagittal-onnx"
 relative_path = "models/goyal_sagittal.onnx"

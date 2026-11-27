@@ -156,6 +156,101 @@ impl JobWorkspace {
             derived_dir,
         })
     }
+
+    /// Prepare an isolated workspace for offline `pride-runner replay` (using an existing exported
+    /// DICOM directory without invoking `PrideImportExport_win_cs.exe`).
+    ///
+    /// Preserves the same safety discipline as [`Self::prepare`]: refuses symbolic links, refuses
+    /// overlapping input/work/output/bundle paths, refuses pre-existing `work_dir`, and refuses
+    /// non-empty `output_dir`.
+    ///
+    /// # Errors
+    /// Returns [`PrideError::DirectoryNotClean`], [`PrideError::SymlinkRefused`], or [`PrideError::Io`].
+    pub fn prepare_replay(
+        input_dir: &Path,
+        work_dir: &Path,
+        output_dir: &Path,
+        bundle_dir: &Path,
+    ) -> Result<Self> {
+        for path in [input_dir, work_dir, output_dir, bundle_dir] {
+            reject_if_symlink(path)?;
+        }
+        let canon_input = canonicalize_dir(input_dir, "replay input directory")?;
+        let canon_bundle = canonicalize_dir(bundle_dir, "replay bundle directory")?;
+        if !canon_input.is_dir() {
+            return Err(PrideError::Io {
+                action: "validating replay input directory",
+                path: input_dir.to_path_buf(),
+                source: std::io::Error::new(
+                    ErrorKind::NotFound,
+                    "replay input path is not a directory",
+                ),
+            });
+        }
+        let norm_work = normalize_candidate_path(work_dir)?;
+        let norm_output = normalize_candidate_path(output_dir)?;
+        if paths_overlap(&canon_input, &norm_output)
+            || paths_overlap(&canon_input, &norm_work)
+            || paths_overlap(&norm_output, &norm_work)
+            || paths_overlap(&canon_bundle, &norm_work)
+            || paths_overlap(&canon_bundle, &norm_output)
+        {
+            return Err(PrideError::DirectoryNotClean {
+                kind: "overlapping replay input/work/output/bundle path",
+                path: work_dir.to_path_buf(),
+            });
+        }
+        if output_dir.exists() {
+            ensure_empty_dir(output_dir)?;
+        } else {
+            fs::create_dir_all(output_dir).map_err(|source| PrideError::Io {
+                action: "creating replay output directory",
+                path: output_dir.to_path_buf(),
+                source,
+            })?;
+        }
+        let canon_output = canonicalize_dir(output_dir, "replay output directory")?;
+        ensure_empty_dir(&canon_output)?;
+
+        if let Some(work_parent) = work_dir.parent().filter(|p| !p.as_os_str().is_empty()) {
+            reject_if_symlink(work_parent)?;
+            fs::create_dir_all(work_parent).map_err(|source| PrideError::Io {
+                action: "creating replay work parent directory",
+                path: work_parent.to_path_buf(),
+                source,
+            })?;
+        }
+        match fs::create_dir(work_dir) {
+            Ok(()) => {}
+            Err(err) if err.kind() == ErrorKind::AlreadyExists => {
+                return Err(PrideError::DirectoryNotClean {
+                    kind: "work directory",
+                    path: work_dir.to_path_buf(),
+                });
+            }
+            Err(source) => {
+                return Err(PrideError::Io {
+                    action: "reserving replay work directory",
+                    path: work_dir.to_path_buf(),
+                    source,
+                });
+            }
+        }
+        let canon_work = canonicalize_dir(work_dir, "replay work directory")?;
+        let derived_dir = canon_work.join("derived-dicom");
+        fs::create_dir(&derived_dir).map_err(|source| PrideError::Io {
+            action: "creating replay derived staging directory",
+            path: derived_dir.clone(),
+            source,
+        })?;
+
+        Ok(Self {
+            input_dir: canon_input,
+            output_dir: canon_output,
+            work_dir: canon_work,
+            derived_dir,
+        })
+    }
 }
 
 fn canonicalize_dir(path: &Path, action: &'static str) -> Result<PathBuf> {
@@ -165,6 +260,53 @@ fn canonicalize_dir(path: &Path, action: &'static str) -> Result<PathBuf> {
         path: path.to_path_buf(),
         source,
     })
+}
+
+fn normalize_candidate_path(path: &Path) -> Result<PathBuf> {
+    if path.exists() {
+        return canonicalize_dir(path, "canonicalizing replay directory");
+    }
+    let abs = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .map_err(|source| PrideError::Io {
+                action: "reading current directory",
+                path: path.to_path_buf(),
+                source,
+            })?
+            .join(path)
+    };
+    let mut existing = abs.clone();
+    let mut tail = Vec::new();
+    while !existing.exists() {
+        let Some(name) = existing.file_name() else {
+            break;
+        };
+        tail.push(name.to_os_string());
+        let Some(parent) = existing.parent() else {
+            break;
+        };
+        existing = parent.to_path_buf();
+    }
+    let mut resolved = if existing.exists() {
+        fs::canonicalize(&existing).map_err(|source| PrideError::Io {
+            action: "canonicalizing replay ancestor directory",
+            path: existing,
+            source,
+        })?
+    } else {
+        existing
+    };
+    for part in tail.into_iter().rev() {
+        resolved.push(part);
+    }
+    Ok(resolved)
+}
+
+/// Return `true` when two canonical/normalized paths are equal or one is an ancestor of the other.
+pub fn paths_overlap(a: &Path, b: &Path) -> bool {
+    a == b || a.starts_with(b) || b.starts_with(a)
 }
 
 /// Refuse `path` if it exists and is a symbolic link.
@@ -334,5 +476,29 @@ mod tests {
         assert_eq!(found, temp.path().join("DICOM_1234"));
         fs::create_dir_all(temp.path().join("DICOM_5678")).unwrap();
         assert!(discover_export_dir(temp.path()).is_err());
+    }
+
+    #[test]
+    fn prepare_replay_rejects_overlapping_or_dirty_directories_and_creates_clean_workspace() {
+        let temp = tempfile::tempdir().unwrap();
+        let input = temp.path().join("dicom_in");
+        let bundle = temp.path().join("bundle");
+        let output = temp.path().join("dicom_out");
+        let work = temp.path().join("work_dir");
+        fs::create_dir_all(&input).unwrap();
+        fs::create_dir_all(&bundle).unwrap();
+
+        // Overlapping output inside input must be rejected.
+        assert!(JobWorkspace::prepare_replay(&input, &work, &input.join("out"), &bundle).is_err());
+        // Overlapping work inside bundle must be rejected.
+        assert!(
+            JobWorkspace::prepare_replay(&input, &bundle.join("work"), &output, &bundle).is_err()
+        );
+        // Clean disjoint directories succeed.
+        let ws = JobWorkspace::prepare_replay(&input, &work, &output, &bundle).unwrap();
+        assert!(ws.derived_dir.is_dir());
+        assert!(ws.output_dir.is_dir());
+        // Re-running against an existing work directory must fail closed.
+        assert!(JobWorkspace::prepare_replay(&input, &work, &output, &bundle).is_err());
     }
 }
