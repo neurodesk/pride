@@ -12,8 +12,8 @@ use std::path::{Path, PathBuf};
 use dicom::core::{DataElement, PrimitiveValue, Tag, VR};
 use dicom::dictionary_std::{tags, uids};
 use dicom::object::{open_file, FileMetaTableBuilder, InMemDicomObject};
-use pride_dicom::encode::format_ds;
-use pride_dicom::grid::{cross, dot, norm};
+use pride_dicom::encode::{format_ds, QuantitativeRescale};
+use pride_dicom::grid::{cross, dot, norm, NiftiVolume};
 use pride_dicom::CLASSIC_MR_IMAGE_STORAGE;
 
 fn read_trimmed_str(object: &InMemDicomObject, tag: Tag) -> Option<String> {
@@ -554,6 +554,247 @@ fn verify_geometry_match(
     Ok((centroid_dist, landmark_dist))
 }
 
+fn generate_from_nifti(
+    nifti_path: &Path,
+    output_dir: &Path,
+    series_description: &str,
+    study_uid: &str,
+    series_uid: &str,
+    frame_uid: &str,
+) -> Result<(), Box<dyn Error>> {
+    let vol = NiftiVolume::read(nifti_path)?;
+    let (nx, ny, nz) = vol.shape();
+    let rows_u16 = u16::try_from(ny).map_err(|_| "rows exceed u16::MAX")?;
+    let cols_u16 = u16::try_from(nx).map_err(|_| "columns exceed u16::MAX")?;
+    let aff = vol.affine_ras_mm();
+
+    // Convert RAS NIfTI voxel-to-world affine into DICOM LPS basis vectors (L=-R, P=-A, S=+S).
+    let col_step_lps = [-aff[0][0], -aff[1][0], aff[2][0]];
+    let row_step_lps = [-aff[0][1], -aff[1][1], aff[2][1]];
+    let slice_step_lps = [-aff[0][2], -aff[1][2], aff[2][2]];
+    let origin_lps = [-aff[0][3], -aff[1][3], aff[2][3]];
+
+    let col_spacing = norm(col_step_lps);
+    let row_spacing = norm(row_step_lps);
+    let slice_spacing = norm(slice_step_lps);
+    if !col_spacing.is_finite()
+        || !row_spacing.is_finite()
+        || !slice_spacing.is_finite()
+        || col_spacing <= 0.0
+        || row_spacing <= 0.0
+        || slice_spacing <= 0.0
+    {
+        return Err("NIfTI affine has degenerate voxel spacing".into());
+    }
+    let row_dir = [
+        col_step_lps[0] / col_spacing,
+        col_step_lps[1] / col_spacing,
+        col_step_lps[2] / col_spacing,
+    ];
+    let col_dir = [
+        row_step_lps[0] / row_spacing,
+        row_step_lps[1] / row_spacing,
+        row_step_lps[2] / row_spacing,
+    ];
+    if dot(row_dir, col_dir).abs() > 1e-3 {
+        return Err("NIfTI in-plane axes are not orthogonal for Classic MR export".into());
+    }
+    let slice_normal = cross(row_dir, col_dir);
+    let slice_step_unit = [
+        slice_step_lps[0] / slice_spacing,
+        slice_step_lps[1] / slice_spacing,
+        slice_step_lps[2] / slice_spacing,
+    ];
+    let normal_alignment = dot(slice_step_unit, slice_normal);
+    if normal_alignment.abs() < 0.999 {
+        return Err("NIfTI slice axis is sheared relative to the in-plane normal".into());
+    }
+
+    let mut all_voxels = Vec::with_capacity(nx * ny * nz);
+    let mut min_v = f64::INFINITY;
+    let mut max_v = f64::NEG_INFINITY;
+    for k in 0..nz {
+        for r in 0..ny {
+            for c in 0..nx {
+                let raw = vol.voxel(c, r, k);
+                if !raw.is_finite() {
+                    return Err(format!(
+                        "NIfTI contains non-finite voxel value ({raw}) at ({c}, {r}, {k})"
+                    )
+                    .into());
+                }
+                let v = f64::from(raw);
+                min_v = min_v.min(v);
+                max_v = max_v.max(v);
+                all_voxels.push(raw);
+            }
+        }
+    }
+    let scale = QuantitativeRescale::dynamic_from_finite(all_voxels)?;
+    let wc = (min_v + max_v) * 0.5;
+    let ww = (max_v - min_v).max(scale.slope);
+
+    fs::create_dir_all(output_dir)?;
+
+    let iop_str = [
+        row_dir[0], row_dir[1], row_dir[2], col_dir[0], col_dir[1], col_dir[2],
+    ]
+    .iter()
+    .map(|v| format_ds(*v))
+    .collect::<Vec<_>>()
+    .join("\\");
+    let pixel_spacing_str = format!("{}\\{}", format_ds(row_spacing), format_ds(col_spacing));
+    let slice_thickness_str = format_ds(slice_spacing);
+    let slope_str = format_ds(scale.slope);
+    let intercept_str = format_ds(scale.intercept);
+    let wc_str = format_ds(wc);
+    let ww_str = format_ds(ww);
+
+    let slice_indices: Vec<usize> = if normal_alignment < 0.0 {
+        (0..nz).rev().collect()
+    } else {
+        (0..nz).collect()
+    };
+
+    for (out_idx, &k) in slice_indices.iter().enumerate() {
+        let mut pixels = Vec::with_capacity(nx * ny);
+        for r in 0..ny {
+            for c in 0..nx {
+                let sv = scale.encode(Some(vol.voxel(c, r, k)))?;
+                pixels.push(sv);
+            }
+        }
+        let ipp = [
+            origin_lps[0] + (k as f64) * slice_step_lps[0],
+            origin_lps[1] + (k as f64) * slice_step_lps[1],
+            origin_lps[2] + (k as f64) * slice_step_lps[2],
+        ];
+        let slice_loc = dot(ipp, slice_normal);
+        let sop_uid = format!("{series_uid}.{}", out_idx + 1);
+        let mut obj = InMemDicomObject::new_empty();
+        put_str(
+            &mut obj,
+            tags::SOP_CLASS_UID,
+            VR::UI,
+            CLASSIC_MR_IMAGE_STORAGE,
+        );
+        put_str(&mut obj, tags::SOP_INSTANCE_UID, VR::UI, &sop_uid);
+        put_str(&mut obj, tags::STUDY_INSTANCE_UID, VR::UI, study_uid);
+        put_str(&mut obj, tags::SERIES_INSTANCE_UID, VR::UI, series_uid);
+        put_str(&mut obj, tags::FRAME_OF_REFERENCE_UID, VR::UI, frame_uid);
+        put_str(&mut obj, tags::POSITION_REFERENCE_INDICATOR, VR::LO, "");
+        put_str(&mut obj, tags::MANUFACTURER, VR::LO, "");
+        put_str(&mut obj, tags::MODALITY, VR::CS, "MR");
+        put_str(&mut obj, tags::PATIENT_ID, VR::LO, "REF_MR_01");
+        put_str(&mut obj, tags::PATIENT_NAME, VR::PN, "REFERENCE^MRI");
+        put_str(&mut obj, tags::PATIENT_BIRTH_DATE, VR::DA, "");
+        put_str(&mut obj, tags::PATIENT_SEX, VR::CS, "O");
+        put_str(&mut obj, tags::PATIENT_POSITION, VR::CS, "HFS");
+        put_str(&mut obj, tags::STUDY_DATE, VR::DA, "20260101");
+        put_str(&mut obj, tags::STUDY_TIME, VR::TM, "120000");
+        put_str(&mut obj, tags::STUDY_ID, VR::SH, "REFMR01");
+        put_str(&mut obj, tags::ACCESSION_NUMBER, VR::SH, "");
+        put_str(&mut obj, tags::REFERRING_PHYSICIAN_NAME, VR::PN, "");
+        put_str(
+            &mut obj,
+            tags::IMAGE_TYPE,
+            VR::CS,
+            "ORIGINAL\\PRIMARY\\M_FFE\\M\\FFE",
+        );
+        put_str(&mut obj, tags::SCANNING_SEQUENCE, VR::CS, "GR");
+        put_str(&mut obj, tags::SEQUENCE_VARIANT, VR::CS, "SP");
+        put_str(&mut obj, tags::SCAN_OPTIONS, VR::CS, "");
+        put_str(&mut obj, tags::MR_ACQUISITION_TYPE, VR::CS, "3D");
+        put_str(&mut obj, tags::REPETITION_TIME, VR::DS, "8.0");
+        put_str(&mut obj, tags::ECHO_TIME, VR::DS, "3.7");
+        put_str(&mut obj, tags::ECHO_TRAIN_LENGTH, VR::IS, "1");
+        put_str(
+            &mut obj,
+            tags::SERIES_DESCRIPTION,
+            VR::LO,
+            series_description,
+        );
+        put_str(&mut obj, tags::PROTOCOL_NAME, VR::LO, series_description);
+        put_str(&mut obj, tags::SERIES_NUMBER, VR::IS, "1");
+        put_str(
+            &mut obj,
+            tags::INSTANCE_NUMBER,
+            VR::IS,
+            (out_idx + 1).to_string(),
+        );
+        put_str(
+            &mut obj,
+            tags::IMAGE_POSITION_PATIENT,
+            VR::DS,
+            format!(
+                "{}\\{}\\{}",
+                format_ds(ipp[0]),
+                format_ds(ipp[1]),
+                format_ds(ipp[2])
+            ),
+        );
+        put_str(&mut obj, tags::IMAGE_ORIENTATION_PATIENT, VR::DS, &iop_str);
+        put_str(&mut obj, tags::SLICE_LOCATION, VR::DS, format_ds(slice_loc));
+        put_str(&mut obj, tags::PIXEL_SPACING, VR::DS, &pixel_spacing_str);
+        put_str(
+            &mut obj,
+            tags::SLICE_THICKNESS,
+            VR::DS,
+            &slice_thickness_str,
+        );
+        put_str(
+            &mut obj,
+            tags::SPACING_BETWEEN_SLICES,
+            VR::DS,
+            &slice_thickness_str,
+        );
+        put_u16(&mut obj, tags::ROWS, rows_u16);
+        put_u16(&mut obj, tags::COLUMNS, cols_u16);
+        put_u16(&mut obj, tags::SAMPLES_PER_PIXEL, 1);
+        put_u16(&mut obj, tags::BITS_ALLOCATED, 16);
+        put_u16(&mut obj, tags::BITS_STORED, 16);
+        put_u16(&mut obj, tags::HIGH_BIT, 15);
+        put_u16(&mut obj, tags::PIXEL_REPRESENTATION, 0);
+        put_str(
+            &mut obj,
+            tags::PHOTOMETRIC_INTERPRETATION,
+            VR::CS,
+            "MONOCHROME2",
+        );
+        put_str(&mut obj, tags::RESCALE_SLOPE, VR::DS, &slope_str);
+        put_str(&mut obj, tags::RESCALE_INTERCEPT, VR::DS, &intercept_str);
+        put_str(&mut obj, tags::RESCALE_TYPE, VR::LO, "US");
+        put_u16(&mut obj, tags::PIXEL_PADDING_VALUE, 0);
+        put_str(&mut obj, tags::WINDOW_CENTER, VR::DS, &wc_str);
+        put_str(&mut obj, tags::WINDOW_WIDTH, VR::DS, &ww_str);
+        put_str(&mut obj, tags::VOILUT_FUNCTION, VR::CS, "LINEAR_EXACT");
+        obj.put_element(DataElement::new(
+            tags::PIXEL_DATA,
+            VR::OW,
+            PrimitiveValue::U16(pixels.into()),
+        ));
+
+        let out_path = output_dir.join(format!("IM_{:04}.dcm", out_idx + 1));
+        obj.with_meta(
+            FileMetaTableBuilder::new()
+                .transfer_syntax(uids::EXPLICIT_VR_LITTLE_ENDIAN)
+                .media_storage_sop_class_uid(CLASSIC_MR_IMAGE_STORAGE)
+                .media_storage_sop_instance_uid(&sop_uid),
+        )?
+        .write_to_file(&out_path)?;
+    }
+
+    let summary = serde_json::json!({
+        "source_nifti": nifti_path,
+        "output_dir": output_dir,
+        "dims": [nx, ny, nz],
+        "spacing_mm": [col_spacing, row_spacing, slice_spacing],
+        "slices": nz,
+    });
+    println!("{}", serde_json::to_string_pretty(&summary)?);
+    Ok(())
+}
+
 fn main() -> Result<(), Box<dyn Error>> {
     let args: Vec<String> = env::args().skip(1).collect();
     if args.first().map(String::as_str) == Some("--verify-centroid") {
@@ -572,6 +813,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         return Ok(());
     }
 
+    let mut from_nifti: Option<PathBuf> = None;
     let mut output_dir: Option<PathBuf> = None;
     let mut series_description = "T1W_3D_PHANTOM".to_string();
     let mut study_uid = "2.25.1000000000000000000000000000000000001".to_string();
@@ -580,6 +822,7 @@ fn main() -> Result<(), Box<dyn Error>> {
     let mut dims = [32usize, 32, 32];
     let mut spacing_mm = [1.0_f64, 1.0, 1.0];
     let mut origin_lps_mm = [-16.0_f64, -16.0, -16.0];
+    let mut generator_flags_used = false;
 
     let mut i = 0usize;
     while i < args.len() {
@@ -588,14 +831,24 @@ fn main() -> Result<(), Box<dyn Error>> {
             .get(i + 1)
             .ok_or_else(|| format!("missing value for {flag}"))?;
         match flag {
+            "--from-nifti" => from_nifti = Some(PathBuf::from(next)),
             "--output-dir" => output_dir = Some(PathBuf::from(next)),
             "--series-description" => series_description = next.clone(),
             "--study-uid" => study_uid = next.clone(),
             "--series-uid" => series_uid = next.clone(),
             "--frame-uid" => frame_uid = next.clone(),
-            "--dims" => dims = parse_triple_usize(next)?,
-            "--spacing" => spacing_mm = parse_triple_f64(next, 'x')?,
-            "--origin" => origin_lps_mm = parse_triple_f64(next, ',')?,
+            "--dims" => {
+                dims = parse_triple_usize(next)?;
+                generator_flags_used = true;
+            }
+            "--spacing" => {
+                spacing_mm = parse_triple_f64(next, 'x')?;
+                generator_flags_used = true;
+            }
+            "--origin" => {
+                origin_lps_mm = parse_triple_f64(next, ',')?;
+                generator_flags_used = true;
+            }
             other => return Err(format!("unknown flag '{other}'").into()),
         }
         i += 2;
@@ -604,6 +857,21 @@ fn main() -> Result<(), Box<dyn Error>> {
     let Some(output_dir) = output_dir else {
         return Err("missing required --output-dir <DIR>".into());
     };
+    if let Some(nifti_path) = from_nifti {
+        if generator_flags_used {
+            return Err(
+                "--dims, --spacing, and --origin cannot be combined with --from-nifti".into(),
+            );
+        }
+        return generate_from_nifti(
+            &nifti_path,
+            &output_dir,
+            &series_description,
+            &study_uid,
+            &series_uid,
+            &frame_uid,
+        );
+    }
     let cfg = GenerateArgs {
         output_dir,
         series_description,
@@ -700,5 +968,131 @@ mod tests {
                 "expected {flip} flip to fail geometry verification, got {err}"
             );
         }
+    }
+
+    #[test]
+    fn from_nifti_writes_valid_classic_mr_series_preserving_lps_geometry() {
+        let dir = tempfile::tempdir().unwrap();
+        let nii_path = dir.path().join("ref.nii.gz");
+        let mut arr = ndarray::Array3::<f32>::zeros((4, 3, 2));
+        arr[[3, 2, 1]] = 800.0;
+        arr[[1, 0, 0]] = 200.0;
+        let affine_ras = [
+            [-3.0, 0.0, 0.0, 12.0],
+            [0.0, -3.0, 0.0, 9.0],
+            [0.0, 0.0, 4.0, -4.0],
+            [0.0, 0.0, 0.0, 1.0],
+        ];
+        NiftiVolume::write_f32(&nii_path, &arr, affine_ras).unwrap();
+
+        let out_dir = dir.path().join("dcm");
+        generate_from_nifti(
+            &nii_path,
+            &out_dir,
+            "ABDOMEN_MR",
+            "2.25.88881",
+            "2.25.88882",
+            "2.25.88883",
+        )
+        .unwrap();
+
+        let summary = pride_dicom::provenance::check_source_directory(&out_dir, false).unwrap();
+        assert_eq!(summary.classic_mr_count, 2);
+        assert_eq!(summary.enhanced_mr_count, 0);
+
+        let geom = measure_dicom_dir(&out_dir).unwrap();
+        // Voxel (3,2,1) in LPS = (-(12 - 9), -(9 - 6), -4 + 4) = (-3, -3, 0); weight 800 vs 200.
+        assert!((geom.landmark_lps_mm[0] - (-3.0)).abs() < 1e-3);
+        assert!((geom.landmark_lps_mm[1] - (-3.0)).abs() < 1e-3);
+        assert!(geom.landmark_lps_mm[2].abs() < 1e-3);
+    }
+
+    #[test]
+    fn from_nifti_handles_reversed_slices_tiny_signal_range_and_rejects_non_finite() {
+        let dir = tempfile::tempdir().unwrap();
+        let nii_path = dir.path().join("lpi_tiny.nii.gz");
+        let mut arr = ndarray::Array3::<f32>::zeros((3, 3, 3));
+        arr[[1, 1, 0]] = 7e-13_f32;
+        arr[[2, 2, 2]] = 3.5e-13_f32;
+        // Negative-determinant affine (LPI: +k runs toward -S, so normal_alignment < 0).
+        let affine_ras = [
+            [-2.0, 0.0, 0.0, 6.0],
+            [0.0, -2.0, 0.0, 6.0],
+            [0.0, 0.0, -5.0, 10.0],
+            [0.0, 0.0, 0.0, 1.0],
+        ];
+        NiftiVolume::write_f32(&nii_path, &arr, affine_ras).unwrap();
+
+        let out_dir = dir.path().join("dcm_lpi");
+        generate_from_nifti(
+            &nii_path,
+            &out_dir,
+            "LPI_TINY",
+            "2.25.99991",
+            "2.25.99992",
+            "2.25.99993",
+        )
+        .unwrap();
+
+        let mut prev_z = f64::NEG_INFINITY;
+        let mut max_sv = 0_u16;
+        let mut min_sv = u16::MAX;
+        for idx in 1..=3 {
+            let obj = open_file(out_dir.join(format!("IM_{idx:04}.dcm"))).unwrap();
+            assert!(obj.element(tags::MANUFACTURER).is_ok());
+            assert!(obj.element(tags::POSITION_REFERENCE_INDICATOR).is_ok());
+            assert_eq!(
+                read_trimmed_str(&obj, tags::VOILUT_FUNCTION).as_deref(),
+                Some("LINEAR_EXACT")
+            );
+            let ww: f64 = read_trimmed_str(&obj, tags::WINDOW_WIDTH)
+                .unwrap()
+                .parse()
+                .unwrap();
+            assert!(
+                ww.is_finite() && ww > 0.0,
+                "expected positive WindowWidth with LINEAR_EXACT, got {ww}"
+            );
+            assert_eq!(
+                obj.element(tags::INSTANCE_NUMBER)
+                    .unwrap()
+                    .to_str()
+                    .unwrap()
+                    .trim(),
+                idx.to_string()
+            );
+            let ipp = read_fixed_floats::<3>(&obj, tags::IMAGE_POSITION_PATIENT).unwrap();
+            assert!(
+                ipp[2] > prev_z,
+                "expected monotonic increasing IPP z along slice normal: {prev_z} -> {}",
+                ipp[2]
+            );
+            prev_z = ipp[2];
+            let bytes = obj.element(tags::PIXEL_DATA).unwrap().to_bytes().unwrap();
+            for &[lo, hi] in bytes.as_chunks::<2>().0 {
+                let sv = u16::from_le_bytes([lo, hi]);
+                min_sv = min_sv.min(sv);
+                max_sv = max_sv.max(sv);
+            }
+        }
+        assert!(
+            max_sv > min_sv + 1000,
+            "tiny 0..7e-13 signal range must retain full dynamic range, got min={min_sv} max={max_sv}"
+        );
+
+        // Non-finite voxel must be rejected cleanly.
+        let bad_nii = dir.path().join("nan.nii.gz");
+        arr[[0, 0, 0]] = f32::NAN;
+        NiftiVolume::write_f32(&bad_nii, &arr, affine_ras).unwrap();
+        let err = generate_from_nifti(
+            &bad_nii,
+            &dir.path().join("dcm_nan"),
+            "NAN_TEST",
+            "2.25.99994",
+            "2.25.99995",
+            "2.25.99996",
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("non-finite"), "got: {err}");
     }
 }

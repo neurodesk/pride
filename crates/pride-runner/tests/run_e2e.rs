@@ -293,6 +293,43 @@ fn run_e2e_preflights_before_workspace_strips_verbatim_path_writes_summary_and_g
         .unwrap();
     assert!(gc_dry.status.success());
     assert!(work_dir.is_dir(), "recent work_dir must not be pruned");
+
+    // 4. `validate-manifest --json` emits single-line valid JSON exposing assets and archive_layout.
+    let repo_root = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .unwrap()
+        .parent()
+        .unwrap();
+    let ts_manifest = repo_root
+        .join("apps")
+        .join("totalsegmentator")
+        .join("app.toml");
+    let vm_out = Command::new(runner)
+        .args([
+            "validate-manifest",
+            "--manifest",
+            ts_manifest.to_str().unwrap(),
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        vm_out.status.success(),
+        "validate-manifest --json failed: {}",
+        String::from_utf8_lossy(&vm_out.stderr)
+    );
+    let stdout_str = String::from_utf8(vm_out.stdout).unwrap();
+    assert_eq!(stdout_str.lines().count(), 1, "expected single-line JSON");
+    let parsed: serde_json::Value = serde_json::from_str(stdout_str.trim()).unwrap();
+    assert_eq!(parsed["id"], "totalsegmentator");
+    assert_eq!(
+        parsed["pride"]["install_dir"],
+        "inlineTotalSegmentatorPride"
+    );
+    assert_eq!(parsed["webapp"]["archive_layout"], "single-top-dir");
+    assert_eq!(parsed["assets"][0]["id"], "totalsegmentator-cli");
+    assert!(parsed["assets"][0]["source_url"].is_string());
+    assert!(parsed["assets"][0]["archive_sha256"].is_string());
 }
 
 #[cfg(unix)]

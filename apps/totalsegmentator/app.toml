@@ -1,0 +1,64 @@
+id = "totalsegmentator"
+version = "0.1.0"
+runtime_tier = "portable-onnx"
+
+[pride]
+package_name = "Inline TotalSegmentator MRI Pride"
+install_dir = "inlineTotalSegmentatorPride"
+entrypoint = "pride-launch.pl"
+work_dir_name = "totalsegmentator-work"
+
+[inputs]
+min_series = 1
+max_series = 1
+allow_enhanced_mr = false
+
+[self_check]
+command = "totalsegmentator/totalsegmentator.exe"
+args = ["self-check"]
+min_free_ram_mib = 8192
+
+[[options]]
+name = "resolution"
+default = "fast"
+allowed_values = ["fast", "full"]
+expose_in_xml = false
+description = "TotalSegmentator MRI resolution (fast = 3 mm single-model default; full = 1.5 mm multi-part model requiring higher RAM)"
+
+[[outputs]]
+id = "mr_structures"
+series_description = "TotalSegmentator MRI labels"
+encoding = "label-map"
+
+[webapp]
+cli_asset_id = "totalsegmentator-cli"
+dcm2niix_asset_id = "dcm2niix"
+args = ["{input}", "{output_dir}", "--task", "total_mr", "--resolution", "{opt:resolution}", "--offline"]
+grid_mode = "source-slices"
+grid_check = "exact-input"
+image_type = "DERIVED\\PRIMARY\\OTHER\\SEGMENTATION"
+derivation_description = "Derived from TotalSegmentator MRI (task=total_mr, resolution={opt:resolution}); unsigned 16-bit label map"
+min_in_bounds_percent = 50
+require_nonzero_voxels = true
+timeout_secs = 3600
+archive_layout = "single-top-dir"
+
+[webapp.output]
+kind = "directory-stem-suffix"
+suffix = "_totalseg_total_mr.nii.gz"
+
+[[assets]]
+id = "totalsegmentator-cli"
+relative_path = "totalsegmentator/totalsegmentator.exe"
+file_sha256 = "867a2cd814197285ad19e340d52e8cee6bebcf4d6555b61446d2039e7d89cc15"
+archive_sha256 = "8821af92b30f311911e83cd6746a379dea4390a8b279aecb66d454e70ad40af9"
+source_url = "https://github.com/neurodesk/webapps/releases/download/totalsegmentator-v0.1.20261124/totalsegmentator-0.1.20261124-windows-x64.zip"
+license = "Apache-2.0 code & openly released TotalSegmentator v2/v2.5 weights (see totalsegmentator/LICENSE, totalsegmentator/NOTICE, totalsegmentator/licenses/node/LICENSE, totalsegmentator/licenses/onnxruntime/LICENSE, and totalsegmentator/licenses/npm/THIRD_PARTY.txt)"
+
+[[assets]]
+id = "dcm2niix"
+relative_path = "dcm2niix.exe"
+file_sha256 = "583b3066cdc961f33662562be15fbd925411b3ff6126aa822a8050550449cb0a"
+archive_sha256 = "71ab03724075c2bf95841588a12efa64c89aff5cc52a36b04d40ac378e9c31fd"
+source_url = "https://github.com/rordenlab/dcm2niix/releases/download/v1.0.20261029/dcm2niix_win.zip"
+license = "BSD-2-Clause (see dcm2niix.LICENSE)"

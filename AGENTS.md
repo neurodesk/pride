@@ -25,3 +25,4 @@
   - `cargo test --workspace --all-features`
   - `perl -c perl/pride-launch.pl`
   - `prove tests/perl_trampoline.t`
+  - `python3 -m unittest discover -s tests -p 'test_*.py'`

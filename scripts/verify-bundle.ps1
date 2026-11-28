@@ -278,6 +278,22 @@ switch ($BundleAppId) {
             (Join-Path 'brainchop' (Join-Path 'licenses' (Join-Path 'node' 'LICENSE')))
         )
     }
+    'totalsegmentator' {
+        $AllowedDllSubtree = (Join-Path $PackageDir 'totalsegmentator') + [IO.Path]::DirectorySeparatorChar
+        $BindingDir = Join-Path $PackageDir (Join-Path 'totalsegmentator' $OrtBindingSubPath)
+        [void]$AllowedVcDirs.Add($PackageDir)
+        [void]$AllowedVcDirs.Add($BindingDir)
+        [void]$RequiredVcDirs.Add($BindingDir)
+        [void]$RequiredVcDirs.Add($PackageDir)
+        $RequiredExtraNotices = @(
+            'dcm2niix.LICENSE',
+            (Join-Path 'totalsegmentator' 'LICENSE'),
+            (Join-Path 'totalsegmentator' 'NOTICE'),
+            (Join-Path 'totalsegmentator' (Join-Path 'licenses' (Join-Path 'node' 'LICENSE'))),
+            (Join-Path 'totalsegmentator' (Join-Path 'licenses' (Join-Path 'onnxruntime' 'LICENSE'))),
+            (Join-Path 'totalsegmentator' (Join-Path 'licenses' (Join-Path 'npm' 'THIRD_PARTY.txt')))
+        )
+    }
     default {
         throw "Unrecognized app id '$BundleAppId' in $AppManifestPath"
     }

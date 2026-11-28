@@ -51,6 +51,9 @@ enum Command {
         /// Path to app.toml.
         #[arg(long)]
         manifest: PathBuf,
+        /// Emit the validated manifest as single-line JSON for packaging scripts.
+        #[arg(long, default_value_t = false)]
+        json: bool,
     },
 
     /// Render or write the PRIDE XML configuration derived from app.toml.
@@ -189,13 +192,19 @@ enum Command {
 fn main() -> Result<()> {
     let cli = Cli::parse();
     match cli.command {
-        Command::ValidateManifest { manifest } => {
+        Command::ValidateManifest { manifest, json } => {
             let loaded = AppManifest::load(&manifest)
                 .with_context(|| format!("validating manifest {}", manifest.display()))?;
-            println!(
-                "Manifest valid: id={} version={} tier={:?}",
-                loaded.id, loaded.version, loaded.runtime_tier
-            );
+            if json {
+                let encoded = serde_json::to_string(&loaded)
+                    .context("serializing validated manifest JSON")?;
+                println!("{encoded}");
+            } else {
+                println!(
+                    "Manifest valid: id={} version={} tier={:?}",
+                    loaded.id, loaded.version, loaded.runtime_tier
+                );
+            }
         }
         Command::GenXml { manifest, output } => {
             let loaded = AppManifest::load(&manifest)?;

@@ -26,9 +26,10 @@ Philips PRIDE runs on restricted, offline Windows scanner hosts with older Visua
 | `apps/flames` | Tier 2 (Declarative `[webapp]`) | **Engine implemented** | Declarative `[webapp]` pipeline (`dcm2niix.exe` → `flames.exe --offline --folds 1\|5`) producing a source-aligned Classic MR white-matter lesion `LabelMap` (`require_nonzero_voxels = false` with pure-ASCII series-wide `ImageComments` voxel count summary, narrowed FLAIR hints excluding T1-FLAIR, and an audited `allow_any_series=true` override recorded in DICOM `DerivationDescription` and `job-summary.json`). |
 | `apps/n4` | Tier 2 (Declarative `[webapp]`) | **Engine implemented** | Declarative `[webapp]` pipeline (`dcm2niix.exe` → `n4.exe`, pure WASM on static Node launcher, zero DLLs) producing a source-aligned N4ITK bias-corrected Classic MR `IntensityImage` with `PixelPaddingValue = 0`, percentile window (`WindowWidth >= 1`), and consistent Philips private scaling. |
 | `apps/brainchop` | Tier 2 (Declarative `[webapp]`) | **Engine implemented** | Declarative `[webapp]` pipeline (`dcm2niix.exe` → `brainchop.exe --model mindmap\|mindmap-fast\|mindsnap --offline`, MIT-licensed pure WASM on static Node launcher, zero DLLs) producing a source-aligned Classic MR brain parcellation `LabelMap` with resolved model provenance recorded in `DerivationDescription`. |
+| `apps/totalsegmentator` | Tier 2 (Declarative `[webapp]`) | **Engine implemented** | Declarative `[webapp]` pipeline (`dcm2niix.exe` → `totalsegmentator.exe --task total_mr --resolution fast\|full --offline`, 100% Apache-2.0 code & openly released TotalSegmentator v2/v2.5 weights, app-local VC++ 14.44 DLLs) producing a source-aligned Classic MR whole-body / abdominal MRI segmentation `LabelMap` (`fast` 3 mm default; `full` 1.5 mm opt-in for high-RAM consoles). |
 | `apps/qiba-msk` | Tier 2 (Pure-Rust `tract-onnx`) + Tier 1 Rust fit | **Engine implemented (Phase 2)** | Deterministic one-to-one role assignment (`dess`, `mapss_t1rho`, optional `mapss_t2`), Philips FP 2-echo RSS & explicit `timing_source` decoding, pure-Rust in-process `tract-onnx` segmenter (with optional `qiba-seg-cli` adapter and consistent cross-series knee laterality validation), dynamic supersampled `for-identity` alignment, variable-projection T1rho/T2 fitting, cell-exact Classic MR `S01..S04` export + burned-in QC report. Bundle release remains gated on Phase 0 probe confirmation, DOSMA ONNX export (`scripts/export-goyal-sagittal-onnx.py`) + parity fixture, GPL-3.0 model licensing review, and SHA-256 pinning. |
 
-> **Deferred upstream `neurodesk/webapps` packages:** `deface` (PyDeface / FSL non-commercial weight licensing) and `vesselboost` (`UNLICENSED` / `NOASSERTION` upstream source and weights) are intentionally excluded from `apps/` until upstream licensing is clarified.
+> **Deferred upstream `neurodesk/webapps` packages:** `deface` (PyDeface / FSL non-commercial weight licensing) and `vesselboost` (`UNLICENSED` / `NOASSERTION` upstream source and weights) are intentionally excluded from `apps/` until upstream licensing is clarified; `brainchomp` (MIT-licensed pure-WASM rodent MRI brain extraction from `neuroneural/brainchomp`) targets preclinical rodent MRI rather than human clinical Philips MRI workflows and is intentionally deferred.
 
 ## Build and Test
 
@@ -38,9 +39,10 @@ cargo clippy --workspace --all-targets --all-features -- -D warnings
 cargo test --workspace --all-features
 perl -c perl/pride-launch.pl
 prove tests/perl_trampoline.t
+python3 -m unittest discover -s tests -p 'test_*.py'
 ```
 
-Check all app manifests and PRIDE XML synchronization:
+Check all app manifests and PRIDE XML synchronization (all upstream release URLs, archive SHA-256s, executable SHA-256s, and archive layouts live solely in `apps/<app>/app.toml`, consumed by `scripts/build-bundle.ps1` via `pride-runner validate-manifest --json` and checked/updated via `scripts/sync_webapps.py`):
 
 ```bash
 for dir in apps/*; do
@@ -49,6 +51,7 @@ for dir in apps/*; do
   cargo run -p pride-runner -- validate-manifest --manifest "$manifest"
   cargo run -p pride-runner -- check-xml --manifest "$manifest" --xml "$xml"
 done
+python3 scripts/sync_webapps.py --check
 ```
 
 Run the Phase 0 DICOM probe offline against any exported Philips `DICOM_<id>` directory (strictly de-identified by default; pass `--include-free-text` only when safe):

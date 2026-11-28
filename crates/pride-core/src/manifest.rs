@@ -66,6 +66,17 @@ pub enum WebappGridCheck {
     EdgeAligned,
 }
 
+/// Packaging layout of an upstream `neurodesk/webapps` release ZIP archive.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum WebappArchiveLayout {
+    /// Archive contains a single versioned top-level directory stripped during staging (default).
+    #[default]
+    SingleTopDir,
+    /// Archive places the entry executable and sibling files directly at archive root (e.g. SynthSR).
+    Flat,
+}
+
 /// Deterministic output contract for a declarative `[webapp]` NIfTI CLI.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "kebab-case", deny_unknown_fields)]
@@ -135,6 +146,9 @@ pub struct WebappPipelineSpec {
     /// Optional per-app wall-clock timeout in seconds (`1..=86400`; defaults to `DEFAULT_ENGINE_TIMEOUT`).
     #[serde(default)]
     pub timeout_secs: Option<u64>,
+    /// Packaging layout of the upstream webapp release archive (`single-top-dir` default, or `flat`).
+    #[serde(default)]
+    pub archive_layout: WebappArchiveLayout,
     /// Optional declared boolean `[[options]]` entry (`default = "false"`,
     /// `allowed_values = ["false", "true"]`, not interpolated in `args`) that permits an operator
     /// to explicitly bypass `[[inputs.roles]]` description-hint matching for non-standard site
@@ -466,6 +480,20 @@ impl AppManifest {
                 if !is_valid_sha256_hex(hash) {
                     return Err(fail(&format!(
                         "asset '{}' archive_sha256 must be 64 hex characters",
+                        asset.id
+                    )));
+                }
+            }
+            if let Some(ref url) = asset.source_url {
+                if !is_allowed_asset_source_url(url) {
+                    return Err(fail(&format!(
+                        "asset '{}' source_url '{url}' must be an https:// URL on an allowed upstream host (github.com or raw.githubusercontent.com) with no whitespace",
+                        asset.id
+                    )));
+                }
+                if asset.archive_sha256.is_none() {
+                    return Err(fail(&format!(
+                        "asset '{}' defines source_url without a pinned archive_sha256",
                         asset.id
                     )));
                 }
@@ -1302,6 +1330,25 @@ fn is_valid_sha256_hex(raw: &str) -> bool {
     raw.len() == 64 && raw.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
+const ALLOWED_ASSET_SOURCE_HOSTS: &[&str] = &["github.com", "raw.githubusercontent.com"];
+
+fn is_allowed_asset_source_url(raw: &str) -> bool {
+    if raw.is_empty() || raw.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return false;
+    }
+    let Some(rest) = raw.strip_prefix("https://") else {
+        return false;
+    };
+    let Some((authority, path)) = rest.split_once('/') else {
+        return false;
+    };
+    if authority.is_empty() || authority.contains('@') || path.is_empty() {
+        return false;
+    }
+    let host = authority.to_ascii_lowercase();
+    ALLOWED_ASSET_SOURCE_HOSTS.contains(&host.as_str())
+}
+
 fn xml_escape(input: &str) -> String {
     input
         .replace('&', "&amp;")
@@ -1626,6 +1673,36 @@ extension = ".nii"
             assert!(
                 bad.validate(Path::new("app.toml")).is_err(),
                 "should reject derivation_description '{bad_desc}'"
+            );
+        }
+
+        // Validate source_url allow-list and required archive_sha256 pairing.
+        let mut valid_url = parsed.clone();
+        valid_url.assets[0].source_url = Some(
+            "https://github.com/neurodesk/webapps/releases/download/brainchop-v0.1.20261124/brainchop-0.1.20261124-windows-x64.zip"
+                .to_string(),
+        );
+        valid_url.assets[0].archive_sha256 =
+            Some("ce1157a4fc7cbd2657aad4773aa359e5b12ff3215d95a1717ef002809f009795".to_string());
+        valid_url.validate(Path::new("app.toml")).unwrap();
+
+        // source_url without archive_sha256 must fail closed.
+        let mut missing_sha = valid_url.clone();
+        missing_sha.assets[0].archive_sha256 = None;
+        assert!(missing_sha.validate(Path::new("app.toml")).is_err());
+
+        // Non-HTTPS or untrusted host must fail closed.
+        for bad_url in [
+            "http://github.com/neurodesk/webapps/releases/download/a/b.zip",
+            "https://evil.example.com/a/b.zip",
+            "https://user@github.com/a/b.zip",
+            "https://github.com/a/b.zip with-space",
+        ] {
+            let mut bad = valid_url.clone();
+            bad.assets[0].source_url = Some(bad_url.to_string());
+            assert!(
+                bad.validate(Path::new("app.toml")).is_err(),
+                "should reject asset source_url '{bad_url}'"
             );
         }
     }

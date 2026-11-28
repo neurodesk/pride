@@ -81,6 +81,7 @@ jobs:
       - run: |
           perl -c perl/pride-launch.pl
           prove tests/perl_trampoline.t
+      - run: python3 -m unittest discover -s tests -p 'test_*.py' -v
 
   build-and-verify:
     needs: [resolve-target, verify-source]
@@ -111,7 +112,7 @@ jobs:
         shell: pwsh
         run: ./scripts/export-vc-runtime.ps1 -FromPinnedRedist -OutDir dist\vc-runtime -Force
 
-      - name: Assemble and verify offline Windows bundles (probe, qsmxt, synthseg, synthsr, flames, n4, brainchop)
+      - name: Assemble and verify offline Windows bundles (probe, qsmxt, synthseg, synthsr, flames, n4, brainchop, totalsegmentator)
         shell: pwsh
         env:
           BUNDLE_TAG: ${{ needs.resolve-target.outputs.bundle_tag }}
@@ -121,51 +122,71 @@ jobs:
           if ($Tag -ne 'dev' -and $Tag -notmatch '^v[0-9A-Za-z._-]+$') {
               throw "Invalid release tag format: $Tag"
           }
+          function Write-DiskFree([string]$Stage) {
+              Get-PSDrive -PSProvider FileSystem | Where-Object { $_.Name -in @('C', 'D') } | ForEach-Object {
+                  Write-Host "[$Stage] Drive $($_.Name): free=$([math]::Round($_.Free / 1GB, 2)) GiB"
+              }
+          }
+          Write-DiskFree 'pre-bundle-build'
           New-Item -ItemType Directory -Force dist\release | Out-Null
+          $DownloadCache = 'dist\download-cache'
 
           # 1. Phase 0 Probe
           $ProbeZip = "dist\release\neurodesk-pride-probe-$Tag-windows-x64.zip"
-          ./scripts/build-bundle.ps1 -App probe -OutDir dist\probe -Zip $ProbeZip -Force
+          ./scripts/build-bundle.ps1 -App probe -OutDir dist\probe -DownloadCacheDir $DownloadCache -Zip $ProbeZip -Force
           ./scripts/verify-bundle.ps1 -Bundle dist\probe
+          Remove-Item -LiteralPath dist\probe -Recurse -Force
           Expand-Archive -LiteralPath $ProbeZip -DestinationPath dist\check-probe -Force
           ./scripts/verify-bundle.ps1 -Bundle dist\check-probe
           & dist\check-probe\inlineNeurodeskProbe\pride-runner.exe self-check --manifest dist\check-probe\inlineNeurodeskProbe\app.toml
           if ($LASTEXITCODE -ne 0) { throw 'Extracted probe self-check failed' }
+          Remove-Item -LiteralPath dist\check-probe -Recurse -Force
 
           # 2. QSMxT (Tier 1 native CLI + pinned app-local VC++ 14.44.35211.0 DLLs)
           $QsmZip = "dist\release\neurodesk-pride-qsmxt-$Tag-windows-x64.zip"
           ./scripts/build-bundle.ps1 -App qsmxt -OutDir dist\qsmxt `
+              -DownloadCacheDir $DownloadCache `
               -VcRuntimeDir dist\vc-runtime `
               -VcRuntimeChecksums packaging\vc-runtime\vc-runtime-14.44.35211.0.sha256 `
               -Zip $QsmZip -Force
           ./scripts/verify-bundle.ps1 -Bundle dist\qsmxt
+          Remove-Item -LiteralPath dist\qsmxt -Recurse -Force
           Expand-Archive -LiteralPath $QsmZip -DestinationPath C:\e2e\qsmxt-bundle -Force
           ./scripts/verify-bundle.ps1 -Bundle C:\e2e\qsmxt-bundle
           & C:\e2e\qsmxt-bundle\inlineQSMxTPride\pride-runner.exe self-check --manifest C:\e2e\qsmxt-bundle\inlineQSMxTPride\app.toml
           if ($LASTEXITCODE -ne 0) { throw 'Extracted qsmxt self-check failed' }
 
-          # 3. Declarative neurodesk/webapps bundles (synthseg, synthsr, flames with strictly
-          #    pinned app-local VC++ 14.44.35211.0 DLLs; n4 and brainchop are pure-WASM zero-DLL
-          #    bundles with no VC++ CRT dependency). Standard 8 GiB windows-2022 runners have
-          #    <6144-12288 MiB free RAM, so CI passes -SkipRamCheck while scanner installs enforce
-          #    each app's manifest min_free_ram_mib by default.
-          foreach ($WebappApp in @('synthseg', 'synthsr', 'flames')) {
+          # 3. Declarative neurodesk/webapps bundles (synthseg, synthsr, flames, totalsegmentator
+          #    with strictly pinned app-local VC++ 14.44.35211.0 DLLs; n4 and brainchop are
+          #    pure-WASM zero-DLL bundles with no VC++ CRT dependency). Standard 8 GiB windows-2022
+          #    runners have <6144-12288 MiB free RAM, so CI passes -SkipRamCheck while scanner
+          #    installs enforce each app's manifest min_free_ram_mib by default. Remove each staging
+          #    dist\<app> directory immediately after zipping and verifying to keep disk usage lean.
+          foreach ($WebappApp in @('synthseg', 'synthsr', 'flames', 'totalsegmentator')) {
               $AppZip = "dist\release\neurodesk-pride-$WebappApp-$Tag-windows-x64.zip"
               ./scripts/build-bundle.ps1 -App $WebappApp -OutDir "dist\$WebappApp" `
+                  -DownloadCacheDir $DownloadCache `
                   -VcRuntimeDir dist\vc-runtime `
                   -VcRuntimeChecksums packaging\vc-runtime\vc-runtime-14.44.35211.0.sha256 `
                   -SkipRamCheck -Zip $AppZip -Force
               ./scripts/verify-bundle.ps1 -Bundle "dist\$WebappApp"
+              Remove-Item -LiteralPath "dist\$WebappApp" -Recurse -Force
               Expand-Archive -LiteralPath $AppZip -DestinationPath "C:\e2e\$WebappApp-bundle" -Force
               ./scripts/verify-bundle.ps1 -Bundle "C:\e2e\$WebappApp-bundle"
           }
           foreach ($WasmApp in @('n4', 'brainchop')) {
               $WasmZip = "dist\release\neurodesk-pride-$WasmApp-$Tag-windows-x64.zip"
-              ./scripts/build-bundle.ps1 -App $WasmApp -OutDir "dist\$WasmApp" -SkipRamCheck -Zip $WasmZip -Force
+              ./scripts/build-bundle.ps1 -App $WasmApp -OutDir "dist\$WasmApp" `
+                  -DownloadCacheDir $DownloadCache -SkipRamCheck -Zip $WasmZip -Force
               ./scripts/verify-bundle.ps1 -Bundle "dist\$WasmApp"
+              Remove-Item -LiteralPath "dist\$WasmApp" -Recurse -Force
               Expand-Archive -LiteralPath $WasmZip -DestinationPath "C:\e2e\$WasmApp-bundle" -Force
               ./scripts/verify-bundle.ps1 -Bundle "C:\e2e\$WasmApp-bundle"
           }
+          if (Test-Path -LiteralPath $DownloadCache) {
+              Remove-Item -LiteralPath $DownloadCache -Recurse -Force
+          }
+          Write-DiskFree 'post-bundle-build'
 
           # Emit SHA-256 sidecar checksum files for every release ZIP and record built commit metadata.
           Get-ChildItem -LiteralPath dist\release -Filter '*.zip' | ForEach-Object {
@@ -179,7 +200,7 @@ jobs:
               "commit_sha=$BuiltCommit"
           ) -Encoding ASCII
 
-      - name: Generate asymmetric Classic MR phantoms for container replay E2E
+      - name: Generate Classic MR replay fixtures for container E2E
         shell: pwsh
         run: |
           cargo build --release --locked -p pride-dicom --example make_phantom
@@ -208,6 +229,23 @@ jobs:
               --dims 32x32x32 --spacing 1.0x1.0x1.0 --origin -16.0,-16.0,-16.0
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
+          # Pinned Apache-2.0 real abdominal MRI reference volume (117x91x20 @ 3 mm) for
+          # TotalSegmentator MRI container replay (guarantees deterministic non-empty anatomy).
+          $AbdomenNifti = 'C:\e2e\abdomen_mr_sm.nii.gz'
+          $AbdomenUrl = 'https://huggingface.co/datasets/neurodeskorg/webapps/resolve/6173981d93715333a83cd270165e7636b031276d/totalsegmentator/examples/example_mr_sm.nii.gz'
+          $AbdomenSha256 = '209B46EFAFF595DD54A9332872E17A722B62654BBB68DBD89ACD5090701BBD4F'
+          Invoke-WebRequest -Uri $AbdomenUrl -OutFile $AbdomenNifti
+          $ActualAbdomenSha = (Get-FileHash -LiteralPath $AbdomenNifti -Algorithm SHA256).Hash.ToUpperInvariant()
+          if ($ActualAbdomenSha -ne $AbdomenSha256) {
+              throw "SHA-256 mismatch for example_mr_sm.nii.gz: expected $AbdomenSha256, got $ActualAbdomenSha"
+          }
+          & C:\e2e\tools\make_phantom.exe `
+              --from-nifti $AbdomenNifti `
+              --output-dir C:\e2e\phantoms\abdomen-mr `
+              --series-description ABDOMEN_MR_REF
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Remove-Item -LiteralPath $AbdomenNifti -Force
+
       - name: Verify offline bundles in clean Windows Server Core containers
         shell: pwsh
         run: |
@@ -227,12 +265,13 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw "docker pull failed with exit code $LASTEXITCODE" }
 
           $ContainerChecks = @(
-              @{ App = 'qsmxt';     Runtimes = @('none') }
-              @{ App = 'n4';        Runtimes = @('none', 'vc2019') }
-              @{ App = 'brainchop'; Runtimes = @('none', 'vc2019') }
-              @{ App = 'synthseg';  Runtimes = @('none', 'vc2019') }
-              @{ App = 'flames';    Runtimes = @('none', 'vc2019') }
-              @{ App = 'synthsr';   Runtimes = @('none', 'vc2019') }
+              @{ App = 'qsmxt';            Runtimes = @('none') }
+              @{ App = 'n4';               Runtimes = @('none', 'vc2019') }
+              @{ App = 'brainchop';        Runtimes = @('none', 'vc2019') }
+              @{ App = 'synthseg';         Runtimes = @('none', 'vc2019') }
+              @{ App = 'flames';           Runtimes = @('none', 'vc2019') }
+              @{ App = 'synthsr';          Runtimes = @('none', 'vc2019') }
+              @{ App = 'totalsegmentator'; Runtimes = @('none', 'vc2019') }
           )
           foreach ($Check in $ContainerChecks) {
               foreach ($Runtime in $Check.Runtimes) {

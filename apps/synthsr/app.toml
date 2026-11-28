@@ -39,6 +39,7 @@ derivation_description = "Derived from SynthSR 1mm isotropic synthetic T1w (rese
 min_in_bounds_percent = 50
 require_nonzero_voxels = true
 timeout_secs = 1800
+archive_layout = "flat"
 
 [webapp.output]
 kind = "file"

@@ -4,6 +4,7 @@ on:
   push:
     branches: [main]
   pull_request:
+  workflow_dispatch:
 
 jobs:
   rust-and-perl:
@@ -101,6 +102,8 @@ jobs:
         run: |
           perl -c perl/pride-launch.pl
           prove tests/perl_trampoline.t
+      - name: Run Python updater unit tests
+        run: python3 -m unittest discover -s tests -p 'test_*.py' -v
 
   windows-probe-bundle:
     runs-on: windows-2022

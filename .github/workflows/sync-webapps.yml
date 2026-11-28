@@ -1,0 +1,285 @@
+name: Sync Upstream Webapps
+
+on:
+  workflow_dispatch:
+    inputs:
+      app:
+        description: 'Optional single app id to check/sync (leave empty for all neurodesk/webapps apps)'
+        required: false
+        default: ''
+      dry_run:
+        description: 'Check only without modifying manifests or opening a PR'
+        type: boolean
+        required: false
+        default: false
+      dispatch_release_verification:
+        description: 'Trigger a Release Bundles Windows container dry-run on chore/sync-webapps after opening the PR'
+        type: boolean
+        required: false
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: sync-webapps
+  cancel-in-progress: false
+
+jobs:
+  resolve-updates:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    outputs:
+      has_updates: ${{ steps.sync.outputs.has_updates }}
+      base_sha: ${{ steps.sync.outputs.base_sha }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+
+      - name: Build pride-runner for manifest validation
+        run: cargo build --locked -p pride-runner
+
+      - name: Check and verify neurodesk/webapps releases
+        id: sync
+        env:
+          GH_TOKEN: ${{ github.token }}
+          INPUT_APP: ${{ inputs.app }}
+          DRY_RUN: ${{ inputs.dry_run }}
+        run: |
+          set -euo pipefail
+          BASE_SHA="$(git rev-parse HEAD)"
+          echo "base_sha=${BASE_SHA}" >> "$GITHUB_OUTPUT"
+          ARGS=()
+          if [ "${DRY_RUN}" = "true" ]; then
+            ARGS+=(--check)
+          else
+            ARGS+=(--apply --runner target/debug/pride-runner)
+          fi
+          if [ -n "${INPUT_APP}" ]; then
+            if ! [[ "${INPUT_APP}" =~ ^[a-z0-9-]+$ ]]; then
+              echo "Invalid app id format: ${INPUT_APP}" >&2
+              exit 1
+            fi
+            ARGS+=(--app "${INPUT_APP}")
+          fi
+          ARGS+=(--json)
+
+          set +e
+          python3 scripts/sync_webapps.py "${ARGS[@]}" > sync-report.json
+          RC=$?
+          set -e
+          cat sync-report.json
+
+          if [ "${RC}" -eq 1 ]; then
+            echo "sync_webapps.py failed with exit code 1" >&2
+            exit 1
+          fi
+
+          if [ "${DRY_RUN}" = "true" ]; then
+            echo "has_updates=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          CHANGED="$(git diff --name-only)"
+          if [ -z "${CHANGED}" ]; then
+            echo "has_updates=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          while IFS= read -r file; do
+            if ! [[ "${file}" =~ ^apps/[a-z0-9-]+/app\.toml$ ]]; then
+              echo "Refusing unexpected modified path: ${file}" >&2
+              exit 1
+            fi
+            app_dir="$(dirname "${file}")"
+            xml="$(find "${app_dir}" -maxdepth 1 -name '*.xml' | head -n 1)"
+            ./target/debug/pride-runner validate-manifest --manifest "${file}"
+            ./target/debug/pride-runner check-xml --manifest "${file}" --xml "${xml}"
+          done <<< "${CHANGED}"
+
+          git diff -- 'apps/*/app.toml' > sync.patch
+          echo "has_updates=true" >> "$GITHUB_OUTPUT"
+
+      - name: Upload verified manifest patch
+        if: steps.sync.outputs.has_updates == 'true'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: sync-updates
+          path: |
+            sync.patch
+            sync-report.json
+          if-no-files-found: error
+          retention-days: 1
+
+  open-sync-pr:
+    needs: resolve-updates
+    if: ${{ !inputs.dry_run && needs.resolve-updates.outputs.has_updates == 'true' && github.ref == 'refs/heads/main' }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      pull-requests: write
+      actions: write
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ needs.resolve-updates.outputs.base_sha }}
+          fetch-depth: 0
+
+      - name: Download verified manifest patch
+        uses: actions/download-artifact@d3f86a106a0bac45b974a62896c90dbdf5c8093 # v4
+        with:
+          name: sync-updates
+          path: .sync-artifact
+
+      - name: Apply patch strictly to apps/*/app.toml and open/update PR
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BASE_SHA: ${{ needs.resolve-updates.outputs.base_sha }}
+          DISPATCH_RELEASE: ${{ inputs.dispatch_release_verification }}
+        run: |
+          set -euo pipefail
+          PATCH=".sync-artifact/sync.patch"
+          REPORT=".sync-artifact/sync-report.json"
+
+          # Verify patch touches ONLY apps/<id>/app.toml before applying.
+          NUMSTAT="$(git apply --numstat "${PATCH}")"
+          if [ -z "${NUMSTAT}" ]; then
+            echo "Empty sync patch; refusing to continue" >&2
+            exit 1
+          fi
+          while IFS=$'\t' read -r _ _ path; do
+            if ! [[ "${path}" =~ ^apps/[a-z0-9-]+/app\.toml$ ]]; then
+              echo "Refusing patch entry outside apps/*/app.toml: ${path}" >&2
+              exit 1
+            fi
+          done <<< "${NUMSTAT}"
+
+          # Bind the bot-managed PR branch strictly to the exact commit validated by resolve-updates.
+          git checkout -B chore/sync-webapps "${BASE_SHA}"
+          git apply --check "${PATCH}"
+          git apply "${PATCH}"
+
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+          python3 - "${REPORT}" > pr-body.md <<'PY'
+          import json, sys
+          report = json.load(open(sys.argv[1], encoding="utf-8"))
+          updated = [r for r in report["results"] if r["status"] == "updated"]
+          pending = [r for r in report["results"] if r["status"] == "pending"]
+          print("## Upstream `neurodesk/webapps` Pin Updates")
+          print()
+          print("| App | Previous Tag | New Tag | Archive SHA-256 | Executable SHA-256 |")
+          print("| --- | --- | --- | --- | --- |")
+          for r in updated:
+              print(
+                  f"| `{r['app_id']}` | `{r['current_tag']}` | `{r['latest_tag']}` "
+                  f"| `{r['archive_sha256'][:12]}...` | `{r['file_sha256'][:12]}...` |"
+              )
+          if pending:
+              print()
+              print("### Pending Upstream Releases (not yet updated)")
+              for r in pending:
+                  print(f"- `{r['app_id']}` (`{r['latest_tag']}`): {r.get('detail', 'assets pending')}")
+          print()
+          print("All archive digests were cross-checked three ways (computed SHA-256, `.sha256` sidecar, required GitHub API `sha256:` digest), verified against upstream `.validation.txt`, and inspected without extraction.")
+          print()
+          print("> Note: `chore/sync-webapps` is a bot-managed branch recreated from `main` on each sync run.")
+          PY
+
+          git add -- 'apps/*/app.toml'
+
+          # Enforce exact regular-file mode 100644 -> 100644 modifications AND semantic TOML
+          # verification proving ONLY the 3 CLI asset pin fields changed inside each manifest.
+          RAW_DIFF="$(git diff --cached --raw)"
+          if [ -z "${RAW_DIFF}" ]; then
+            echo "No staged changes after applying patch" >&2
+            exit 1
+          fi
+          while IFS= read -r line; do
+            if ! [[ "${line}" =~ ^:100644\ 100644\ [0-9a-f]+\ [0-9a-f]+\ M$'\t'apps/[a-z0-9-]+/app\.toml$ ]]; then
+              echo "Refusing unexpected staged mode/status/path: ${line}" >&2
+              exit 1
+            fi
+          done <<< "${RAW_DIFF}"
+
+          python3 - <<'PY'
+          import copy, re, subprocess, sys, tomllib
+          from pathlib import Path
+
+          URL_RE = re.compile(
+              r"^https://github\.com/neurodesk/webapps/releases/download/"
+              r"[A-Za-z0-9-]+-v\d+\.\d+\.\d+/[A-Za-z0-9._-]+-windows-x64\.zip$"
+          )
+          HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
+
+          def toml_exact_equal(a, b) -> bool:
+              if type(a) is not type(b):
+                  return False
+              if isinstance(a, dict):
+                  return a.keys() == b.keys() and all(toml_exact_equal(a[k], b[k]) for k in a)
+              if isinstance(a, list):
+                  return len(a) == len(b) and all(toml_exact_equal(x, y) for x, y in zip(a, b))
+              return a == b
+
+          files = subprocess.check_output(
+              ["git", "diff", "--cached", "--name-only"], text=True
+          ).splitlines()
+          assert files, "no staged files"
+          for rel in files:
+              before_raw = subprocess.check_output(["git", "show", f"HEAD:{rel}"], text=True)
+              after_raw = Path(rel).read_text(encoding="utf-8")
+              before = tomllib.loads(before_raw)
+              after = tomllib.loads(after_raw)
+              cli_id = before.get("webapp", {}).get("cli_asset_id")
+              assert isinstance(cli_id, str) and cli_id, f"{rel}: missing webapp.cli_asset_id"
+              after_cli = [a for a in after.get("assets", []) if a.get("id") == cli_id]
+              assert len(after_cli) == 1, f"{rel}: expected 1 asset {cli_id!r}"
+              url = after_cli[0].get("source_url", "")
+              arch = after_cli[0].get("archive_sha256", "")
+              fsha = after_cli[0].get("file_sha256", "")
+              assert isinstance(url, str) and URL_RE.match(url), f"{rel}: invalid source_url {url!r}"
+              assert isinstance(arch, str) and HEX64_RE.match(arch), f"{rel}: invalid archive_sha256 {arch!r}"
+              assert isinstance(fsha, str) and HEX64_RE.match(fsha), f"{rel}: invalid file_sha256 {fsha!r}"
+              expected = copy.deepcopy(before)
+              exp_cli = [a for a in expected["assets"] if a.get("id") == cli_id]
+              assert len(exp_cli) == 1
+              exp_cli[0]["source_url"] = url
+              exp_cli[0]["archive_sha256"] = arch
+              exp_cli[0]["file_sha256"] = fsha
+              if not toml_exact_equal(after, expected):
+                  sys.exit(f"{rel}: patch modified fields or types outside CLI asset pins")
+          print(f"Verified type-exact pin-only TOML diff for {len(files)} manifest(s)")
+          PY
+
+          git commit -m "chore(apps): sync pinned neurodesk/webapps release hashes"
+          git push --force origin HEAD:refs/heads/chore/sync-webapps
+
+          EXISTING_PR="$(gh pr list --repo "$GITHUB_REPOSITORY" --head chore/sync-webapps --state open --json number --jq '.[0].number // empty')"
+          if [ -n "${EXISTING_PR}" ]; then
+            gh pr edit "${EXISTING_PR}" --repo "$GITHUB_REPOSITORY" \
+              --title "chore(apps): sync pinned neurodesk/webapps release hashes" \
+              --body-file pr-body.md
+            PR_NUM="${EXISTING_PR}"
+          else
+            PR_URL="$(gh pr create --repo "$GITHUB_REPOSITORY" \
+              --base main \
+              --head chore/sync-webapps \
+              --title "chore(apps): sync pinned neurodesk/webapps release hashes" \
+              --body-file pr-body.md)"
+            PR_NUM="${PR_URL##*/}"
+          fi
+
+          # PRs opened via GITHUB_TOKEN do not trigger pull_request workflows automatically,
+          # so explicitly dispatch ci.yml against chore/sync-webapps.
+          gh workflow run ci.yml --repo "$GITHUB_REPOSITORY" --ref chore/sync-webapps
+
+          if [ "${DISPATCH_RELEASE}" = "true" ]; then
+            gh workflow run release.yml --repo "$GITHUB_REPOSITORY" --ref chore/sync-webapps -f upload_artifacts=false
+            gh pr comment "${PR_NUM}" --repo "$GITHUB_REPOSITORY" \
+              --body "Dispatched \`CI\` and \`Release Bundles\` Windows Server Core dry-run verification against \`chore/sync-webapps\` (see Actions tab)."
+          fi

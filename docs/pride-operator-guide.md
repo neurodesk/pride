@@ -13,7 +13,7 @@ Philips PRIDE scanner hosts are offline Windows systems with a fixed folder cont
 | Path on Philips Host | Purpose |
 | :--- | :--- |
 | `E:\Research\PRIDE` (mapped to `G:\Patch` / `G:\Pride`) | Root deployment directory for PRIDE packages and `packageconfiguration\` XML files. |
-| `G:\Pride\<install_dir>\` | Per-app installation folder (`inlineNeurodeskProbe`, `inlineSynthSegPride`, `inlineSynthSRPride`, `inlineFLAMeSPride`, `inlineN4Pride`, `inlineBrainchopPride`, `inlineQSMxTPride`, `inlineQibaMskPride`). |
+| `G:\Pride\<install_dir>\` | Per-app installation folder (`inlineNeurodeskProbe`, `inlineSynthSegPride`, `inlineSynthSRPride`, `inlineFLAMeSPride`, `inlineN4Pride`, `inlineBrainchopPride`, `inlineTotalSegmentatorPride`, `inlineQSMxTPride`, `inlineQibaMskPride`). |
 | `G:\Pride\packageconfiguration\<App>.xml` | PRIDE XML package registration file (generated from `app.toml`). |
 | `C:\Program Files (x86)\PMS\Mipnet91x64\PrideImportExport_win_cs.exe` | Philips PRIDE DICOM import/export utility (installed by Philips PRIDE). |
 | `G:\Pride\PrideInternalInputseries\<guid>\` | Per-job input workspace: contains `pride-launch.log`, `DICOM_<id>\`, and `<app>-work\`. |
@@ -30,6 +30,7 @@ Philips PRIDE scanner hosts are offline Windows systems with a fixed folder cont
 | **FLAMeS** (`flames`) | `inlineFLAMeSPride` | 8 GiB | App-local pinned VC++ 14.44.35211.0 DLLs bundled in `inlineFLAMeSPride\` and `flames\app\node_modules\onnxruntime-node\bin\napi-v6\win32\x64\` | 1–5 min (`folds=1`) / 5–20 min (`folds=5`) |
 | **N4 Bias Correction** (`n4`) | `inlineN4Pride` | 4 GiB | None (pure WASM + static Node launcher + static `dcm2niix.exe`; zero `.dll`/`.node` files) | 1–3 min |
 | **Brainchop** (`brainchop`) | `inlineBrainchopPride` | 6 GiB | None (pure WASM + static Node launcher + static `dcm2niix.exe`; zero `.dll`/`.node` files) | 1–5 min |
+| **TotalSegmentator MRI** (`totalsegmentator`) | `inlineTotalSegmentatorPride` | 8 GiB | App-local pinned VC++ 14.44.35211.0 DLLs bundled in `inlineTotalSegmentatorPride\` and `totalsegmentator\app\node_modules\onnxruntime-node\bin\napi-v6\win32\x64\` | 1–4 min (`fast`) / 4–10 min (`full`) |
 | **QIBA MSK** (`qiba-msk`) | `inlineQibaMskPride` | 4 GiB | None (pure-Rust `tract-onnx`, `+crt-static`) | 1–3 min |
 
 ---
@@ -122,6 +123,13 @@ Select the required input series in the PRIDE browser and launch the correspondi
 - **Select:** **Exactly 1** Classic MR 3D T1-weighted brain series.
 - **Options:** `model=mindmap` (default, 18-class tissue + subcortical parcellation), `model=mindmap-fast` (lighter 18-class model), or `model=mindsnap` (104-region parcellation).
 - **Output:** `S01_IM_0001.dcm` .. — derived Classic MR brain parcellation label map (`Brainchop parcellation labels`) resampled onto the source T1w stack with the resolved model name preserved in `DerivationDescription (0008,2111)` (e.g. `Derived from Brainchop (model=mindmap); unsigned 16-bit label map`) so downstream viewers can distinguish 18-class MindMap from 104-region MindSnap outputs.
+
+### `Inline TotalSegmentator MRI Pride` (`TotalSegmentator.xml`)
+- **Select:** **Exactly 1** single-contrast Classic MR whole-body, abdominal, thoracic, or pelvic 3D series (e.g., a single T1w, T2w, or one individual mDixon contrast series — water, fat, in-phase, or out-of-phase). Do **not** pass a combined multi-image-type Philips mDixon series that contains multiple contrasts inside one SeriesInstanceUID (`dcm2niix` splits multi-contrast series into multiple NIfTI files, which `pride-runner` rejects to prevent ambiguous input selection).
+- **Options:** `resolution=fast` (default, 3 mm single-model `total_mr` task — recommended on 8–16 GiB scanner consoles) or `resolution=full` (1.5 mm two-part `total_mr` model; hidden from XML by default — type `resolution=full` in PRIDE command arguments only on high-RAM consoles after benchmarking peak RSS, which can reach ~6 GiB on high-resolution volumes).
+- **CPU Threading & Runtime:** ONNX Runtime runs CPU-only (`--offline`, telemetry disabled) using up to the host's default CPU thread count; expect 1–4 min in `fast` mode and 4–10+ min in `full` mode (`timeout_secs = 3600`).
+- **Output:** `S01_IM_0001.dcm` .. — derived Classic MR whole-body / organ label map (`TotalSegmentator MRI labels`) resampled onto the source slice stack with resolved task and resolution preserved in `DerivationDescription (0008,2111)` (`Derived from TotalSegmentator MRI (task=total_mr, resolution=fast|full); unsigned 16-bit label map`).
+- **Licensing & Citations (Research Use Only):** Both the `neurodesk/webapps` CLI wrapper and the openly released TotalSegmentator v2/v2.5 MRI weights are Apache-2.0 licensed. Cite Wasserthal et al., *Radiology: Artificial Intelligence* (2023) and D'Antonoli et al., *Radiology* (2025) when publishing results.
 
 ### `Inline QSMxT Pride` (`QSMxT.xml`)
 - **Select:** 1 to 8 Classic MR multi-echo GRE series containing **magnitude and phase** images (the provenance gate requires Classic MR magnitude + phase candidates).

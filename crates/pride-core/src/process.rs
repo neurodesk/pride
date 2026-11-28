@@ -28,6 +28,7 @@ pub const CHILD_ENV_SCRUB_LIST: &[&str] = &[
     "PYTHONHOME",
     "LD_PRELOAD",
     "DYLD_INSERT_LIBRARIES",
+    "NEURODESK_TOTALSEGMENTATOR_MODEL_DIR",
 ];
 
 const CHILD_WAIT_POLL_INTERVAL: Duration = Duration::from_millis(50);

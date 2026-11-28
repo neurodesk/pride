@@ -1,9 +1,10 @@
 ﻿param(
     [Parameter(Mandatory = $true)]
-    [ValidateSet('probe', 'qsmxt', 'synthseg', 'synthsr', 'flames', 'n4', 'brainchop', 'qiba-msk')]
+    [ValidateSet('probe', 'qsmxt', 'synthseg', 'synthsr', 'flames', 'n4', 'brainchop', 'totalsegmentator', 'qiba-msk')]
     [string]$App,
     [string]$OutDir = "dist\neurodesk-pride-$App",
     [string]$RunnerExe = "target\release\pride-runner.exe",
+    [string]$ManifestPath,
     [string]$VcRuntimeDir,
     [string]$VcRuntimeChecksums,
     [string]$ModelPath,
@@ -11,6 +12,7 @@
     [string]$ParityFixture,
     [string]$DownloadCacheDir,
     [string]$Zip,
+    [switch]$ShowPins,
     [switch]$SkipRamCheck,
     [switch]$Force
 )
@@ -196,68 +198,180 @@ function Assert-ValidParityFixture([string]$FixturePath, [string]$ExpectedModelS
     }
 }
 
-# Pinned upstream release coordinates (all verified by SHA-256).
-$QsmxtZipUrl         = 'https://github.com/QSMxT/QSMxT/releases/download/v9.22.0/qsmxt-v9.22.0-x86_64-pc-windows-msvc.zip'
-$QsmxtZipSha256      = 'E96453C89C70FC5404394C6D3967B660CD539793FFCDB5993BB446D4D3A64DA8'
-$QsmxtLicenseUrl     = 'https://raw.githubusercontent.com/QSMxT/QSMxT/v9.22.0/LICENSE'
-$QsmxtLicenseSha256  = '3972DC9744F6499F0F9B2DBF76696F2AE7AD8AF9B23DDE66D6AF86C9DFB36986'
+# External license SHA-256 pins keyed strictly by upstream GitHub release tag for archives
+# whose upstream Windows ZIP does not ship a standalone LICENSE file. All upstream release
+# archive URLs, archive SHA-256s, and archive layouts live exclusively in apps/<app>/app.toml.
+$QsmxtLicensePins = @{
+    'v9.22.0' = '3972DC9744F6499F0F9B2DBF76696F2AE7AD8AF9B23DDE66D6AF86C9DFB36986'
+}
+$Dcm2niixLicensePins = @{
+    'v1.0.20261029' = 'BB1452A7FB8F9CD740C4E589DA43F2853490E7D251CED3CFE985E535B7EC39FC'
+}
 
-$Dcm2niixZipUrl      = 'https://github.com/rordenlab/dcm2niix/releases/download/v1.0.20261029/dcm2niix_win.zip'
-$Dcm2niixZipSha256   = '71AB03724075C2BF95841588A12EFA64C89AFF5CC52A36B04D40AC378E9C31FD'
-$Dcm2niixLicUrl      = 'https://raw.githubusercontent.com/rordenlab/dcm2niix/v1.0.20261029/license.txt'
-$Dcm2niixLicSha256   = 'BB1452A7FB8F9CD740C4E589DA43F2853490E7D251CED3CFE985E535B7EC39FC'
+function Get-ManifestAsset([object]$ManifestObj, [string]$AssetId, [string]$Context) {
+    $Matched = @($ManifestObj.assets | Where-Object { $_.id -eq $AssetId })
+    if ($Matched.Count -ne 1) {
+        throw "Expected exactly one [[assets]] entry with id='$AssetId' for ${Context}; found $($Matched.Count)"
+    }
+    return $Matched[0]
+}
+
+function Assert-PinnedRemoteAsset([object]$Asset, [string]$Context) {
+    if ([string]::IsNullOrWhiteSpace($Asset.source_url)) {
+        throw "Asset '$($Asset.id)' for $Context is missing required source_url in app.toml"
+    }
+    if ([string]::IsNullOrWhiteSpace($Asset.archive_sha256) -or $Asset.archive_sha256 -notmatch '^[0-9A-Fa-f]{64}$') {
+        throw "Asset '$($Asset.id)' for $Context is missing valid 64-hex archive_sha256 in app.toml"
+    }
+}
+
+function Get-GitHubReleaseTag([string]$Url, [string]$ExpectedOwnerRepo) {
+    try {
+        $Uri = [Uri]$Url
+    }
+    catch {
+        throw "Invalid asset source_url '$Url': $($_.Exception.Message)"
+    }
+    if ($Uri.Scheme -ne 'https' -or -not [String]::Equals($Uri.Host, 'github.com', [StringComparison]::OrdinalIgnoreCase)) {
+        throw "Expected https://github.com release URL for ${ExpectedOwnerRepo}, got '$Url'"
+    }
+    $Segments = @($Uri.AbsolutePath.Trim('/').Split('/'))
+    if ($Segments.Count -ne 6 `
+        -or -not [String]::Equals("$($Segments[0])/$($Segments[1])", $ExpectedOwnerRepo, [StringComparison]::OrdinalIgnoreCase) `
+        -or $Segments[2] -ne 'releases' `
+        -or $Segments[3] -ne 'download' `
+        -or [string]::IsNullOrWhiteSpace($Segments[4]) `
+        -or [string]::IsNullOrWhiteSpace($Segments[5])) {
+        throw "Release URL '$Url' does not match expected GitHub release asset shape for $ExpectedOwnerRepo"
+    }
+    $Tag = $Segments[4]
+    if ($Tag -notmatch '^[A-Za-z0-9._-]+$') {
+        throw "Unexpected characters in parsed release tag '$Tag' from '$Url'"
+    }
+    return $Tag
+}
+
+function Get-SafeCacheFileName([string]$Url, [string]$Sha256) {
+    try {
+        $Uri = [Uri]$Url
+    }
+    catch {
+        throw "Invalid URL '$Url' when deriving download cache file name"
+    }
+    $Segments = @($Uri.AbsolutePath.Trim('/').Split('/'))
+    if ($Segments.Count -eq 0) {
+        throw "Cannot derive cache file name from URL '$Url'"
+    }
+    $Base = $Segments[$Segments.Count - 1]
+    if ([string]::IsNullOrWhiteSpace($Base) -or $Base -eq '.' -or $Base -eq '..' -or $Base -notmatch '^[A-Za-z0-9._-]+$') {
+        throw "Unsafe archive file name '$Base' derived from URL '$Url'"
+    }
+    $Prefix = $Sha256.ToLowerInvariant().Substring(0, 12)
+    return "$Prefix-$Base"
+}
+
+function Resolve-BundlePins([string]$AppId, [object]$ManifestObj, [hashtable]$WebappBundleTable) {
+    if ($AppId -eq 'qsmxt') {
+        $QsmAsset = Get-ManifestAsset $ManifestObj 'qsmxt' 'qsmxt'
+        $D2nAsset = Get-ManifestAsset $ManifestObj 'dcm2niix' 'qsmxt'
+        Assert-PinnedRemoteAsset $QsmAsset 'qsmxt'
+        Assert-PinnedRemoteAsset $D2nAsset 'qsmxt'
+        if ($QsmAsset.source_url -ne $D2nAsset.source_url `
+            -or -not [String]::Equals($QsmAsset.archive_sha256, $D2nAsset.archive_sha256, [StringComparison]::OrdinalIgnoreCase)) {
+            throw "qsmxt manifest assets 'qsmxt' and 'dcm2niix' must share identical source_url and archive_sha256"
+        }
+        $QsmTag = Get-GitHubReleaseTag $QsmAsset.source_url 'QSMxT/QSMxT'
+        if (-not $QsmxtLicensePins.ContainsKey($QsmTag)) {
+            throw "No pinned QSMxT LICENSE SHA-256 registered for release tag '$QsmTag' in build-bundle.ps1"
+        }
+        $QsmLicUrl = "https://raw.githubusercontent.com/QSMxT/QSMxT/$QsmTag/LICENSE"
+        $QsmLicSha = $QsmxtLicensePins[$QsmTag].ToUpperInvariant()
+        return [ordered]@{
+            app                  = $AppId
+            install_dir          = $ManifestObj.pride.install_dir
+            qsmxt_zip_url        = $QsmAsset.source_url
+            qsmxt_zip_sha256     = $QsmAsset.archive_sha256.ToUpperInvariant()
+            qsmxt_cache_name     = Get-SafeCacheFileName $QsmAsset.source_url $QsmAsset.archive_sha256
+            qsmxt_tag            = $QsmTag
+            qsmxt_license_url    = $QsmLicUrl
+            qsmxt_license_sha256 = $QsmLicSha
+            qsmxt_license_cache  = Get-SafeCacheFileName $QsmLicUrl $QsmLicSha
+        }
+    }
+    elseif ($WebappBundleTable.ContainsKey($AppId)) {
+        if ($null -eq $ManifestObj.webapp) {
+            throw "Webapp bundle '$AppId' requires a [webapp] section in app.toml"
+        }
+        $CliAsset = Get-ManifestAsset $ManifestObj $ManifestObj.webapp.cli_asset_id $AppId
+        $D2nAsset = Get-ManifestAsset $ManifestObj $ManifestObj.webapp.dcm2niix_asset_id $AppId
+        Assert-PinnedRemoteAsset $CliAsset $AppId
+        Assert-PinnedRemoteAsset $D2nAsset $AppId
+
+        $RelSegments = @($CliAsset.relative_path -split '/')
+        if ($RelSegments.Count -ne 2 -or [string]::IsNullOrWhiteSpace($RelSegments[0]) -or [string]::IsNullOrWhiteSpace($RelSegments[1])) {
+            throw "Expected webapp CLI relative_path '<subdir>/<exe>' for '$AppId', got '$($CliAsset.relative_path)'"
+        }
+        $Layout = $ManifestObj.webapp.archive_layout
+        if ($Layout -ne 'single-top-dir' -and $Layout -ne 'flat') {
+            throw "Unsupported webapp.archive_layout '$Layout' for '$AppId'"
+        }
+        $D2nTag = Get-GitHubReleaseTag $D2nAsset.source_url 'rordenlab/dcm2niix'
+        if (-not $Dcm2niixLicensePins.ContainsKey($D2nTag)) {
+            throw "No pinned dcm2niix license.txt SHA-256 registered for release tag '$D2nTag' in build-bundle.ps1"
+        }
+        $D2nLicUrl = "https://raw.githubusercontent.com/rordenlab/dcm2niix/$D2nTag/license.txt"
+        $D2nLicSha = $Dcm2niixLicensePins[$D2nTag].ToUpperInvariant()
+        return [ordered]@{
+            app                     = $AppId
+            install_dir             = $ManifestObj.pride.install_dir
+            layout                  = $Layout
+            sub_dir                 = $RelSegments[0]
+            entry_exe               = $RelSegments[1]
+            app_zip_url             = $CliAsset.source_url
+            app_zip_sha256          = $CliAsset.archive_sha256.ToUpperInvariant()
+            app_cache_name          = Get-SafeCacheFileName $CliAsset.source_url $CliAsset.archive_sha256
+            dcm2niix_zip_url        = $D2nAsset.source_url
+            dcm2niix_zip_sha256     = $D2nAsset.archive_sha256.ToUpperInvariant()
+            dcm2niix_cache_name     = Get-SafeCacheFileName $D2nAsset.source_url $D2nAsset.archive_sha256
+            dcm2niix_tag            = $D2nTag
+            dcm2niix_license_url    = $D2nLicUrl
+            dcm2niix_license_sha256 = $D2nLicSha
+            dcm2niix_license_cache  = Get-SafeCacheFileName $D2nLicUrl $D2nLicSha
+            requires_vc_runtime     = [bool]$WebappBundleTable[$AppId].RequiresVcRuntime
+            extra_vc_rel_dir        = $WebappBundleTable[$AppId].ExtraVcRelDir
+        }
+    }
+    return [ordered]@{
+        app         = $AppId
+        install_dir = $ManifestObj.pride.install_dir
+    }
+}
 
 $OrtBindingSubPath   = Join-Path 'app' (Join-Path 'node_modules' (Join-Path 'onnxruntime-node' (Join-Path 'bin' (Join-Path 'napi-v6' (Join-Path 'win32' 'x64')))))
 $WebappBundles = @{
     'synthseg' = @{
-        ZipUrl            = 'https://github.com/neurodesk/webapps/releases/download/synthseg-v0.11.20261119/synthseg-0.11.20261119-windows-x64.zip'
-        ZipSha256         = 'AF03FCFFD3D33195AB3B880D805A34C65FD35EDF5A5644B24A6E9C235677E509'
-        CacheFileName     = 'synthseg-0.11.20261119-windows-x64.zip'
-        Layout            = 'single-top-dir'
-        SubDir            = 'synthseg'
-        EntryExe          = 'synthseg.exe'
         RequiresVcRuntime = $true
         ExtraVcRelDir     = Join-Path 'synthseg' $OrtBindingSubPath
     }
     'synthsr' = @{
-        ZipUrl            = 'https://github.com/neurodesk/webapps/releases/download/synthsr-v0.6.20261119/synthsr-0.6.20261119-windows-x64.zip'
-        ZipSha256         = '3E636950977B7D44CFF73503EA2A976DD976648C0F9D7584B40C0EB1ACE90F5E'
-        CacheFileName     = 'synthsr-0.6.20261119-windows-x64.zip'
-        Layout            = 'flat'
-        SubDir            = 'synthsr'
-        EntryExe          = 'synthsr.exe'
         RequiresVcRuntime = $true
         ExtraVcRelDir     = 'synthsr'
     }
     'flames' = @{
-        ZipUrl            = 'https://github.com/neurodesk/webapps/releases/download/white-matter-lesions-v0.5.20261119/flames-0.5.20261119-windows-x64.zip'
-        ZipSha256         = 'DAD004D70D631D667C3A8C1303F05D8007840B7E9C6B3F6AC8F63563A6EA715E'
-        CacheFileName     = 'flames-0.5.20261119-windows-x64.zip'
-        Layout            = 'single-top-dir'
-        SubDir            = 'flames'
-        EntryExe          = 'flames.exe'
         RequiresVcRuntime = $true
         ExtraVcRelDir     = Join-Path 'flames' $OrtBindingSubPath
     }
     'n4' = @{
-        ZipUrl            = 'https://github.com/neurodesk/webapps/releases/download/n4-v0.6.20261119/n4-0.6.20261119-windows-x64.zip'
-        ZipSha256         = 'B694286D4C8AABBD593426DC7E415EB82ECF1A35D81270220FBACB8B9463A4BA'
-        CacheFileName     = 'n4-0.6.20261119-windows-x64.zip'
-        Layout            = 'single-top-dir'
-        SubDir            = 'n4'
-        EntryExe          = 'n4.exe'
         RequiresVcRuntime = $false
         ExtraVcRelDir     = $null
     }
     'brainchop' = @{
-        ZipUrl            = 'https://github.com/neurodesk/webapps/releases/download/brainchop-v0.1.20261124/brainchop-0.1.20261124-windows-x64.zip'
-        ZipSha256         = 'CE1157A4FC7CBD2657AAD4773AA359E5B12FF3215D95A1717EF002809F009795'
-        CacheFileName     = 'brainchop-0.1.20261124-windows-x64.zip'
-        Layout            = 'single-top-dir'
-        SubDir            = 'brainchop'
-        EntryExe          = 'brainchop.exe'
         RequiresVcRuntime = $false
         ExtraVcRelDir     = $null
+    }
+    'totalsegmentator' = @{
+        RequiresVcRuntime = $true
+        ExtraVcRelDir     = Join-Path 'totalsegmentator' $OrtBindingSubPath
     }
 }
 
@@ -265,7 +379,7 @@ $WebappBundles = @{
 $OutDirFull = Resolve-PSProviderPath $OutDir
 $RunnerExeFull = Resolve-PSProviderPath $RunnerExe
 $AppDirFull = Resolve-PSProviderPath (Join-Path 'apps' $App)
-$ManifestPathFull = Join-Path $AppDirFull 'app.toml'
+$ManifestPathFull = if ($ManifestPath) { Resolve-PSProviderPath $ManifestPath } else { Join-Path $AppDirFull 'app.toml' }
 $PerlLaunchFull = Resolve-PSProviderPath (Join-Path 'perl' 'pride-launch.pl')
 $LicenseFull = Resolve-PSProviderPath 'LICENSE'
 $NoticeFull = Resolve-PSProviderPath 'NOTICE'
@@ -284,6 +398,19 @@ Assert-NoReparsePointInPath $ManifestPathFull 'app manifest'
 if (-not (Test-Path -LiteralPath $ManifestPathFull -PathType Leaf)) {
     throw "App manifest not found: $ManifestPathFull"
 }
+
+$ManifestJsonRaw = (& $RunnerExeFull validate-manifest --manifest $ManifestPathFull --json | Out-String)
+if ($LASTEXITCODE -ne 0) { throw "Manifest validation failed for $ManifestPathFull" }
+$ManifestObj = $ManifestJsonRaw | ConvertFrom-Json
+if ($ManifestObj.id -ne $App) {
+    throw "Manifest id '$($ManifestObj.id)' in $ManifestPathFull does not match -App '$App'"
+}
+$ResolvedPins = Resolve-BundlePins -AppId $App -ManifestObj $ManifestObj -WebappBundleTable $WebappBundles
+if ($ShowPins) {
+    $ResolvedPins | ConvertTo-Json -Depth 4
+    return
+}
+
 $XmlFiles = @(Get-ChildItem -LiteralPath $AppDirFull -Filter '*.xml')
 if ($XmlFiles.Count -ne 1) {
     throw "Expected exactly one PRIDE XML file in $AppDirFull; found $($XmlFiles.Count)"
@@ -354,10 +481,11 @@ if ($VcRuntimeChecksumsFull -and [string]::IsNullOrWhiteSpace($VcRuntimeDirFull)
 }
 
 $AppRequiresVcRuntime = ($App -eq 'qsmxt') -or ($WebappBundles.ContainsKey($App) -and $WebappBundles[$App].RequiresVcRuntime)
+$AppIsZeroDllWasm = $WebappBundles.ContainsKey($App) -and (-not $WebappBundles[$App].RequiresVcRuntime)
 if ($AppRequiresVcRuntime -and [string]::IsNullOrWhiteSpace($VcRuntimeDirFull)) {
     throw "-App $App requires pinned Visual C++ 14.40+ runtime DLLs: pass -VcRuntimeDir and -VcRuntimeChecksums (stage via ./scripts/export-vc-runtime.ps1 -FromPinnedRedist)"
 }
-if (($App -in @('n4', 'brainchop')) -and -not [string]::IsNullOrWhiteSpace($VcRuntimeDirFull)) {
+if ($AppIsZeroDllWasm -and -not [string]::IsNullOrWhiteSpace($VcRuntimeDirFull)) {
     throw "-App $App is a zero-DLL WASM bundle and must not be built with -VcRuntimeDir"
 }
 
@@ -407,14 +535,10 @@ if ($VcRuntimeDirFull) {
     }
 }
 
-& $RunnerExeFull validate-manifest --manifest $ManifestPathFull
-if ($LASTEXITCODE -ne 0) { throw "Manifest validation failed for $ManifestPathFull" }
 & $RunnerExeFull check-xml --manifest $ManifestPathFull --xml $XmlFiles[0].FullName
 if ($LASTEXITCODE -ne 0) { throw "PRIDE XML is out of sync with $ManifestPathFull" }
 
-$InstallDirMatch = Select-String -LiteralPath $ManifestPathFull -Pattern '^\s*install_dir\s*=\s*"([^"]+)"' | Select-Object -First 1
-if (-not $InstallDirMatch) { throw "Could not find install_dir in $ManifestPathFull" }
-$InstallDirName = $InstallDirMatch.Matches[0].Groups[1].Value
+$InstallDirName = $ResolvedPins.install_dir
 
 # Build and verify everything inside a private staging directory before touching $OutDirFull.
 $OutParent = Split-Path -Parent $OutDirFull
@@ -442,8 +566,8 @@ try {
 
     if ($App -eq 'qsmxt') {
         $DownloadsDir = Join-Path $ExtractTmp 'downloads'
-        $QsmZip = Get-PinnedDownload $QsmxtZipUrl $QsmxtZipSha256 $CacheDirFull 'qsmxt-v9.22.0-x86_64-pc-windows-msvc.zip' (Join-Path $DownloadsDir 'qsmxt.zip')
-        $QsmLic = Get-PinnedDownload $QsmxtLicenseUrl $QsmxtLicenseSha256 $CacheDirFull 'qsmxt-v9.22.0.LICENSE' (Join-Path $DownloadsDir 'qsmxt.LICENSE')
+        $QsmZip = Get-PinnedDownload $ResolvedPins.qsmxt_zip_url $ResolvedPins.qsmxt_zip_sha256 $CacheDirFull $ResolvedPins.qsmxt_cache_name (Join-Path $DownloadsDir 'qsmxt.zip')
+        $QsmLic = Get-PinnedDownload $ResolvedPins.qsmxt_license_url $ResolvedPins.qsmxt_license_sha256 $CacheDirFull $ResolvedPins.qsmxt_license_cache (Join-Path $DownloadsDir 'qsmxt.LICENSE')
         $QsmExtract = Join-Path $ExtractTmp 'qsmxt'
         [void][IO.Directory]::CreateDirectory($QsmExtract)
         [System.IO.Compression.ZipFile]::ExtractToDirectory($QsmZip, $QsmExtract)
@@ -454,11 +578,10 @@ try {
         Copy-Item -LiteralPath (Join-Path $AppDirFull 'pipeline-default.toml') -Destination (Join-Path $PackageDir 'pipeline-default.toml')
     }
     elseif ($WebappBundles.ContainsKey($App)) {
-        $Webapp = $WebappBundles[$App]
         $DownloadsDir = Join-Path $ExtractTmp 'downloads'
-        $AppZip = Get-PinnedDownload $Webapp.ZipUrl $Webapp.ZipSha256 $CacheDirFull $Webapp.CacheFileName (Join-Path $DownloadsDir "$App.zip")
-        $D2nZip = Get-PinnedDownload $Dcm2niixZipUrl $Dcm2niixZipSha256 $CacheDirFull 'dcm2niix_win-v1.0.20261029.zip' (Join-Path $DownloadsDir 'dcm2niix.zip')
-        $D2nLic = Get-PinnedDownload $Dcm2niixLicUrl $Dcm2niixLicSha256 $CacheDirFull 'dcm2niix-v1.0.20261029.LICENSE' (Join-Path $DownloadsDir 'dcm2niix.LICENSE')
+        $AppZip = Get-PinnedDownload $ResolvedPins.app_zip_url $ResolvedPins.app_zip_sha256 $CacheDirFull $ResolvedPins.app_cache_name (Join-Path $DownloadsDir "$App.zip")
+        $D2nZip = Get-PinnedDownload $ResolvedPins.dcm2niix_zip_url $ResolvedPins.dcm2niix_zip_sha256 $CacheDirFull $ResolvedPins.dcm2niix_cache_name (Join-Path $DownloadsDir 'dcm2niix.zip')
+        $D2nLic = Get-PinnedDownload $ResolvedPins.dcm2niix_license_url $ResolvedPins.dcm2niix_license_sha256 $CacheDirFull $ResolvedPins.dcm2niix_license_cache (Join-Path $DownloadsDir 'dcm2niix.LICENSE')
 
         $AppExtract = Join-Path $ExtractTmp $App
         $D2nExtract = Join-Path $ExtractTmp 'dcm2niix'
@@ -467,28 +590,28 @@ try {
         [System.IO.Compression.ZipFile]::ExtractToDirectory($AppZip, $AppExtract)
         [System.IO.Compression.ZipFile]::ExtractToDirectory($D2nZip, $D2nExtract)
 
-        $AppDest = Join-Path $PackageDir $Webapp.SubDir
-        if ($Webapp.Layout -eq 'single-top-dir') {
-            $TopDirs = @(Get-ChildItem -LiteralPath $AppExtract -Directory)
-            if ($TopDirs.Count -ne 1) {
-                throw "Expected one top-level directory inside $App archive; found $($TopDirs.Count)"
+        $AppDest = Join-Path $PackageDir $ResolvedPins.sub_dir
+        if ($ResolvedPins.layout -eq 'single-top-dir') {
+            $TopItems = @(Get-ChildItem -LiteralPath $AppExtract -Force)
+            if ($TopItems.Count -ne 1 -or -not $TopItems[0].PSIsContainer) {
+                throw "Expected exactly one top-level directory (and no stray top-level files) inside $App archive; found $($TopItems.Count) top-level item(s)"
             }
-            Copy-Item -LiteralPath $TopDirs[0].FullName -Destination $AppDest -Recurse
+            Copy-Item -LiteralPath $TopItems[0].FullName -Destination $AppDest -Recurse
         }
-        elseif ($Webapp.Layout -eq 'flat') {
-            $EntrySrc = Join-Path $AppExtract $Webapp.EntryExe
+        elseif ($ResolvedPins.layout -eq 'flat') {
+            $EntrySrc = Join-Path $AppExtract $ResolvedPins.entry_exe
             if (-not (Test-Path -LiteralPath $EntrySrc -PathType Leaf)) {
-                throw "Expected flat archive entry executable '$($Webapp.EntryExe)' not found in $App archive"
+                throw "Expected flat archive entry executable '$($ResolvedPins.entry_exe)' not found in $App archive"
             }
             Copy-Item -LiteralPath $AppExtract -Destination $AppDest -Recurse
         }
         else {
-            throw "Unsupported webapp archive layout '$($Webapp.Layout)' for $App"
+            throw "Unsupported webapp archive layout '$($ResolvedPins.layout)' for $App"
         }
 
-        $StagedEntry = Join-Path $AppDest $Webapp.EntryExe
+        $StagedEntry = Join-Path $AppDest $ResolvedPins.entry_exe
         if (-not (Test-Path -LiteralPath $StagedEntry -PathType Leaf)) {
-            throw "Expected staged entry executable '$($Webapp.EntryExe)' not found under $AppDest"
+            throw "Expected staged entry executable '$($ResolvedPins.entry_exe)' not found under $AppDest"
         }
 
         Copy-Item -LiteralPath (Join-Path $D2nExtract 'dcm2niix.exe') -Destination (Join-Path $PackageDir 'dcm2niix.exe')

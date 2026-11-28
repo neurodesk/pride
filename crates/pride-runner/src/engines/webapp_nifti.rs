@@ -1,8 +1,8 @@
 //! Generic declarative single-series NIfTI webapp engine (`dcm2niix` -> bundled CLI -> `pride-dicom`).
 //!
-//! Powers `apps/synthseg`, `apps/synthsr`, `apps/flames`, `apps/n4`, `apps/brainchop`, and any
-//! future single-series `neurodesk/webapps` manifest declaring a `[webapp]` pipeline section in
-//! `app.toml`.
+//! Powers `apps/synthseg`, `apps/synthsr`, `apps/flames`, `apps/n4`, `apps/brainchop`,
+//! `apps/totalsegmentator`, and any future single-series `neurodesk/webapps` manifest declaring a
+//! `[webapp]` pipeline section in `app.toml`.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::{OsStr, OsString};
@@ -1782,6 +1782,107 @@ mod tests {
                 assert!(
                     deriv.contains(&format!("(model={model})")),
                     "DerivationDescription must preserve Brainchop model provenance: {deriv}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn totalsegmentator_supports_fast_and_full_resolutions_and_records_provenance() {
+        for res_mode in ["fast", "full"] {
+            let temp = tempfile::tempdir().unwrap();
+            let bundle = temp.path().join("bundle");
+            let input_root = temp.path().join("in");
+            let output_root = temp.path().join("out");
+            fs::create_dir_all(bundle.join("totalsegmentator")).unwrap();
+            fs::create_dir_all(&input_root).unwrap();
+            fs::create_dir_all(&output_root).unwrap();
+
+            let src_nii = bundle.join("src.nii.gz");
+            write_nifti(&src_nii, (2, 2, 2), 2.0, 0.0, 100.0);
+            let lbl_nii = bundle.join("labels.nii.gz");
+            write_nifti(&lbl_nii, (2, 2, 2), 2.0, 0.0, 5.0);
+
+            let dcm2niix = bundle.join("dcm2niix");
+            write_mock_dcm2niix(&dcm2niix, &src_nii, "y");
+
+            let ts_exe = bundle.join("totalsegmentator").join("totalsegmentator");
+            fs::write(
+                &ts_exe,
+                format!(
+                    "#!/bin/sh\nset -eu\n[ \"$3\" = \"--task\" ]\n[ \"$4\" = \"total_mr\" ]\n[ \"$5\" = \"--resolution\" ]\n[ \"$6\" = \"{res_mode}\" ]\n[ \"$7\" = \"--offline\" ]\ncp \"{}\" \"$2/input_totalseg_total_mr.nii.gz\"\nprintf 'label\\tvolume_ml\\n5\\t500.0\\n' > \"$2/input_totalseg_total_mr_stats.tsv\"\n",
+                    lbl_nii.display()
+                ),
+            )
+            .unwrap();
+            fs::set_permissions(&ts_exe, fs::Permissions::from_mode(0o755)).unwrap();
+
+            let env = PrideEnvironment {
+                input_root,
+                output_root,
+                exporter: dcm2niix,
+            };
+            let guid = format!("ts-{res_mode}");
+            let ws = pride_core::paths::JobWorkspace::prepare(&env, &guid, "totalsegmentator-work")
+                .unwrap();
+            let exp = ws.input_dir.join("DICOM_0001");
+            fs::create_dir_all(&exp).unwrap();
+            write_t1w_slice(
+                &exp.join("t0.dcm"),
+                "2.25.8801",
+                "2.25.8802",
+                "2.25.8803",
+                "2.25.8810",
+                0.0,
+            );
+            write_t1w_slice(
+                &exp.join("t1.dcm"),
+                "2.25.8801",
+                "2.25.8802",
+                "2.25.8803",
+                "2.25.8811",
+                2.0,
+            );
+
+            let (cat, rep) = probe_directory(&exp, false).unwrap();
+            let inv = JobInvocation::parse(&guid, "2.25.8802", &[format!("resolution={res_mode}")])
+                .unwrap();
+            let manifest = load_test_manifest(
+                "totalsegmentator",
+                "totalsegmentator-cli",
+                "totalsegmentator/totalsegmentator.exe",
+            );
+            let opts = manifest.resolve_options(&inv).unwrap();
+            let role_override_applied = std::sync::atomic::AtomicBool::new(false);
+            let ctx = EngineContext {
+                manifest: &manifest,
+                bundle_dir: &bundle,
+                workspace: &ws,
+                export_dir: &exp,
+                catalog: &cat,
+                probe_report: &rep,
+                invocation: &inv,
+                resolved_options: &opts,
+                role_override_applied: &role_override_applied,
+            };
+            let outcome = run(&ctx).unwrap();
+            assert_eq!(outcome.published.len(), 2);
+            assert_eq!(
+                outcome.metrics.get("option_resolution"),
+                Some(&serde_json::json!(res_mode))
+            );
+            for path in &outcome.published {
+                let obj = open_file(path).unwrap();
+                let deriv = obj
+                    .element(tags::DERIVATION_DESCRIPTION)
+                    .unwrap()
+                    .to_str()
+                    .unwrap()
+                    .trim()
+                    .to_string();
+                assert!(
+                    deriv.contains(&format!("task=total_mr, resolution={res_mode}")),
+                    "DerivationDescription must preserve TotalSegmentator task/resolution: {deriv}"
                 );
             }
         }
