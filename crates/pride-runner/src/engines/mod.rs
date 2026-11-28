@@ -31,14 +31,26 @@ pub struct EngineContext<'a> {
     pub resolved_options: &'a BTreeMap<String, String>,
 }
 
+/// Structured result returned by each app execution engine for `job-summary.json`.
+#[derive(Debug, Clone, Default)]
+pub struct EngineOutcome {
+    /// Final published derived DICOM paths inside `output_dir` (empty for `probe`).
+    pub published: Vec<PathBuf>,
+    /// Freshly assigned `SeriesInstanceUID`(s) of published derived series.
+    pub published_series_uids: Vec<String>,
+    /// PHI-free diagnostic metrics (e.g. label coverage, valid-fit counts, mode).
+    pub metrics: BTreeMap<String, serde_json::Value>,
+}
+
 /// Return `true` when `app_id` has an implemented execution engine in `pride-runner`.
 pub fn is_supported_engine(app_id: &str) -> bool {
     SUPPORTED_ENGINE_IDS.contains(&app_id)
 }
 
-/// Dispatch the app declared in `ctx.manifest` and return the list of published output paths
-/// (empty for Phase 0 `probe`, which writes only `dicom-probe.json` under `work_dir`).
-pub fn execute_engine(ctx: &EngineContext<'_>) -> Result<Vec<PathBuf>> {
+/// Dispatch the app declared in `ctx.manifest` and return an [`EngineOutcome`] containing
+/// published paths and PHI-free diagnostic metrics (empty `published` for Phase 0 `probe`, which
+/// writes only `dicom-probe.json` under `work_dir`).
+pub fn execute_engine(ctx: &EngineContext<'_>) -> Result<EngineOutcome> {
     match ctx.manifest.id.as_str() {
         "probe" => {
             let probe_path = ctx.workspace.work_dir.join("dicom-probe.json");
@@ -51,7 +63,16 @@ pub fn execute_engine(ctx: &EngineContext<'_>) -> Result<Vec<PathBuf>> {
                 ctx.resolved_options,
                 probe_path.display()
             );
-            Ok(Vec::new())
+            let mut metrics = BTreeMap::new();
+            metrics.insert(
+                "probed_series_count".to_string(),
+                serde_json::json!(ctx.probe_report.series.len()),
+            );
+            Ok(EngineOutcome {
+                published: Vec::new(),
+                published_series_uids: Vec::new(),
+                metrics,
+            })
         }
         "qsmxt" => qsmxt::run(ctx),
         "synthseg" => synthseg::run(ctx),

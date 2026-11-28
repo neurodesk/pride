@@ -43,6 +43,9 @@ pub struct JobWorkspace {
 }
 
 const GUID_LOCK_DIR_NAME: &str = ".pride-job.lock";
+/// Marker file placed inside `<app>-work` while a job is actively executing so `gc` never touches
+/// an in-progress workspace.
+pub const ACTIVE_JOB_MARKER_NAME: &str = ".pride-job-active";
 
 impl JobWorkspace {
     /// Prepare a fresh job workspace with an atomic GUID-level reservation (`<input_dir>/.pride-job.lock`)
@@ -580,6 +583,94 @@ fn is_valid_dicom_export_dir_name(name: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
 }
 
+/// Maximum conservative path length for simplifying Windows verbatim (`\\?\`) paths so legacy
+/// Win32 / .NET Framework tools (`PrideImportExport_win_cs.exe`, `dcm2niix`, etc.) stay safely
+/// below `MAX_PATH` (260).
+const WINDOWS_SAFE_LEGACY_PATH_LEN: usize = 248;
+
+fn is_windows_reserved_device_name(component: &str) -> bool {
+    let stem = component.split('.').next().unwrap_or(component);
+    let upper = stem.to_ascii_uppercase();
+    matches!(
+        upper.as_str(),
+        "CON"
+            | "PRN"
+            | "AUX"
+            | "NUL"
+            | "COM1"
+            | "COM2"
+            | "COM3"
+            | "COM4"
+            | "COM5"
+            | "COM6"
+            | "COM7"
+            | "COM8"
+            | "COM9"
+            | "LPT1"
+            | "LPT2"
+            | "LPT3"
+            | "LPT4"
+            | "LPT5"
+            | "LPT6"
+            | "LPT7"
+            | "LPT8"
+            | "LPT9"
+    )
+}
+
+/// Strip a Windows verbatim path prefix (`\\?\C:\...` -> `C:\...`, `\\?\UNC\server\share\...` ->
+/// `\\server\share\...`) when the resulting path is safe for legacy Win32 and .NET Framework APIs.
+///
+/// Paths that cannot be safely simplified (e.g. `\\?\Volume{...}`, paths `>= 248` UTF-16 code
+/// units, or components with trailing spaces/dots or reserved DOS device names) are returned
+/// unchanged. Canonical paths should still be used internally for symlink/containment checks; call
+/// this helper immediately before passing paths to external child tools.
+pub fn strip_windows_verbatim(path: &Path) -> PathBuf {
+    let Some(s) = path.to_str() else {
+        return path.to_path_buf();
+    };
+    let Some(rest) = s.strip_prefix(r"\\?\") else {
+        return path.to_path_buf();
+    };
+
+    let (candidate, check_slice) =
+        if rest.len() >= 4 && rest.as_bytes()[..4].eq_ignore_ascii_case(br"UNC\") {
+            let unc_body = &rest[4..];
+            if unc_body.is_empty() {
+                return path.to_path_buf();
+            }
+            (format!(r"\\{unc_body}"), unc_body)
+        } else if rest.len() >= 3
+            && rest.as_bytes()[0].is_ascii_alphabetic()
+            && rest.as_bytes()[1] == b':'
+            && rest.as_bytes()[2] == b'\\'
+        {
+            (rest.to_string(), &rest[3..])
+        } else {
+            return path.to_path_buf();
+        };
+
+    if candidate.encode_utf16().count() >= WINDOWS_SAFE_LEGACY_PATH_LEN || candidate.contains('/') {
+        return path.to_path_buf();
+    }
+
+    for comp in check_slice.split('\\') {
+        if comp.is_empty() {
+            continue;
+        }
+        if comp == "."
+            || comp == ".."
+            || comp.ends_with('.')
+            || comp.ends_with(' ')
+            || is_windows_reserved_device_name(comp)
+        {
+            return path.to_path_buf();
+        }
+    }
+
+    PathBuf::from(candidate)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -668,5 +759,38 @@ mod tests {
                 Path::new(r"\\?\c:\replay\é\out")
             ));
         }
+    }
+
+    #[test]
+    fn strip_windows_verbatim_simplifies_safe_drive_and_unc_paths_and_preserves_unsafe_ones() {
+        assert_eq!(
+            strip_windows_verbatim(Path::new(r"\\?\G:\Pride\PrideInternalInputseries\job_1")),
+            PathBuf::from(r"G:\Pride\PrideInternalInputseries\job_1")
+        );
+        assert_eq!(
+            strip_windows_verbatim(Path::new(r"\\?\UNC\fileserver\pride\job_1")),
+            PathBuf::from(r"\\fileserver\pride\job_1")
+        );
+        assert_eq!(
+            strip_windows_verbatim(Path::new(r"\\?\unc\fileserver\pride\job_1")),
+            PathBuf::from(r"\\fileserver\pride\job_1")
+        );
+        // Non-verbatim paths pass through unchanged.
+        assert_eq!(
+            strip_windows_verbatim(Path::new("/tmp/pride/job_1")),
+            PathBuf::from("/tmp/pride/job_1")
+        );
+        // Volume GUID paths, trailing spaces/dots, reserved DOS device names, and long paths stay verbatim.
+        let vol = Path::new(r"\\?\Volume{12345678-1234-1234-1234-1234567890ab}\job");
+        assert_eq!(strip_windows_verbatim(vol), vol);
+        let trailing_space = Path::new(r"\\?\C:\pride\bad ");
+        assert_eq!(strip_windows_verbatim(trailing_space), trailing_space);
+        let reserved = Path::new(r"\\?\C:\pride\CON\job");
+        assert_eq!(strip_windows_verbatim(reserved), reserved);
+        let long_path = format!(r"\\?\C:\pride\{}", "a".repeat(250));
+        assert_eq!(
+            strip_windows_verbatim(Path::new(&long_path)),
+            PathBuf::from(&long_path)
+        );
     }
 }

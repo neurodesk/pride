@@ -9,7 +9,7 @@ for reproducible offline `-VcRuntimeDir` + `-VcRuntimeChecksums` SynthSeg bundle
 ./scripts/export-vc-runtime.ps1 -FromPinnedRedist -OutDir dist\vc-runtime -Force
 ./scripts/build-bundle.ps1 -App synthseg `
     -VcRuntimeDir dist\vc-runtime `
-    -VcRuntimeChecksums apps\synthseg\vc-runtime-14.44.35211.0.sha256 `
+    -VcRuntimeChecksums packaging\vc-runtime\vc-runtime-14.44.35211.0.sha256 `
     -OutDir dist\synthseg -Zip dist\neurodesk-pride-synthseg-windows-x64.zip -Force
 #>
 param(
@@ -37,8 +37,8 @@ $PinnedVcRedistUrl    = 'https://download.visualstudio.microsoft.com/download/pr
 $PinnedVcRedistSha256 = 'CC0FF0EB1DC3F5188AE6300FAEF32BF5BEEBA4BDD6E8E445A9184072096B713B'
 
 $RepoRoot = (Resolve-Path -LiteralPath (Join-Path $PSScriptRoot '..')).Path
-$PinnedChecksumsFile = Join-Path $RepoRoot 'apps\synthseg\vc-runtime-14.44.35211.0.sha256'
-$PinnedNoticeFile    = Join-Path $RepoRoot 'apps\synthseg\VC_REDIST_NOTICE.txt'
+$PinnedChecksumsFile = Join-Path $RepoRoot 'packaging\vc-runtime\vc-runtime-14.44.35211.0.sha256'
+$PinnedNoticeFile    = Join-Path $RepoRoot 'packaging\vc-runtime\VC_REDIST_NOTICE.txt'
 
 function Resolve-FullNormalizedPath([string]$RawPath) {
     $Resolved = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($RawPath)
@@ -232,7 +232,7 @@ try {
         }
         Copy-Item -LiteralPath $PinnedNoticeFile -Destination (Join-Path $StageDir $VcNoticeName) -Force
 
-        # Verify every extracted file strictly against the committed apps\synthseg\vc-runtime-14.44.35211.0.sha256!
+        # Verify every extracted file strictly against the committed packaging\vc-runtime\vc-runtime-14.44.35211.0.sha256!
         foreach ($Line in Get-Content -LiteralPath $PinnedChecksumsFile) {
             $Trimmed = $Line.Trim()
             if ([string]::IsNullOrWhiteSpace($Trimmed) -or $Trimmed.StartsWith('#')) { continue }

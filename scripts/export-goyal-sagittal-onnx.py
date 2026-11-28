@@ -80,32 +80,45 @@ def main() -> int:
 
     spec = (tf.TensorSpec(shape, tf.float32, name="input"),)
     args.output.parent.mkdir(parents=True, exist_ok=True)
-    tf2onnx.convert.from_keras(
-        model,
-        input_signature=spec,
-        opset=args.opset,
-        output_path=str(args.output),
-    )
-
-    # Verify numerical parity on whitened synthetic knee-like input.
-    rng = np.random.default_rng(42)
-    raw = rng.uniform(0.0, 1000.0, size=shape).astype(np.float32)
-    sample = ((raw - float(np.mean(raw))) / (float(np.std(raw)) + 1e-8)).astype(np.float32)
-
-    keras_out = model(sample, training=False).numpy()
-    sess = ort.InferenceSession(str(args.output), providers=["CPUExecutionProvider"])
-    in_name = sess.get_inputs()[0].name
-    onnx_out = sess.run(None, {in_name: sample})[0]
-    if keras_out.shape != onnx_out.shape:
-        print(
-            f"Output shape mismatch: keras={keras_out.shape}, onnx={onnx_out.shape}",
-            file=sys.stderr,
+    staged_output = args.output.with_name(f".{args.output.name}.tmp")
+    try:
+        tf2onnx.convert.from_keras(
+            model,
+            input_signature=spec,
+            opset=args.opset,
+            output_path=str(staged_output),
         )
-        return 1
-    max_abs_diff = float(np.max(np.abs(keras_out - onnx_out)))
-    if max_abs_diff > 1e-4:
-        print(f"Parity check FAILED: max_abs_diff={max_abs_diff:.6g} > 1e-4", file=sys.stderr)
-        return 1
+
+        # Verify numerical parity on whitened synthetic knee-like input before publishing.
+        rng = np.random.default_rng(42)
+        raw = rng.uniform(0.0, 1000.0, size=shape).astype(np.float32)
+        sample = ((raw - float(np.mean(raw))) / (float(np.std(raw)) + 1e-8)).astype(np.float32)
+
+        keras_out = model(sample, training=False).numpy()
+        sess = ort.InferenceSession(str(staged_output), providers=["CPUExecutionProvider"])
+        in_name = sess.get_inputs()[0].name
+        onnx_out = sess.run(None, {in_name: sample})[0]
+        if keras_out.shape != onnx_out.shape:
+            print(
+                f"Output shape mismatch: keras={keras_out.shape}, onnx={onnx_out.shape}",
+                file=sys.stderr,
+            )
+            return 1
+        if not np.all(np.isfinite(keras_out)) or not np.all(np.isfinite(onnx_out)):
+            print(
+                "Parity check FAILED: non-finite (NaN or Inf) values detected in Keras or ONNX output",
+                file=sys.stderr,
+            )
+            return 1
+        max_abs_diff = float(np.max(np.abs(keras_out - onnx_out)))
+        if not np.isfinite(max_abs_diff) or max_abs_diff > 1e-4:
+            print(f"Parity check FAILED: max_abs_diff={max_abs_diff:.6g} > 1e-4", file=sys.stderr)
+            return 1
+
+        staged_output.replace(args.output)
+    finally:
+        if staged_output.exists():
+            staged_output.unlink()
 
     digest = hashlib.sha256(args.output.read_bytes()).hexdigest()
     print(f"Exported:      {args.output}")

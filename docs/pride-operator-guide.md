@@ -24,8 +24,8 @@ Philips PRIDE scanner hosts are offline Windows systems with a fixed folder cont
 | Package | Install Folder | Minimum Free RAM | Visual C++ Runtime | Typical Runtime |
 | :--- | :--- | :---: | :--- | :--- |
 | **Phase 0 Probe** (`probe`) | `inlineNeurodeskProbe` | 512 MiB | None (`+crt-static`) | < 10 s |
-| **QSMxT** (`qsmxt`) | `inlineQSMxTPride` | 4 GiB | None (`+crt-static`) | 1–5 min |
-| **SynthSeg 2.0** (`synthseg`) | `inlineSynthSegPride` | 8 GiB | App-local VC++ 14.40+ bundled inside `synthseg\` | 1–4 min (`fast`) |
+| **QSMxT** (`qsmxt`) | `inlineQSMxTPride` | 4 GiB | App-local pinned VC++ 14.44.35211.0 DLLs bundled inside `inlineQSMxTPride\` (required by upstream `qsmxt.exe`) | 1–5 min |
+| **SynthSeg 2.0** (`synthseg`) | `inlineSynthSegPride` | 8 GiB | App-local pinned VC++ 14.44.35211.0 DLLs bundled in `inlineSynthSegPride\` and `synthseg\app\node_modules\onnxruntime-node\bin\napi-v6\win32\x64\` | 1–4 min (`fast`) |
 | **QIBA MSK** (`qiba-msk`) | `inlineQibaMskPride` | 4 GiB | None (pure-Rust `tract-onnx`, `+crt-static`) | 1–3 min |
 
 ---
@@ -59,10 +59,12 @@ Philips PRIDE scanner hosts are offline Windows systems with a fixed folder cont
        <App>.xml
      BUNDLE-MANIFEST.txt
    ```
-4. **Copy to the Philips PRIDE deployment directory** (`E:\Research\PRIDE`, which maps to `G:\Pride`):
-   - Copy `<install_dir>\` into `E:\Research\PRIDE\<install_dir>\`.
-   - Copy `packageconfiguration\<App>.xml` into `E:\Research\PRIDE\packageconfiguration\`.
-   - **When upgrading an existing package:** delete and replace the entire `<install_dir>\` folder rather than merging files on top of an older installation.
+4. **Install into the Philips PRIDE deployment directory** (`E:\Research\PRIDE`, which maps to `G:\Pride`):
+   - **Recommended automated installer** (verifies `BUNDLE-MANIFEST.txt`, swaps `<install_dir>\` atomically with backup/rollback, installs `packageconfiguration\<App>.xml`, and runs `pride-runner.exe self-check`):
+     ```powershell
+     .\scripts\install-bundle.ps1 -Bundle .\bundle -PrideRoot E:\Research\PRIDE
+     ```
+   - **Or manually:** copy `<install_dir>\` into `E:\Research\PRIDE\<install_dir>\` (when upgrading, delete and replace the entire `<install_dir>\` folder rather than merging files) and copy `packageconfiguration\<App>.xml` into `E:\Research\PRIDE\packageconfiguration\`.
 5. **Run the offline preflight self-check** on the scanner host before running any patient exam:
    ```powershell
    & G:\Pride\<install_dir>\pride-runner.exe self-check --manifest G:\Pride\<install_dir>\app.toml
@@ -97,7 +99,7 @@ Select the required input series in the PRIDE browser and launch the correspondi
 - **Verification on first session:** Overlay `SynthSeg 2.0 labels` slice-by-slice against the source T1 and confirm left-hemisphere labels (e.g., `17` = left hippocampus) lie on the patient's **left** side.
 
 ### `Inline QSMxT Pride` (`QSMxT.xml`)
-- **Select:** 1 to 8 Classic MR multi-echo GRE series containing magnitude + phase (or real + imaginary) images.
+- **Select:** 1 to 8 Classic MR multi-echo GRE series containing **magnitude and phase** images (the provenance gate requires Classic MR magnitude + phase candidates).
 - **Configuration:** Controlled by `G:\Pride\inlineQSMxTPride\pipeline-default.toml` (keep `export_dicom = false` so `pride-runner` writes and publishes the derived DICOM).
 - **Output:** `S01_IM_0001.dcm` .. — derived Classic MR quantitative susceptibility map (`QSM susceptibility map`) with unsigned 16-bit pixels (`PixelPaddingValue = 0`), public `RescaleSlope`/`RescaleIntercept`, `RealWorldValueMappingSequence` with UCUM `10*-6` (ppm), and consistent Philips private scaling.
 
@@ -130,7 +132,15 @@ Every job keeps full diagnostics under `G:\Pride\PrideInternalInputseries\<guid>
 | `<app>-work\pride-export.log` | Exact output of `PrideImportExport_win_cs.exe`. |
 | `<app>-work\dcm2niix.log` / `dicom-convert.log` | NIfTI / BIDS conversion output. |
 | `<app>-work\synthseg.log` / `qsmxt-run.log` | Processing runtime, peak memory, and step logs. |
+| `<app>-work\job-summary.json` | Shareable, PHI-free JSON summary (stage timings, `PACKAGE-MANIFEST.txt` SHA-256, coverage/valid-fit metrics, published UIDs, and stable failure code). |
 | `<app>-work\derived-dicom\` | Permanent retained copy of every `S<nn>_IM_<nnnn>.dcm` copied to `PrideInternalOutputseries\<guid>`. |
+
+To reclaim disk space from aged completed workspaces on `G:` without touching active jobs or `.pride-job.lock` reservations:
+
+```powershell
+& G:\Pride\inlineNeurodeskProbe\pride-runner.exe gc --older-than-days 30 --dry-run
+& G:\Pride\inlineNeurodeskProbe\pride-runner.exe gc --older-than-days 30
+```
 
 ### Common Errors & Resolutions
 

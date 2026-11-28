@@ -75,7 +75,24 @@ try {
         throw "Expected standalone ZIP '$ValidZip' to be created"
     }
 
-    Write-Host 'All bundle-script containment regression checks passed.'
+    # 4. install-bundle.ps1 fresh install + atomic upgrade into a clean PRIDE root must pass self-check.
+    $InstallScript = Join-Path $RepoRoot 'scripts' 'install-bundle.ps1'
+    $PrideRoot = Join-Path $Work 'pride-root'
+    & $InstallScript -Bundle $ValidBundle -PrideRoot $PrideRoot
+    if (-not (Test-Path -LiteralPath (Join-Path $PrideRoot 'inlineNeurodeskProbe\pride-runner.exe') -PathType Leaf)) {
+        throw "install-bundle.ps1 did not install inlineNeurodeskProbe"
+    }
+    if (-not (Test-Path -LiteralPath (Join-Path $PrideRoot 'packageconfiguration\Probe.xml') -PathType Leaf)) {
+        throw "install-bundle.ps1 did not install packageconfiguration\Probe.xml"
+    }
+    # Re-installing (upgrade) must replace cleanly with zero leftover backup/staging dirs.
+    & $InstallScript -Bundle $ValidBundle -PrideRoot $PrideRoot
+    $Leftover = @(Get-ChildItem -LiteralPath $PrideRoot -Force | Where-Object { $_.Name -like '.install-*' })
+    if ($Leftover.Count -ne 0) {
+        throw "install-bundle.ps1 left temporary install directories behind: $($Leftover.Name -join ', ')"
+    }
+
+    Write-Host 'All bundle-script containment and installer regression checks passed.'
 }
 finally {
     Pop-Location -ErrorAction SilentlyContinue
