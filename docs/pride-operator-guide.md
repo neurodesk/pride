@@ -13,7 +13,7 @@ Philips PRIDE scanner hosts are offline Windows systems with a fixed folder cont
 | Path on Philips Host | Purpose |
 | :--- | :--- |
 | `E:\Research\PRIDE` (mapped to `G:\Patch` / `G:\Pride`) | Root deployment directory for PRIDE packages and `packageconfiguration\` XML files. |
-| `G:\Pride\<install_dir>\` | Per-app installation folder (`inlineNeurodeskProbe`, `inlineSynthSegPride`, `inlineQSMxTPride`, `inlineQibaMskPride`). |
+| `G:\Pride\<install_dir>\` | Per-app installation folder (`inlineNeurodeskProbe`, `inlineSynthSegPride`, `inlineSynthSRPride`, `inlineFLAMeSPride`, `inlineN4Pride`, `inlineQSMxTPride`, `inlineQibaMskPride`). |
 | `G:\Pride\packageconfiguration\<App>.xml` | PRIDE XML package registration file (generated from `app.toml`). |
 | `C:\Program Files (x86)\PMS\Mipnet91x64\PrideImportExport_win_cs.exe` | Philips PRIDE DICOM import/export utility (installed by Philips PRIDE). |
 | `G:\Pride\PrideInternalInputseries\<guid>\` | Per-job input workspace: contains `pride-launch.log`, `DICOM_<id>\`, and `<app>-work\`. |
@@ -26,6 +26,9 @@ Philips PRIDE scanner hosts are offline Windows systems with a fixed folder cont
 | **Phase 0 Probe** (`probe`) | `inlineNeurodeskProbe` | 512 MiB | None (`+crt-static`) | < 10 s |
 | **QSMxT** (`qsmxt`) | `inlineQSMxTPride` | 4 GiB | App-local pinned VC++ 14.44.35211.0 DLLs bundled inside `inlineQSMxTPride\` (required by upstream `qsmxt.exe`) | 1–5 min |
 | **SynthSeg 2.0** (`synthseg`) | `inlineSynthSegPride` | 8 GiB | App-local pinned VC++ 14.44.35211.0 DLLs bundled in `inlineSynthSegPride\` and `synthseg\app\node_modules\onnxruntime-node\bin\napi-v6\win32\x64\` | 1–4 min (`fast`) |
+| **SynthSR** (`synthsr`) | `inlineSynthSRPride` | 12 GiB | App-local pinned VC++ 14.44.35211.0 DLLs bundled in `inlineSynthSRPride\` and `synthsr\` (note: `synthsr.exe` also links Windows `dxgi.dll` at load time, present on Desktop Windows scanner consoles) | 2–6 min (CPU) |
+| **FLAMeS** (`flames`) | `inlineFLAMeSPride` | 8 GiB | App-local pinned VC++ 14.44.35211.0 DLLs bundled in `inlineFLAMeSPride\` and `flames\app\node_modules\onnxruntime-node\bin\napi-v6\win32\x64\` | 1–5 min (`folds=1`) / 5–20 min (`folds=5`) |
+| **N4 Bias Correction** (`n4`) | `inlineN4Pride` | 4 GiB | None (pure WASM + static Node launcher + static `dcm2niix.exe`) | 1–3 min |
 | **QIBA MSK** (`qiba-msk`) | `inlineQibaMskPride` | 4 GiB | None (pure-Rust `tract-onnx`, `+crt-static`) | 1–3 min |
 
 ---
@@ -97,6 +100,20 @@ Select the required input series in the PRIDE browser and launch the correspondi
 - **Select:** **Exactly 1** Classic MR 3D T1-weighted series. Enhanced MR and multi-series selections are rejected with an explicit error before processing.
 - **Output:** `S01_IM_0001.dcm` .. — derived Classic MR series (`SynthSeg 2.0 labels`) on the source slice geometry using FreeSurfer label IDs.
 - **Verification on first session:** Overlay `SynthSeg 2.0 labels` slice-by-slice against the source T1 and confirm left-hemisphere labels (e.g., `17` = left hippocampus) lie on the patient's **left** side.
+
+### `Inline SynthSR Pride` (`SynthSR.xml`)
+- **Select:** **Exactly 1** Classic MR brain series (any clinical contrast / slice thickness). Enhanced MR and multi-series selections are rejected before processing.
+- **Output:** `S01_IM_0001.dcm` .. — derived 1 mm isotropic synthetic T1w Classic MR intensity series (`SynthSR 1mm synthetic T1w`) written on the NIfTI 1 mm slice grid (`nifti-grid`) with `PixelPaddingValue = 0`, percentile display window (`WindowWidth >= 1`), and source `FrameOfReferenceUID` preserved whenever physical overlap with the source stack is confirmed (`>= 50%`).
+- **Clinical / Research Warning:** SynthSR generates synthetic anatomy and **may alter or fill focal lesions**. Never use synthetic images for diagnostic interpretation; always retain and review the original acquired scan.
+
+### `Inline FLAMeS Pride` (`FLAMeS.xml`)
+- **Select:** **Exactly 1** Classic MR FLAIR brain series.
+- **Options:** `folds=1` (default, fast single-fold) or `folds=5` (full 5-fold ensemble; wall-clock timeout extended to 3600 s).
+- **Output:** `S01_IM_0001.dcm` .. — derived Classic MR white-matter lesion mask (`FLAMeS WM lesion mask`) resampled onto the source FLAIR slices. Healthy brains with 0 detected lesions legitimately publish an all-zero label mask, whereas `NaN`, non-integer, or physically shifted outputs are rejected before publication.
+
+### `Inline N4 Bias Correction Pride` (`N4.xml`)
+- **Select:** **Exactly 1** Classic MR 3D volume.
+- **Output:** `S01_IM_0001.dcm` .. — derived N4ITK bias-field-corrected Classic MR intensity series (`N4 bias-corrected`) resampled onto the source slice stack with `PixelPaddingValue = 0`, percentile display window (`WindowWidth >= 1`), and consistent Philips private scaling.
 
 ### `Inline QSMxT Pride` (`QSMxT.xml`)
 - **Select:** 1 to 8 Classic MR multi-echo GRE series containing **magnitude and phase** images (the provenance gate requires Classic MR magnitude + phase candidates).

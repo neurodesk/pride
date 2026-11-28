@@ -1,0 +1,1457 @@
+//! Generic declarative single-series NIfTI webapp engine (`dcm2niix` -> bundled CLI -> `pride-dicom`).
+//!
+//! Powers `apps/synthseg`, `apps/synthsr`, `apps/flames`, `apps/n4`, and any future single-series
+//! `neurodesk/webapps` manifest declaring a `[webapp]` pipeline section in `app.toml`.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::ffi::{OsStr, OsString};
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use anyhow::{bail, Context, Result};
+use pride_core::manifest::{
+    strip_nifti_extension_ci, OutputEncodingKind, WebappGridCheck, WebappGridMode,
+    WebappOutputSpec, WebappPipelineSpec,
+};
+use pride_core::paths::strip_windows_verbatim;
+use pride_core::process::{
+    run_captured_status_with_env_and_timeout, CHILD_ENV_SCRUB_LIST, DEFAULT_ENGINE_TIMEOUT,
+};
+use pride_core::publish::publish_derived_dicoms_with_validator;
+use pride_core::roles::{assign_input_roles, SeriesRoleCandidate};
+use pride_dicom::catalog::MrStorageKind;
+use pride_dicom::grid::{norm, NiftiVolume};
+use pride_dicom::writer::{
+    validate_derived_classic_mr_files_for_mode, write_derived_classic_series_with_report,
+    write_nifti_grid_classic_series_aligned, DerivedOutputMode,
+};
+
+use super::{resolve_bundled_asset, EngineContext, EngineOutcome};
+
+/// Execute a declarative `[webapp]` NIfTI pipeline:
+/// 1. Collect the single validated Classic MR slice stack.
+/// 2. Convert DICOM to NIfTI with bundled `dcm2niix` (with scrubbed child env + private temp dir)
+///    and validate the single 3D NIfTI before invoking the webapp CLI.
+/// 3. Expand the allowlisted argv template and run the bundled webapp CLI with `ORT_DISABLE_TELEMETRY=1`,
+///    scrubbed Node/linker variables, private `<work_dir>/tmp`, and wall-clock timeout.
+/// 4. Deterministically locate the expected output NIfTI, convert to Classic MR DICOM (`LabelMap`
+///    or `IntensityImage`, `SourceSlices` or `NiftiGrid`), enforce physical coverage + valid-voxel
+///    + optional non-zero gates, validate staged copies, and publish atomically.
+pub fn run(ctx: &EngineContext<'_>) -> Result<EngineOutcome> {
+    let webapp = ctx.manifest.webapp.as_ref().ok_or_else(|| {
+        anyhow::anyhow!(
+            "app '{}' invoked generic webapp_nifti engine without a [webapp] manifest section",
+            ctx.manifest.id
+        )
+    })?;
+    let output_spec = ctx.manifest.outputs.first().ok_or_else(|| {
+        anyhow::anyhow!(
+            "app '{}' webapp manifest declares zero [[outputs]] entries",
+            ctx.manifest.id
+        )
+    })?;
+
+    let cli_exe = strip_windows_verbatim(&resolve_bundled_asset(
+        ctx.manifest,
+        ctx.bundle_dir,
+        &webapp.cli_asset_id,
+    )?);
+    let dcm2niix_exe = strip_windows_verbatim(&resolve_bundled_asset(
+        ctx.manifest,
+        ctx.bundle_dir,
+        &webapp.dcm2niix_asset_id,
+    )?);
+
+    if ctx.catalog.series.len() != 1 {
+        bail!(
+            "app '{}' expects exactly 1 exported Classic MR series; found {}",
+            ctx.manifest.id,
+            ctx.catalog.series.len()
+        );
+    }
+    let Some((series_uid, frames)) = ctx.catalog.series.iter().next() else {
+        bail!(
+            "app '{}' export catalog contains no MR series",
+            ctx.manifest.id
+        );
+    };
+    if !ctx.manifest.inputs.roles.is_empty() {
+        let first = frames.first();
+        let candidate = SeriesRoleCandidate {
+            series_uid: series_uid.clone(),
+            series_description: first.and_then(|f| f.series_description.clone()),
+            protocol_name: first.and_then(|f| f.protocol_name.clone()),
+            contrast_count: 1,
+        };
+        assign_input_roles(&ctx.manifest.inputs.roles, &[candidate]).with_context(|| {
+            format!(
+                "matching exported series '{}' against declared [[inputs.roles]] for app '{}'",
+                series_uid, ctx.manifest.id
+            )
+        })?;
+    }
+    let mut reference_slices = Vec::with_capacity(frames.len());
+    let mut seen_paths = BTreeSet::new();
+    for frame in frames {
+        if frame.storage_kind != MrStorageKind::ClassicMr {
+            bail!(
+                "app '{}' requires Classic MR Image Storage; found {:?} at {}",
+                ctx.manifest.id,
+                frame.storage_kind,
+                frame.path.display()
+            );
+        }
+        if seen_paths.insert(frame.path.clone()) {
+            reference_slices.push(frame.path.clone());
+        }
+    }
+    reference_slices.sort();
+    if reference_slices.is_empty() {
+        bail!("no Classic MR slices found for app '{}'", ctx.manifest.id);
+    }
+
+    let child_tmp = ctx.workspace.work_dir.join("tmp");
+    fs::create_dir(&child_tmp).with_context(|| {
+        format!(
+            "creating exclusive private child temp directory {}",
+            child_tmp.display()
+        )
+    })?;
+    let child_tmp_cli = strip_windows_verbatim(&child_tmp);
+    let child_envs: [(&OsStr, &OsStr); 4] = [
+        (OsStr::new("ORT_DISABLE_TELEMETRY"), OsStr::new("1")),
+        (OsStr::new("TEMP"), child_tmp_cli.as_os_str()),
+        (OsStr::new("TMP"), child_tmp_cli.as_os_str()),
+        (OsStr::new("TMPDIR"), child_tmp_cli.as_os_str()),
+    ];
+
+    let nifti_dir = ctx.workspace.work_dir.join("nifti");
+    fs::create_dir(&nifti_dir)
+        .with_context(|| format!("creating exclusive {}", nifti_dir.display()))?;
+    let nifti_dir_cli = strip_windows_verbatim(&nifti_dir);
+    let export_dir_cli = strip_windows_verbatim(ctx.export_dir);
+    let dcm2niix_log = ctx.workspace.work_dir.join("dcm2niix.log");
+    // Ignore host dcm2niix defaults (-g i) and use built-in compression (-z i).
+    // For IntensityImage outputs (e.g. N4, SynthSR), disable Philips precise float scaling (-p n)
+    // so derived intensity ranges stay in native scanner display units rather than sub-unit FP
+    // values that compress against the DICOM WindowWidth >= 1 floor.
+    let philips_precise_flag = match output_spec.encoding {
+        OutputEncodingKind::IntensityImage => "n",
+        _ => "y",
+    };
+    let dcm2niix_status = run_captured_status_with_env_and_timeout(
+        &dcm2niix_exe,
+        [
+            OsStr::new("-g"),
+            OsStr::new("i"),
+            OsStr::new("-z"),
+            OsStr::new("i"),
+            OsStr::new("-p"),
+            OsStr::new(philips_precise_flag),
+            OsStr::new("-o"),
+            nifti_dir_cli.as_os_str(),
+            OsStr::new("-f"),
+            OsStr::new("input"),
+            export_dir_cli.as_os_str(),
+        ],
+        &child_envs,
+        CHILD_ENV_SCRUB_LIST,
+        &dcm2niix_log,
+        Some(DEFAULT_ENGINE_TIMEOUT),
+    )
+    .context("converting DICOM series to NIfTI with dcm2niix")?;
+    if !dcm2niix_status.success() {
+        bail!(
+            "dcm2niix failed with {dcm2niix_status}; see {}",
+            dcm2niix_log.display()
+        );
+    }
+
+    let input_nifti = find_single_nifti(&nifti_dir)?;
+    // Validate converted 3D single-file NIfTI geometry and readability BEFORE invoking the webapp CLI.
+    let input_volume = NiftiVolume::read_confined_single_file(&nifti_dir, &input_nifti)
+        .with_context(|| {
+            format!(
+                "validating dcm2niix NIfTI output {} before invoking '{}'",
+                input_nifti.display(),
+                ctx.manifest.id
+            )
+        })?;
+
+    let webapp_out_dir = ctx.workspace.work_dir.join("webapp-output");
+    fs::create_dir(&webapp_out_dir)
+        .with_context(|| format!("creating exclusive {}", webapp_out_dir.display()))?;
+
+    let input_nifti_cli = strip_windows_verbatim(&input_nifti);
+    let webapp_out_dir_cli = strip_windows_verbatim(&webapp_out_dir);
+    let output_file_target = match &webapp.output {
+        WebappOutputSpec::File { filename } => Some(webapp_out_dir.join(filename)),
+        _ => None,
+    };
+    let output_file_cli = output_file_target.as_deref().map(strip_windows_verbatim);
+
+    let expanded_args = expand_webapp_args(
+        webapp,
+        &input_nifti_cli,
+        &webapp_out_dir_cli,
+        output_file_cli.as_deref(),
+        ctx.resolved_options,
+    )?;
+
+    let cli_log = ctx
+        .workspace
+        .work_dir
+        .join(format!("{}.log", ctx.manifest.id));
+    let timeout = webapp
+        .timeout_secs
+        .map(Duration::from_secs)
+        .unwrap_or(DEFAULT_ENGINE_TIMEOUT);
+    let cli_status = run_captured_status_with_env_and_timeout(
+        &cli_exe,
+        &expanded_args,
+        &child_envs,
+        CHILD_ENV_SCRUB_LIST,
+        &cli_log,
+        Some(timeout),
+    )
+    .with_context(|| format!("running '{}' webapp CLI", ctx.manifest.id))?;
+    if !cli_status.success() {
+        bail!(
+            "'{}' webapp CLI failed with {cli_status}; see {}",
+            ctx.manifest.id,
+            cli_log.display()
+        );
+    }
+
+    let output_nifti = resolve_webapp_output_nifti(&input_nifti, &webapp_out_dir, &webapp.output)?;
+    let output_volume = NiftiVolume::read_confined_single_file(&webapp_out_dir, &output_nifti)
+        .with_context(|| {
+            format!(
+                "reading '{}' output {}",
+                ctx.manifest.id,
+                output_nifti.display()
+            )
+        })?;
+    verify_output_grid_against_input(&input_volume, &output_volume, webapp, &ctx.manifest.id)?;
+
+    let mode = match output_spec.encoding {
+        OutputEncodingKind::LabelMap => DerivedOutputMode::LabelMap {
+            series_description: output_spec.series_description.clone(),
+            image_type: webapp.image_type.clone(),
+            derivation_description: webapp.derivation_description.clone(),
+        },
+        OutputEncodingKind::IntensityImage => DerivedOutputMode::IntensityImage {
+            series_description: output_spec.series_description.clone(),
+            image_type: webapp.image_type.clone(),
+            derivation_description: webapp.derivation_description.clone(),
+        },
+        other => bail!(
+            "webapp '{}' declared unsupported output encoding {:?}",
+            ctx.manifest.id,
+            other
+        ),
+    };
+
+    let report = match webapp.grid_mode {
+        WebappGridMode::SourceSlices => write_derived_classic_series_with_report(
+            &output_volume,
+            &reference_slices,
+            &ctx.workspace.derived_dir,
+            1,
+            &mode,
+        ),
+        WebappGridMode::NiftiGrid => write_nifti_grid_classic_series_aligned(
+            &output_volume,
+            &reference_slices,
+            &ctx.workspace.derived_dir,
+            1,
+            &mode,
+            true,
+        ),
+    }
+    .with_context(|| {
+        format!(
+            "writing '{}' derived Classic MR DICOMs from {}",
+            ctx.manifest.id,
+            output_nifti.display()
+        )
+    })?;
+
+    let coverage = report.in_bounds_fraction();
+    let min_coverage = f64::from(webapp.min_in_bounds_percent) / 100.0;
+    if coverage < min_coverage {
+        bail!(
+            "'{}' output volume {} covered only {:.1}% ({}/{}) of source pixels in physical LPS \
+             space (minimum {}%); refusing to publish misaligned series",
+            ctx.manifest.id,
+            output_nifti.display(),
+            coverage * 100.0,
+            report.in_bounds_voxels,
+            report.total_voxels,
+            webapp.min_in_bounds_percent
+        );
+    }
+    if report.invalid_in_bounds_voxels > 0 {
+        bail!(
+            "'{}' output volume {} contained {} invalid in-bounds voxel(s) (NaN/Inf, negative, \
+             non-integer, or out-of-range label); refusing to publish corrupt series",
+            ctx.manifest.id,
+            output_nifti.display(),
+            report.invalid_in_bounds_voxels
+        );
+    }
+    if report.valid_voxels == 0 {
+        bail!(
+            "'{}' output volume {} yielded 0 valid decoded voxels; refusing to publish blank series",
+            ctx.manifest.id,
+            output_nifti.display()
+        );
+    }
+    if webapp.require_nonzero_voxels && report.nonzero_voxels == 0 {
+        bail!(
+            "'{}' output volume {} produced 0 non-zero voxels across {} valid voxel(s); refusing \
+             to publish blank series",
+            ctx.manifest.id,
+            output_nifti.display(),
+            report.valid_voxels
+        );
+    }
+
+    let expected_study_uid = frames
+        .first()
+        .map(|f| f.study_instance_uid.clone())
+        .ok_or_else(|| anyhow::anyhow!("app '{}' input series has no frames", ctx.manifest.id))?;
+
+    let published = publish_derived_dicoms_with_validator(
+        &ctx.workspace.derived_dir,
+        &ctx.workspace.output_dir,
+        &ctx.workspace.work_dir,
+        |staged| {
+            validate_derived_classic_mr_files_for_mode(staged, &expected_study_uid, &mode)
+                .map_err(|err| err.to_string())
+        },
+    )
+    .with_context(|| {
+        format!(
+            "publishing '{}' derived DICOM series to PRIDE output",
+            ctx.manifest.id
+        )
+    })?;
+
+    println!(
+        "Published {} '{}' derived DICOM image(s) (coverage={:.1}%, valid_voxels={}, nonzero_voxels={}) to {}; originals retained in {}",
+        published.len(),
+        ctx.manifest.id,
+        coverage * 100.0,
+        report.valid_voxels,
+        report.nonzero_voxels,
+        ctx.workspace.output_dir.display(),
+        ctx.workspace.derived_dir.display()
+    );
+
+    let mut metrics = BTreeMap::new();
+    metrics.insert(
+        "grid_mode".to_string(),
+        serde_json::json!(match webapp.grid_mode {
+            WebappGridMode::SourceSlices => "source-slices",
+            WebappGridMode::NiftiGrid => "nifti-grid",
+        }),
+    );
+    metrics.insert(
+        "total_voxels".to_string(),
+        serde_json::json!(report.total_voxels),
+    );
+    metrics.insert(
+        "in_bounds_voxels".to_string(),
+        serde_json::json!(report.in_bounds_voxels),
+    );
+    metrics.insert(
+        "in_bounds_fraction".to_string(),
+        serde_json::json!(coverage),
+    );
+    metrics.insert(
+        "valid_voxels".to_string(),
+        serde_json::json!(report.valid_voxels),
+    );
+    metrics.insert(
+        "nonzero_voxels".to_string(),
+        serde_json::json!(report.nonzero_voxels),
+    );
+    for (k, v) in ctx.resolved_options {
+        metrics.insert(format!("option_{k}"), serde_json::json!(v));
+    }
+
+    Ok(EngineOutcome {
+        published,
+        published_series_uids: vec![report.series_instance_uid],
+        metrics,
+    })
+}
+
+fn expand_webapp_args(
+    webapp: &WebappPipelineSpec,
+    input_nifti: &Path,
+    output_dir: &Path,
+    output_file: Option<&Path>,
+    resolved_options: &BTreeMap<String, String>,
+) -> Result<Vec<OsString>> {
+    let mut out = Vec::with_capacity(webapp.args.len());
+    for token in &webapp.args {
+        if token == "{input}" {
+            out.push(input_nifti.as_os_str().to_os_string());
+        } else if token == "{output_dir}" {
+            out.push(output_dir.as_os_str().to_os_string());
+        } else if token == "{output_file}" {
+            let file = output_file.ok_or_else(|| {
+                anyhow::anyhow!("webapp.args uses {{output_file}} without a File output spec")
+            })?;
+            out.push(file.as_os_str().to_os_string());
+        } else if let Some(opt_name) = token
+            .strip_prefix("{opt:")
+            .and_then(|s| s.strip_suffix('}'))
+        {
+            let value = resolved_options.get(opt_name).ok_or_else(|| {
+                anyhow::anyhow!("resolved options missing required webapp option '{opt_name}'")
+            })?;
+            if value.starts_with('-') {
+                bail!("refusing flag-like runtime option '{opt_name}={value}'");
+            }
+            out.push(OsString::from(value));
+        } else {
+            out.push(OsString::from(token));
+        }
+    }
+    Ok(out)
+}
+
+fn matches_exact_input_grid(
+    in_dims: [usize; 3],
+    out_dims: [usize; 3],
+    in_aff: [[f64; 4]; 4],
+    out_aff: [[f64; 4]; 4],
+    tol_mm: f64,
+) -> std::result::Result<(), String> {
+    if in_dims != out_dims {
+        return Err(format!(
+            "output shape {out_dims:?} disagrees with dcm2niix input shape {in_dims:?}"
+        ));
+    }
+    for r in 0..4 {
+        for c in 0..4 {
+            if (in_aff[r][c] - out_aff[r][c]).abs() > tol_mm {
+                return Err(format!(
+                    "output affine mismatch at [{r}][{c}] (input={}, output={})",
+                    in_aff[r][c], out_aff[r][c]
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn matches_resample_1mm_grid(
+    in_dims: [usize; 3],
+    out_dims: [usize; 3],
+    in_aff: [[f64; 4]; 4],
+    out_aff: [[f64; 4]; 4],
+    tol_mm: f64,
+) -> std::result::Result<(), String> {
+    // Exact SynthSR / SynthSeg `resample_1mm` transform (`exes/{synthsr,synthseg}/src/volume.rs`):
+    // preserves all 3 input voxel axis directions (including any dcm2niix row-order flip),
+    // scales each column to 1 mm, shifts origin by half-voxel alignment, and matches output dims.
+    let factors: [f64; 3] =
+        std::array::from_fn(|a| norm([in_aff[0][a], in_aff[1][a], in_aff[2][a]]));
+    if factors.iter().any(|&f| !f.is_finite() || f <= 0.0) {
+        return Err("input NIfTI affine has degenerate voxel spacing".to_string());
+    }
+    let expected_dims: [usize; 3] = std::array::from_fn(|a| {
+        let f = factors[a];
+        let start = -(f - 1.0) / (2.0 * f);
+        let step = 1.0 / f;
+        (((start + step * (in_dims[a] as f64 * f).ceil()) - start) / step).ceil() as usize
+    });
+    if out_dims != expected_dims {
+        return Err(format!(
+            "output shape {out_dims:?} disagrees with expected 1 mm resampled shape {expected_dims:?} from input shape {in_dims:?}"
+        ));
+    }
+    let mut expected_aff = in_aff;
+    for row in expected_aff.iter_mut().take(3) {
+        for a in 0..3 {
+            row[a] /= factors[a];
+        }
+        row[3] -= (0..3)
+            .map(|a| row[a] * 0.5 * (factors[a] - 1.0))
+            .sum::<f64>();
+    }
+    for r in 0..4 {
+        for c in 0..4 {
+            if (expected_aff[r][c] - out_aff[r][c]).abs() > tol_mm {
+                return Err(format!(
+                    "output affine disagrees with expected 1 mm resampled affine at [{r}][{c}] (expected={}, got={})",
+                    expected_aff[r][c], out_aff[r][c]
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn matches_edge_aligned_grid(
+    in_dims: [usize; 3],
+    out_dims: [usize; 3],
+    in_aff: [[f64; 4]; 4],
+    out_aff: [[f64; 4]; 4],
+    tol_mm: f64,
+) -> std::result::Result<(), String> {
+    // Exact FLAMeS `networkResolutionGrid` relation (`packages/white-matter-lesions/src/pipeline.js`):
+    // accepts exact input grid (scale=1) or edge-aligned downsampling preserving all 3 input axis
+    // directions and exact physical FOV.
+    if out_dims.contains(&0) {
+        return Err(format!("output NIfTI has zero dimension {out_dims:?}"));
+    }
+    let scale: [f64; 3] = std::array::from_fn(|a| (in_dims[a] as f64) / (out_dims[a] as f64));
+    let mut expected_aff = in_aff;
+    for r in 0..3 {
+        let origin_shift: f64 = (0..3).map(|a| in_aff[r][a] * (scale[a] - 1.0) * 0.5).sum();
+        for a in 0..3 {
+            expected_aff[r][a] = in_aff[r][a] * scale[a];
+        }
+        expected_aff[r][3] = in_aff[r][3] + origin_shift;
+    }
+    for r in 0..4 {
+        for c in 0..4 {
+            if (expected_aff[r][c] - out_aff[r][c]).abs() > tol_mm {
+                return Err(format!(
+                    "output affine disagrees with edge-aligned input grid at [{r}][{c}] (expected={}, got={})",
+                    expected_aff[r][c], out_aff[r][c]
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn verify_output_grid_against_input(
+    input: &NiftiVolume,
+    output: &NiftiVolume,
+    webapp: &WebappPipelineSpec,
+    app_id: &str,
+) -> Result<()> {
+    const EXACT_AFFINE_TOLERANCE_MM: f64 = 1e-3;
+    const RESAMPLED_AFFINE_TOLERANCE_MM: f64 = 1e-2;
+    let in_dims = [input.shape().0, input.shape().1, input.shape().2];
+    let out_dims = [output.shape().0, output.shape().1, output.shape().2];
+    let in_aff = input.affine_ras_mm();
+    let out_aff = output.affine_ras_mm();
+
+    match webapp.grid_check {
+        WebappGridCheck::ExactInput => {
+            matches_exact_input_grid(in_dims, out_dims, in_aff, out_aff, EXACT_AFFINE_TOLERANCE_MM)
+                .map_err(|detail| {
+                    anyhow::anyhow!("app '{app_id}' exact-input grid check failed: {detail}")
+                })
+        }
+        WebappGridCheck::Resample1mm => matches_resample_1mm_grid(
+            in_dims,
+            out_dims,
+            in_aff,
+            out_aff,
+            RESAMPLED_AFFINE_TOLERANCE_MM,
+        )
+        .map_err(|detail| {
+            anyhow::anyhow!(
+                "app '{app_id}' resample-1mm grid check failed: {detail}; refusing shifted or reflected output"
+            )
+        }),
+        WebappGridCheck::Resample1mmOrInput => {
+            if matches_exact_input_grid(
+                in_dims,
+                out_dims,
+                in_aff,
+                out_aff,
+                EXACT_AFFINE_TOLERANCE_MM,
+            )
+            .is_ok()
+            {
+                return Ok(());
+            }
+            matches_resample_1mm_grid(
+                in_dims,
+                out_dims,
+                in_aff,
+                out_aff,
+                RESAMPLED_AFFINE_TOLERANCE_MM,
+            )
+            .map_err(|detail| {
+                anyhow::anyhow!(
+                    "app '{app_id}' resample-1mm-or-input grid check failed: {detail}; refusing shifted or reflected output"
+                )
+            })
+        }
+        WebappGridCheck::EdgeAligned => matches_edge_aligned_grid(
+            in_dims,
+            out_dims,
+            in_aff,
+            out_aff,
+            RESAMPLED_AFFINE_TOLERANCE_MM,
+        )
+        .map_err(|detail| {
+            anyhow::anyhow!(
+                "app '{app_id}' edge-aligned grid check failed: {detail}; refusing shifted or reflected output"
+            )
+        }),
+    }
+}
+
+fn find_single_nifti(dir: &Path) -> Result<PathBuf> {
+    let dir_meta =
+        fs::symlink_metadata(dir).with_context(|| format!("inspecting {}", dir.display()))?;
+    if dir_meta.file_type().is_symlink() || !dir_meta.is_dir() {
+        bail!(
+            "refusing non-directory or symlinked NIfTI staging directory: {}",
+            dir.display()
+        );
+    }
+    let mut found = Vec::new();
+    for entry in fs::read_dir(dir).with_context(|| format!("reading {}", dir.display()))? {
+        let entry = entry.with_context(|| format!("listing {}", dir.display()))?;
+        let path = entry.path();
+        let meta = fs::symlink_metadata(&path)
+            .with_context(|| format!("inspecting {}", path.display()))?;
+        if meta.file_type().is_symlink() {
+            bail!(
+                "refusing symbolic link in NIfTI directory: {}",
+                path.display()
+            );
+        }
+        if meta.is_file() && is_nifti_path(&path) {
+            found.push(path);
+        }
+    }
+    found.sort();
+    match found.len() {
+        1 => Ok(found.remove(0)),
+        0 => bail!(
+            "dcm2niix produced no NIfTI (.nii/.nii.gz) output under {}",
+            dir.display()
+        ),
+        n => {
+            let names: Vec<String> = found
+                .iter()
+                .filter_map(|p| p.file_name().map(|f| f.to_string_lossy().into_owned()))
+                .collect();
+            bail!(
+                "expected 1 NIfTI volume from dcm2niix under {}; found {n}: {:?}",
+                dir.display(),
+                names
+            )
+        }
+    }
+}
+
+fn strip_nifti_extension(filename: &str) -> &str {
+    strip_nifti_extension_ci(filename).unwrap_or(filename)
+}
+
+/// Deterministic BIDS derivative filename matching `@neurodesk/webapp-components/file-io/bids-derivatives.js`:
+/// - `input.nii.gz`, `desc = "n4"` -> `input_desc-n4.nii.gz`
+/// - `input_e1.nii.gz`, `desc = "n4"` -> `input_desc-n4_e1.nii.gz`
+fn bids_derivative_nifti_filename(input_filename: &str, desc: &str) -> String {
+    let base = strip_nifti_extension(input_filename);
+    let (stem, suffix) = match base.rsplit_once('_') {
+        Some((head, tail))
+            if !head.is_empty()
+                && !tail.is_empty()
+                && tail.bytes().all(|b| b.is_ascii_alphanumeric()) =>
+        {
+            (head, tail)
+        }
+        _ => (base, ""),
+    };
+    let cleaned_stem: String = stem
+        .split('_')
+        .filter(|ent| !ent.starts_with("desc-"))
+        .collect::<Vec<_>>()
+        .join("_");
+    let effective_stem = if cleaned_stem.is_empty() {
+        stem
+    } else {
+        cleaned_stem.as_str()
+    };
+    if suffix.is_empty() {
+        format!("{effective_stem}_desc-{desc}.nii.gz")
+    } else {
+        format!("{effective_stem}_desc-{desc}_{suffix}.nii.gz")
+    }
+}
+
+fn resolve_webapp_output_nifti(
+    input_nifti: &Path,
+    output_dir: &Path,
+    spec: &WebappOutputSpec,
+) -> Result<PathBuf> {
+    let input_name = input_nifti
+        .file_name()
+        .and_then(OsStr::to_str)
+        .ok_or_else(|| {
+            anyhow::anyhow!("invalid input NIfTI filename: {}", input_nifti.display())
+        })?;
+    let expected_name = match spec {
+        WebappOutputSpec::File { filename } | WebappOutputSpec::DirectoryExact { filename } => {
+            filename.clone()
+        }
+        WebappOutputSpec::DirectoryStemSuffix { suffix } => {
+            format!("{}{suffix}", strip_nifti_extension(input_name))
+        }
+        WebappOutputSpec::DirectoryBidsDerivative { desc } => {
+            bids_derivative_nifti_filename(input_name, desc)
+        }
+    };
+
+    let candidate = output_dir.join(&expected_name);
+    let meta = fs::symlink_metadata(&candidate).with_context(|| {
+        format!(
+            "expected webapp output NIfTI '{}' not found under {}",
+            expected_name,
+            output_dir.display()
+        )
+    })?;
+    if meta.file_type().is_symlink() {
+        bail!(
+            "refusing symbolic link for webapp output: {}",
+            candidate.display()
+        );
+    }
+    if !meta.is_file() || meta.len() == 0 {
+        bail!(
+            "webapp output {} is missing or empty ({} bytes)",
+            candidate.display(),
+            meta.len()
+        );
+    }
+    Ok(candidate)
+}
+
+fn is_nifti_path(path: &Path) -> bool {
+    path.file_name()
+        .and_then(OsStr::to_str)
+        .is_some_and(|name| strip_nifti_extension_ci(name).is_some())
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use std::os::unix::fs::PermissionsExt;
+
+    use dicom::core::{DataElement, PrimitiveValue, VR};
+    use dicom::dictionary_std::{tags, uids};
+    use dicom::object::{open_file, FileMetaTableBuilder, InMemDicomObject};
+    use pride_core::args::JobInvocation;
+    use pride_core::manifest::{AppManifest, PinnedAsset};
+    use pride_core::paths::PrideEnvironment;
+    use pride_dicom::probe::probe_directory;
+    use pride_dicom::CLASSIC_MR_IMAGE_STORAGE;
+
+    use super::*;
+
+    fn write_mr_slice(
+        path: &Path,
+        study: &str,
+        series: &str,
+        frame_uid: &str,
+        sop: &str,
+        z: f64,
+        series_desc: &str,
+    ) {
+        let mut obj = InMemDicomObject::new_empty();
+        let put = |o: &mut InMemDicomObject, tag, vr, val: &str| {
+            o.put_element(DataElement::new(tag, vr, PrimitiveValue::from(val)));
+        };
+        put(
+            &mut obj,
+            tags::SOP_CLASS_UID,
+            VR::UI,
+            CLASSIC_MR_IMAGE_STORAGE,
+        );
+        put(&mut obj, tags::SOP_INSTANCE_UID, VR::UI, sop);
+        put(&mut obj, tags::STUDY_INSTANCE_UID, VR::UI, study);
+        put(&mut obj, tags::SERIES_INSTANCE_UID, VR::UI, series);
+        put(&mut obj, tags::FRAME_OF_REFERENCE_UID, VR::UI, frame_uid);
+        put(&mut obj, tags::MODALITY, VR::CS, "MR");
+        put(&mut obj, tags::PATIENT_ID, VR::LO, "SS_PAT");
+        put(&mut obj, tags::PATIENT_NAME, VR::PN, "SS^TEST");
+        put(
+            &mut obj,
+            tags::IMAGE_TYPE,
+            VR::CS,
+            "ORIGINAL\\PRIMARY\\M_FFE\\M\\FFE",
+        );
+        put(&mut obj, tags::SERIES_DESCRIPTION, VR::LO, series_desc);
+        put(&mut obj, tags::INSTANCE_NUMBER, VR::IS, "1");
+        put(
+            &mut obj,
+            tags::IMAGE_POSITION_PATIENT,
+            VR::DS,
+            &format!("0\\0\\{z}"),
+        );
+        put(
+            &mut obj,
+            tags::IMAGE_ORIENTATION_PATIENT,
+            VR::DS,
+            "1\\0\\0\\0\\1\\0",
+        );
+        put(&mut obj, tags::PIXEL_SPACING, VR::DS, "1.0\\1.0");
+        put(&mut obj, tags::SLICE_THICKNESS, VR::DS, "2.0");
+        put(&mut obj, tags::SCANNING_SEQUENCE, VR::CS, "GR");
+        put(&mut obj, tags::SEQUENCE_VARIANT, VR::CS, "SP");
+        put(&mut obj, tags::SCAN_OPTIONS, VR::CS, "");
+        put(&mut obj, tags::MR_ACQUISITION_TYPE, VR::CS, "3D");
+        put(&mut obj, tags::REPETITION_TIME, VR::DS, "8.0");
+        put(&mut obj, tags::ECHO_TIME, VR::DS, "3.5");
+        put(&mut obj, tags::ECHO_TRAIN_LENGTH, VR::IS, "1");
+        put(
+            &mut obj,
+            tags::PHOTOMETRIC_INTERPRETATION,
+            VR::CS,
+            "MONOCHROME2",
+        );
+        obj.put_element(DataElement::new(
+            tags::ROWS,
+            VR::US,
+            PrimitiveValue::from(2_u16),
+        ));
+        obj.put_element(DataElement::new(
+            tags::COLUMNS,
+            VR::US,
+            PrimitiveValue::from(2_u16),
+        ));
+        obj.put_element(DataElement::new(
+            tags::SAMPLES_PER_PIXEL,
+            VR::US,
+            PrimitiveValue::from(1_u16),
+        ));
+        obj.put_element(DataElement::new(
+            tags::BITS_ALLOCATED,
+            VR::US,
+            PrimitiveValue::from(16_u16),
+        ));
+        obj.put_element(DataElement::new(
+            tags::BITS_STORED,
+            VR::US,
+            PrimitiveValue::from(16_u16),
+        ));
+        obj.put_element(DataElement::new(
+            tags::HIGH_BIT,
+            VR::US,
+            PrimitiveValue::from(15_u16),
+        ));
+        obj.put_element(DataElement::new(
+            tags::PIXEL_REPRESENTATION,
+            VR::US,
+            PrimitiveValue::from(0_u16),
+        ));
+        obj.put_element(DataElement::new(
+            tags::PIXEL_DATA,
+            VR::OW,
+            PrimitiveValue::U16(vec![100, 110, 120, 130].into()),
+        ));
+        obj.with_meta(
+            FileMetaTableBuilder::new()
+                .transfer_syntax(uids::EXPLICIT_VR_LITTLE_ENDIAN)
+                .media_storage_sop_class_uid(CLASSIC_MR_IMAGE_STORAGE)
+                .media_storage_sop_instance_uid(sop),
+        )
+        .unwrap()
+        .write_to_file(path)
+        .unwrap();
+    }
+
+    fn write_t1w_slice(path: &Path, study: &str, series: &str, frame_uid: &str, sop: &str, z: f64) {
+        write_mr_slice(path, study, series, frame_uid, sop, z, "3D_T1w");
+    }
+
+    fn write_mock_dcm2niix(path: &Path, src_nii: &Path, expected_p_flag: &str) {
+        fs::write(
+            path,
+            format!(
+                "#!/bin/sh\nset -eu\n[ \"$1\" = \"-g\" ] && [ \"$2\" = \"i\" ] && [ \"$3\" = \"-z\" ] && [ \"$4\" = \"i\" ] && [ \"$5\" = \"-p\" ] && [ \"$6\" = \"{expected_p_flag}\" ] && [ \"$7\" = \"-o\" ]\ncp \"{}\" \"$8/input.nii.gz\"\n",
+                src_nii.display()
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    fn write_nifti(path: &Path, shape: (usize, usize, usize), srow_z: f32, shift_x: f32, val: f32) {
+        let header = nifti::NiftiHeader {
+            sform_code: 1,
+            srow_x: [-1.0, 0.0, 0.0, shift_x],
+            srow_y: [0.0, -1.0, 0.0, 0.0],
+            srow_z: [0.0, 0.0, srow_z, 0.0],
+            ..Default::default()
+        };
+        nifti::writer::WriterOptions::new(path)
+            .reference_header(&header)
+            .write_nifti(&ndarray::Array3::from_elem(shape, val))
+            .unwrap();
+    }
+
+    fn load_test_manifest(app: &str, cli_id: &str, cli_rel: &str) -> AppManifest {
+        let mut m = AppManifest::load(
+            &Path::new(env!("CARGO_MANIFEST_DIR")).join(format!("../../apps/{app}/app.toml")),
+        )
+        .unwrap();
+        m.assets = vec![
+            PinnedAsset {
+                id: cli_id.to_string(),
+                relative_path: cli_rel.to_string(),
+                file_sha256: None,
+                archive_sha256: None,
+                source_url: None,
+                license: None,
+            },
+            PinnedAsset {
+                id: "dcm2niix".to_string(),
+                relative_path: "dcm2niix.exe".to_string(),
+                file_sha256: None,
+                archive_sha256: None,
+                source_url: None,
+                license: None,
+            },
+        ];
+        m
+    }
+
+    #[test]
+    fn bids_derivative_filename_matches_neurodesk_webapp_components() {
+        assert_eq!(
+            bids_derivative_nifti_filename("input.nii.gz", "n4"),
+            "input_desc-n4.nii.gz"
+        );
+        assert_eq!(
+            bids_derivative_nifti_filename("input_e1.nii.gz", "n4"),
+            "input_desc-n4_e1.nii.gz"
+        );
+        assert_eq!(
+            bids_derivative_nifti_filename("sub-01_desc-old_T1w.nii.gz", "n4"),
+            "sub-01_desc-n4_T1w.nii.gz"
+        );
+    }
+
+    #[test]
+    fn synthseg_webapp_forwards_mode_scrubs_env_and_publishes_labels() {
+        let temp = tempfile::tempdir().unwrap();
+        let bundle = temp.path().join("bundle");
+        let input_root = temp.path().join("input");
+        let output_root = temp.path().join("output");
+        fs::create_dir_all(bundle.join("synthseg")).unwrap();
+        fs::create_dir_all(&input_root).unwrap();
+        fs::create_dir_all(&output_root).unwrap();
+
+        let template_nii = bundle.join("template.nii.gz");
+        write_nifti(&template_nii, (2, 2, 2), 2.0, 0.0, 17.0);
+
+        let dcm2niix = bundle.join("dcm2niix");
+        write_mock_dcm2niix(&dcm2niix, &template_nii, "y");
+
+        let synthseg = bundle.join("synthseg").join("synthseg");
+        fs::write(
+            &synthseg,
+            format!(
+                "#!/bin/sh\nset -eu\n[ -z \"${{NODE_OPTIONS:-}}\" ] && [ \"${{ORT_DISABLE_TELEMETRY:-}}\" = \"1\" ]\n[ -f \"$1\" ] && [ -d \"$2\" ] && [ \"$3\" = \"--no-ct\" ] && [ \"$4\" = \"--offline\" ] && [ \"$5\" = \"--mode\" ] && [ \"$6\" = \"default\" ]\ncp \"{}\" \"$2/input_synthseg.nii.gz\"\n",
+                template_nii.display()
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(&synthseg, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let env = PrideEnvironment {
+            input_root,
+            output_root,
+            exporter: dcm2niix,
+        };
+        let workspace =
+            pride_core::paths::JobWorkspace::prepare(&env, "job-ss-1", "synthseg-work").unwrap();
+        let export_dir = workspace.input_dir.join("DICOM_0001");
+        fs::create_dir_all(&export_dir).unwrap();
+        write_t1w_slice(
+            &export_dir.join("t0.dcm"),
+            "2.25.8001",
+            "2.25.8002",
+            "2.25.8003",
+            "2.25.8010",
+            0.0,
+        );
+        write_t1w_slice(
+            &export_dir.join("t1.dcm"),
+            "2.25.8001",
+            "2.25.8002",
+            "2.25.8003",
+            "2.25.8011",
+            2.0,
+        );
+
+        let (catalog, probe_report) = probe_directory(&export_dir, false).unwrap();
+        let invocation =
+            JobInvocation::parse("job-ss-1", "2.25.8002", &["mode=default".to_string()]).unwrap();
+        let manifest = load_test_manifest("synthseg", "synthseg-cli", "synthseg/synthseg.exe");
+        let opts = manifest.resolve_options(&invocation).unwrap();
+        let ctx = EngineContext {
+            manifest: &manifest,
+            bundle_dir: &bundle,
+            workspace: &workspace,
+            export_dir: &export_dir,
+            catalog: &catalog,
+            probe_report: &probe_report,
+            invocation: &invocation,
+            resolved_options: &opts,
+        };
+
+        let outcome = run(&ctx).unwrap();
+        assert_eq!(outcome.published.len(), 2);
+        assert_eq!(
+            outcome.metrics.get("in_bounds_fraction"),
+            Some(&serde_json::json!(1.0))
+        );
+        let out0 = open_file(&outcome.published[0]).unwrap();
+        let pixels = out0.element(tags::PIXEL_DATA).unwrap().to_bytes().unwrap();
+        assert_eq!(u16::from_le_bytes([pixels[0], pixels[1]]), 17);
+
+        // Also verify SynthSeg's non-integral-spacing 1 mm resampled output (e.g. 21 slices at
+        // 3.05 mm -> 65 slices at 1.0 mm with origin shift -(3.05 - 1.0)/2 = -1.025 mm) passes
+        // `resample-1mm-or-input`, while a shifted output fails closed.
+        let in_non_int = NiftiVolume::from_array(
+            ndarray::Array3::from_elem((2, 2, 21), 100.0),
+            [
+                [-1.0, 0.0, 0.0, 0.0],
+                [0.0, -1.0, 0.0, 0.0],
+                [0.0, 0.0, 3.05, 0.0],
+                [0.0, 0.0, 0.0, 1.0],
+            ],
+        )
+        .unwrap();
+        let out_1mm = NiftiVolume::from_array(
+            ndarray::Array3::from_elem((2, 2, 65), 17.0),
+            [
+                [-1.0, 0.0, 0.0, 0.0],
+                [0.0, -1.0, 0.0, 0.0],
+                [0.0, 0.0, 1.0, -1.025],
+                [0.0, 0.0, 0.0, 1.0],
+            ],
+        )
+        .unwrap();
+        let ss_webapp = manifest.webapp.as_ref().unwrap();
+        verify_output_grid_against_input(&in_non_int, &out_1mm, ss_webapp, "synthseg").unwrap();
+        let out_1mm_shifted = NiftiVolume::from_array(
+            ndarray::Array3::from_elem((2, 2, 65), 17.0),
+            [
+                [-1.0, 0.0, 0.0, 0.5],
+                [0.0, -1.0, 0.0, 0.0],
+                [0.0, 0.0, 1.0, -1.025],
+                [0.0, 0.0, 0.0, 1.0],
+            ],
+        )
+        .unwrap();
+        assert!(verify_output_grid_against_input(
+            &in_non_int,
+            &out_1mm_shifted,
+            ss_webapp,
+            "synthseg"
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn synthsr_flames_and_n4_webapp_contracts_and_guards() {
+        // 1. SynthSR: 1 mm isotropic NiftiGrid IntensityImage preserves source FoR on exact
+        //    resample_1mm output (including dcm2niix row-flipped input!), while rejecting any
+        //    translation, partial shift, far shift, or centered L/R-mirrored reflection.
+        for (case, src_row_flip, shape, srow_x, srow_z, should_pass) in [
+            (
+                "sr-ok",
+                false,
+                (2, 2, 4),
+                [-1.0_f32, 0.0, 0.0, 0.0],
+                [0.0_f32, 0.0, 1.0, -0.5],
+                true,
+            ),
+            (
+                "sr-ok-row-flip",
+                true,
+                (2, 2, 4),
+                [-1.0_f32, 0.0, 0.0, 0.0],
+                [0.0_f32, 0.0, 1.0, -0.5],
+                true,
+            ),
+            (
+                "sr-small-shift",
+                false,
+                (2, 2, 4),
+                [-1.0_f32, 0.0, 0.0, 0.25],
+                [0.0_f32, 0.0, 1.0, -0.5],
+                false,
+            ),
+            (
+                "sr-partial-shift",
+                false,
+                (4, 2, 4),
+                [-1.0_f32, 0.0, 0.0, 2.0],
+                [0.0_f32, 0.0, 1.0, -0.5],
+                false,
+            ),
+            (
+                "sr-shifted",
+                false,
+                (2, 2, 4),
+                [-1.0_f32, 0.0, 0.0, 500.0],
+                [0.0_f32, 0.0, 1.0, -0.5],
+                false,
+            ),
+            (
+                "sr-mirrored",
+                false,
+                (2, 2, 4),
+                [1.0_f32, 0.0, 0.0, -1.0],
+                [0.0_f32, 0.0, 1.0, -0.5],
+                false,
+            ),
+        ] {
+            let temp = tempfile::tempdir().unwrap();
+            let bundle = temp.path().join("bundle");
+            let input_root = temp.path().join("in");
+            let output_root = temp.path().join("out");
+            fs::create_dir_all(bundle.join("synthsr")).unwrap();
+            fs::create_dir_all(&input_root).unwrap();
+            fs::create_dir_all(&output_root).unwrap();
+
+            let src_y = if src_row_flip {
+                [0.0_f32, 1.0, 0.0, -1.0]
+            } else {
+                [0.0_f32, -1.0, 0.0, 0.0]
+            };
+            let src_nii = bundle.join("src.nii.gz");
+            let src_hdr = nifti::NiftiHeader {
+                sform_code: 1,
+                srow_x: [-1.0, 0.0, 0.0, 0.0],
+                srow_y: src_y,
+                srow_z: [0.0, 0.0, 2.0, 0.0],
+                ..Default::default()
+            };
+            nifti::writer::WriterOptions::new(&src_nii)
+                .reference_header(&src_hdr)
+                .write_nifti(&ndarray::Array3::from_elem((2, 2, 2), 100.0_f32))
+                .unwrap();
+
+            let sr_nii = bundle.join("sr.nii.gz");
+            let sr_hdr = nifti::NiftiHeader {
+                sform_code: 1,
+                srow_x,
+                srow_y: src_y,
+                srow_z,
+                ..Default::default()
+            };
+            nifti::writer::WriterOptions::new(&sr_nii)
+                .reference_header(&sr_hdr)
+                .write_nifti(&ndarray::Array3::from_elem(shape, 150.0_f32))
+                .unwrap();
+
+            let dcm2niix = bundle.join("dcm2niix");
+            write_mock_dcm2niix(&dcm2niix, &src_nii, "n");
+
+            let synthsr = bundle.join("synthsr").join("synthsr");
+            fs::write(&synthsr, format!("#!/bin/sh\nset -eu\n[ \"$3\" = \"--device\" ] && [ \"$4\" = \"cpu\" ]\ncp \"{}\" \"$2\"\n", sr_nii.display())).unwrap();
+            fs::set_permissions(&synthsr, fs::Permissions::from_mode(0o755)).unwrap();
+
+            let env = PrideEnvironment {
+                input_root,
+                output_root,
+                exporter: dcm2niix,
+            };
+            let ws = pride_core::paths::JobWorkspace::prepare(&env, case, "synthsr-work").unwrap();
+            let exp = ws.input_dir.join("DICOM_0001");
+            fs::create_dir_all(&exp).unwrap();
+            write_t1w_slice(
+                &exp.join("t0.dcm"),
+                "2.25.8201",
+                "2.25.8202",
+                "2.25.8203",
+                "2.25.8210",
+                0.0,
+            );
+            write_t1w_slice(
+                &exp.join("t1.dcm"),
+                "2.25.8201",
+                "2.25.8202",
+                "2.25.8203",
+                "2.25.8211",
+                2.0,
+            );
+            let (cat, rep) = probe_directory(&exp, false).unwrap();
+            let inv = JobInvocation::parse(case, "2.25.8202", &[]).unwrap();
+            let manifest = load_test_manifest("synthsr", "synthsr-cli", "synthsr/synthsr.exe");
+            let opts = manifest.resolve_options(&inv).unwrap();
+            let ctx = EngineContext {
+                manifest: &manifest,
+                bundle_dir: &bundle,
+                workspace: &ws,
+                export_dir: &exp,
+                catalog: &cat,
+                probe_report: &rep,
+                invocation: &inv,
+                resolved_options: &opts,
+            };
+            let res = run(&ctx);
+            if should_pass {
+                let outcome = res.unwrap();
+                assert_eq!(outcome.published.len(), 4);
+                let out0 = open_file(&outcome.published[0]).unwrap();
+                assert_eq!(
+                    out0.element(tags::FRAME_OF_REFERENCE_UID)
+                        .unwrap()
+                        .to_str()
+                        .unwrap()
+                        .trim(),
+                    "2.25.8203"
+                );
+                assert!(out0
+                    .element(tags::REAL_WORLD_VALUE_MAPPING_SEQUENCE)
+                    .is_err());
+            } else {
+                assert!(res.is_err(), "expected {case} to fail closed");
+                assert_eq!(fs::read_dir(&ws.output_dir).unwrap().count(), 0);
+            }
+        }
+
+        // 2. FLAMeS: FLAIR healthy all-zero scan SUCCEEDS; finer-than-network-grid FLAIR whose
+        //    CLI emits an edge-aligned downsampled lesion grid SUCCEEDS (resamples onto source
+        //    FLAIR slices); shifted or mirrored lesion masks FAIL closed even with >50% overlap;
+        //    T1w input is REJECTED by role matcher; NaN invalid label FAILS closed.
+        for (case, series_desc, mode_kind, val, should_pass) in [
+            ("flames-healthy", "3D_FLAIR", "exact", 0.0_f32, true),
+            (
+                "flames-finer-flair",
+                "3D_FLAIR",
+                "downsampled",
+                1.0_f32,
+                true,
+            ),
+            ("flames-shifted", "3D_FLAIR", "shifted", 1.0_f32, false),
+            ("flames-mirrored", "3D_FLAIR", "mirrored", 1.0_f32, false),
+            ("flames-wrong-t1w", "3D_T1w", "exact", 0.0_f32, false),
+            ("flames-nan", "3D_FLAIR", "exact", f32::NAN, false),
+        ] {
+            let temp = tempfile::tempdir().unwrap();
+            let bundle = temp.path().join("bundle");
+            let input_root = temp.path().join("in");
+            let output_root = temp.path().join("out");
+            fs::create_dir_all(bundle.join("flames")).unwrap();
+            fs::create_dir_all(&input_root).unwrap();
+            fs::create_dir_all(&output_root).unwrap();
+
+            let src_nii = bundle.join("src.nii.gz");
+            let out_nii = bundle.join("lesions.nii");
+            match mode_kind {
+                "downsampled" => {
+                    // High-res 0.5 x 0.5 x 1.0 mm (4x4x4) FLAIR downsampled edge-aligned by
+                    // scale=(2,2,2) to 1.0 x 1.0 x 2.0 mm (2x2x2) matching FLAMeS
+                    // `networkResolutionGrid` (origin += in_aff_col * (scale - 1) / 2).
+                    let fine_hdr = nifti::NiftiHeader {
+                        sform_code: 1,
+                        srow_x: [-0.5, 0.0, 0.0, 0.25],
+                        srow_y: [0.0, -0.5, 0.0, 0.25],
+                        srow_z: [0.0, 0.0, 1.0, -0.5],
+                        ..Default::default()
+                    };
+                    nifti::writer::WriterOptions::new(&src_nii)
+                        .reference_header(&fine_hdr)
+                        .write_nifti(&ndarray::Array3::from_elem((4, 4, 4), 100.0_f32))
+                        .unwrap();
+                    write_nifti(&out_nii, (2, 2, 2), 2.0, 0.0, val);
+                }
+                "shifted" => {
+                    write_nifti(&src_nii, (2, 2, 2), 2.0, 0.0, 100.0);
+                    write_nifti(&out_nii, (2, 2, 2), 2.0, 0.5, val);
+                }
+                "mirrored" => {
+                    write_nifti(&src_nii, (2, 2, 2), 2.0, 0.0, 100.0);
+                    let mir_hdr = nifti::NiftiHeader {
+                        sform_code: 1,
+                        srow_x: [1.0, 0.0, 0.0, -1.0],
+                        srow_y: [0.0, -1.0, 0.0, 0.0],
+                        srow_z: [0.0, 0.0, 2.0, 0.0],
+                        ..Default::default()
+                    };
+                    nifti::writer::WriterOptions::new(&out_nii)
+                        .reference_header(&mir_hdr)
+                        .write_nifti(&ndarray::Array3::from_elem((2, 2, 2), val))
+                        .unwrap();
+                }
+                _ => {
+                    write_nifti(&src_nii, (2, 2, 2), 2.0, 0.0, 100.0);
+                    write_nifti(&out_nii, (2, 2, 2), 2.0, 0.0, val);
+                }
+            }
+
+            let dcm2niix = bundle.join("dcm2niix");
+            write_mock_dcm2niix(&dcm2niix, &src_nii, "y");
+
+            let flames = bundle.join("flames").join("flames");
+            fs::write(&flames, format!("#!/bin/sh\nset -eu\n[ \"$3\" = \"--offline\" ] && [ \"$4\" = \"--folds\" ] && [ \"$5\" = \"1\" ]\ncp \"{}\" \"$2/input_lesions.nii\"\n", out_nii.display())).unwrap();
+            fs::set_permissions(&flames, fs::Permissions::from_mode(0o755)).unwrap();
+
+            let env = PrideEnvironment {
+                input_root,
+                output_root,
+                exporter: dcm2niix,
+            };
+            let ws = pride_core::paths::JobWorkspace::prepare(&env, case, "flames-work").unwrap();
+            let exp = ws.input_dir.join("DICOM_0001");
+            fs::create_dir_all(&exp).unwrap();
+            write_mr_slice(
+                &exp.join("t0.dcm"),
+                "2.25.8301",
+                "2.25.8302",
+                "2.25.8303",
+                "2.25.8310",
+                0.0,
+                series_desc,
+            );
+            write_mr_slice(
+                &exp.join("t1.dcm"),
+                "2.25.8301",
+                "2.25.8302",
+                "2.25.8303",
+                "2.25.8311",
+                2.0,
+                series_desc,
+            );
+            let (cat, rep) = probe_directory(&exp, false).unwrap();
+            let inv = JobInvocation::parse(case, "2.25.8302", &[]).unwrap();
+            let manifest = load_test_manifest("flames", "flames-cli", "flames/flames.exe");
+            let opts = manifest.resolve_options(&inv).unwrap();
+            let ctx = EngineContext {
+                manifest: &manifest,
+                bundle_dir: &bundle,
+                workspace: &ws,
+                export_dir: &exp,
+                catalog: &cat,
+                probe_report: &rep,
+                invocation: &inv,
+                resolved_options: &opts,
+            };
+            let res = run(&ctx);
+            if should_pass {
+                let outcome = res.unwrap();
+                assert_eq!(outcome.published.len(), 2);
+                let expected_nz = if val == 0.0 { 0 } else { 8 };
+                assert_eq!(
+                    outcome.metrics.get("nonzero_voxels"),
+                    Some(&serde_json::json!(expected_nz))
+                );
+            } else {
+                assert!(res.is_err());
+                assert_eq!(fs::read_dir(&ws.output_dir).unwrap().count(), 0);
+            }
+        }
+
+        // 3. N4: selects exact BIDS derivative `input_desc-n4.nii.gz`, uses `-p n`, ignores
+        //    biasfield/brain_mask, and rejects a shifted affine even when >50% overlaps
+        //    (via `require_input_grid = true`).
+        for (case, n4_shift_x, should_pass) in
+            [("n4-ok", 0.0_f32, true), ("n4-shift", 0.5_f32, false)]
+        {
+            let temp = tempfile::tempdir().unwrap();
+            let bundle = temp.path().join("bundle");
+            let input_root = temp.path().join("in");
+            let output_root = temp.path().join("out");
+            fs::create_dir_all(bundle.join("n4")).unwrap();
+            fs::create_dir_all(&input_root).unwrap();
+            fs::create_dir_all(&output_root).unwrap();
+
+            let src_nii = bundle.join("src.nii.gz");
+            write_nifti(&src_nii, (2, 2, 2), 2.0, 0.0, 100.0);
+            let n4_nii = bundle.join("n4_out.nii.gz");
+            write_nifti(&n4_nii, (2, 2, 2), 2.0, n4_shift_x, 220.0);
+
+            let dcm2niix = bundle.join("dcm2niix");
+            write_mock_dcm2niix(&dcm2niix, &src_nii, "n");
+
+            let n4_exe = bundle.join("n4").join("n4");
+            fs::write(
+                &n4_exe,
+                format!(
+                    "#!/bin/sh\nset -eu\n[ \"$#\" -eq 2 ]\ncp \"{}\" \"$2/input_desc-n4.nii.gz\"\ncp \"{}\" \"$2/input_desc-n4_biasfield.nii.gz\"\ncp \"{}\" \"$2/input_desc-brain_mask.nii.gz\"\n",
+                    n4_nii.display(),
+                    src_nii.display(),
+                    src_nii.display()
+                ),
+            )
+            .unwrap();
+            fs::set_permissions(&n4_exe, fs::Permissions::from_mode(0o755)).unwrap();
+
+            let env = PrideEnvironment {
+                input_root,
+                output_root,
+                exporter: dcm2niix,
+            };
+            let ws = pride_core::paths::JobWorkspace::prepare(&env, case, "n4-work").unwrap();
+            let exp = ws.input_dir.join("DICOM_0001");
+            fs::create_dir_all(&exp).unwrap();
+            write_t1w_slice(
+                &exp.join("t0.dcm"),
+                "2.25.8401",
+                "2.25.8402",
+                "2.25.8403",
+                "2.25.8410",
+                0.0,
+            );
+            write_t1w_slice(
+                &exp.join("t1.dcm"),
+                "2.25.8401",
+                "2.25.8402",
+                "2.25.8403",
+                "2.25.8411",
+                2.0,
+            );
+            let (cat, rep) = probe_directory(&exp, false).unwrap();
+            let inv = JobInvocation::parse(case, "2.25.8402", &[]).unwrap();
+            let manifest = load_test_manifest("n4", "n4-cli", "n4/n4.exe");
+            let opts = manifest.resolve_options(&inv).unwrap();
+            let ctx = EngineContext {
+                manifest: &manifest,
+                bundle_dir: &bundle,
+                workspace: &ws,
+                export_dir: &exp,
+                catalog: &cat,
+                probe_report: &rep,
+                invocation: &inv,
+                resolved_options: &opts,
+            };
+            let res = run(&ctx);
+            if should_pass {
+                let outcome = res.unwrap();
+                assert_eq!(outcome.published.len(), 2);
+            } else {
+                assert!(res.is_err());
+                assert_eq!(fs::read_dir(&ws.output_dir).unwrap().count(), 0);
+            }
+        }
+
+        // 4. Detached .hdr/.img (ni1\0 magic) must be rejected by read_confined_single_file.
+        let det_dir = tempfile::tempdir().unwrap();
+        let fake_hdr = det_dir.path().join("detached.nii");
+        let mut hdr_bytes = vec![0_u8; 352];
+        hdr_bytes[0..4].copy_from_slice(&348_i32.to_le_bytes());
+        hdr_bytes[40..42].copy_from_slice(&3_i16.to_le_bytes());
+        hdr_bytes[42..44].copy_from_slice(&2_i16.to_le_bytes());
+        hdr_bytes[44..46].copy_from_slice(&2_i16.to_le_bytes());
+        hdr_bytes[46..48].copy_from_slice(&2_i16.to_le_bytes());
+        hdr_bytes[70..72].copy_from_slice(&16_i16.to_le_bytes());
+        hdr_bytes[72..74].copy_from_slice(&32_i16.to_le_bytes());
+        hdr_bytes[344..348].copy_from_slice(b"ni1\0");
+        fs::write(&fake_hdr, &hdr_bytes).unwrap();
+        fs::write(det_dir.path().join("detached.img"), vec![0_u8; 32]).unwrap();
+        assert!(NiftiVolume::read_confined_single_file(det_dir.path(), &fake_hdr).is_err());
+    }
+}

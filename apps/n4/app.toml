@@ -1,0 +1,61 @@
+id = "n4"
+version = "0.1.0"
+runtime_tier = "portable-onnx"
+
+[pride]
+package_name = "Inline N4 Bias Correction Pride"
+install_dir = "inlineN4Pride"
+entrypoint = "pride-launch.pl"
+work_dir_name = "n4-work"
+
+[inputs]
+min_series = 1
+max_series = 1
+allow_enhanced_mr = false
+
+[[inputs.roles]]
+id = "mr_volume"
+required = true
+min_contrasts = 1
+
+[self_check]
+command = "n4/n4.exe"
+args = ["self-check"]
+min_free_ram_mib = 4096
+
+[[outputs]]
+id = "n4_corrected"
+series_description = "N4 bias-corrected"
+encoding = "intensity-image"
+
+[webapp]
+cli_asset_id = "n4-cli"
+dcm2niix_asset_id = "dcm2niix"
+args = ["{input}", "{output_dir}"]
+grid_mode = "source-slices"
+grid_check = "exact-input"
+image_type = "DERIVED\\PRIMARY\\OTHER\\N4_CORRECTED"
+derivation_description = "Derived from N4ITK bias field correction; Classic MR intensity image"
+min_in_bounds_percent = 50
+require_nonzero_voxels = true
+timeout_secs = 1800
+
+[webapp.output]
+kind = "directory-bids-derivative"
+desc = "n4"
+
+[[assets]]
+id = "n4-cli"
+relative_path = "n4/n4.exe"
+file_sha256 = "a25505d7a41d63d147d289e126c0e5e984cef1efc71d97556cdf02206490f176"
+archive_sha256 = "b694286d4c8aabbd593426dc7e415eb82ecf1a35d81270220fbacb8b9463a4ba"
+source_url = "https://github.com/neurodesk/webapps/releases/download/n4-v0.6.20261119/n4-0.6.20261119-windows-x64.zip"
+license = "Apache-2.0 AND MPL-2.0 / MIT MindGrab (see n4/LICENSE and n4/NOTICE)"
+
+[[assets]]
+id = "dcm2niix"
+relative_path = "dcm2niix.exe"
+file_sha256 = "583b3066cdc961f33662562be15fbd925411b3ff6126aa822a8050550449cb0a"
+archive_sha256 = "71ab03724075c2bf95841588a12efa64c89aff5cc52a36b04d40ac378e9c31fd"
+source_url = "https://github.com/rordenlab/dcm2niix/releases/download/v1.0.20261029/dcm2niix_win.zip"
+license = "BSD-2-Clause (see dcm2niix.LICENSE)"

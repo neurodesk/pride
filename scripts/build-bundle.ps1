@@ -1,6 +1,6 @@
 ﻿param(
     [Parameter(Mandatory = $true)]
-    [ValidateSet('probe', 'qsmxt', 'synthseg', 'qiba-msk')]
+    [ValidateSet('probe', 'qsmxt', 'synthseg', 'synthsr', 'flames', 'n4', 'qiba-msk')]
     [string]$App,
     [string]$OutDir = "dist\neurodesk-pride-$App",
     [string]$RunnerExe = "target\release\pride-runner.exe",
@@ -202,13 +202,54 @@ $QsmxtZipSha256      = 'E96453C89C70FC5404394C6D3967B660CD539793FFCDB5993BB446D4
 $QsmxtLicenseUrl     = 'https://raw.githubusercontent.com/QSMxT/QSMxT/v9.22.0/LICENSE'
 $QsmxtLicenseSha256  = '3972DC9744F6499F0F9B2DBF76696F2AE7AD8AF9B23DDE66D6AF86C9DFB36986'
 
-$SynthSegZipUrl      = 'https://github.com/neurodesk/webapps/releases/download/synthseg-v0.11.20261119/synthseg-0.11.20261119-windows-x64.zip'
-$SynthSegZipSha256   = 'AF03FCFFD3D33195AB3B880D805A34C65FD35EDF5A5644B24A6E9C235677E509'
 $Dcm2niixZipUrl      = 'https://github.com/rordenlab/dcm2niix/releases/download/v1.0.20261029/dcm2niix_win.zip'
 $Dcm2niixZipSha256   = '71AB03724075C2BF95841588A12EFA64C89AFF5CC52A36B04D40AC378E9C31FD'
 $Dcm2niixLicUrl      = 'https://raw.githubusercontent.com/rordenlab/dcm2niix/v1.0.20261029/license.txt'
 $Dcm2niixLicSha256   = 'BB1452A7FB8F9CD740C4E589DA43F2853490E7D251CED3CFE985E535B7EC39FC'
-$OnnxBindingRelDir   = Join-Path 'synthseg' (Join-Path 'app' (Join-Path 'node_modules' (Join-Path 'onnxruntime-node' (Join-Path 'bin' (Join-Path 'napi-v6' (Join-Path 'win32' 'x64'))))))
+
+$OrtBindingSubPath   = Join-Path 'app' (Join-Path 'node_modules' (Join-Path 'onnxruntime-node' (Join-Path 'bin' (Join-Path 'napi-v6' (Join-Path 'win32' 'x64')))))
+$WebappBundles = @{
+    'synthseg' = @{
+        ZipUrl            = 'https://github.com/neurodesk/webapps/releases/download/synthseg-v0.11.20261119/synthseg-0.11.20261119-windows-x64.zip'
+        ZipSha256         = 'AF03FCFFD3D33195AB3B880D805A34C65FD35EDF5A5644B24A6E9C235677E509'
+        CacheFileName     = 'synthseg-0.11.20261119-windows-x64.zip'
+        Layout            = 'single-top-dir'
+        SubDir            = 'synthseg'
+        EntryExe          = 'synthseg.exe'
+        RequiresVcRuntime = $true
+        ExtraVcRelDir     = Join-Path 'synthseg' $OrtBindingSubPath
+    }
+    'synthsr' = @{
+        ZipUrl            = 'https://github.com/neurodesk/webapps/releases/download/synthsr-v0.6.20261119/synthsr-0.6.20261119-windows-x64.zip'
+        ZipSha256         = '3E636950977B7D44CFF73503EA2A976DD976648C0F9D7584B40C0EB1ACE90F5E'
+        CacheFileName     = 'synthsr-0.6.20261119-windows-x64.zip'
+        Layout            = 'flat'
+        SubDir            = 'synthsr'
+        EntryExe          = 'synthsr.exe'
+        RequiresVcRuntime = $true
+        ExtraVcRelDir     = 'synthsr'
+    }
+    'flames' = @{
+        ZipUrl            = 'https://github.com/neurodesk/webapps/releases/download/white-matter-lesions-v0.5.20261119/flames-0.5.20261119-windows-x64.zip'
+        ZipSha256         = 'DAD004D70D631D667C3A8C1303F05D8007840B7E9C6B3F6AC8F63563A6EA715E'
+        CacheFileName     = 'flames-0.5.20261119-windows-x64.zip'
+        Layout            = 'single-top-dir'
+        SubDir            = 'flames'
+        EntryExe          = 'flames.exe'
+        RequiresVcRuntime = $true
+        ExtraVcRelDir     = Join-Path 'flames' $OrtBindingSubPath
+    }
+    'n4' = @{
+        ZipUrl            = 'https://github.com/neurodesk/webapps/releases/download/n4-v0.6.20261119/n4-0.6.20261119-windows-x64.zip'
+        ZipSha256         = 'B694286D4C8AABBD593426DC7E415EB82ECF1A35D81270220FBACB8B9463A4BA'
+        CacheFileName     = 'n4-0.6.20261119-windows-x64.zip'
+        Layout            = 'single-top-dir'
+        SubDir            = 'n4'
+        EntryExe          = 'n4.exe'
+        RequiresVcRuntime = $false
+        ExtraVcRelDir     = $null
+    }
+}
 
 # Resolve every path once against PowerShell's current filesystem location (never process CWD).
 $OutDirFull = Resolve-PSProviderPath $OutDir
@@ -302,7 +343,8 @@ if ($VcRuntimeChecksumsFull -and [string]::IsNullOrWhiteSpace($VcRuntimeDirFull)
     throw "-VcRuntimeChecksums requires -VcRuntimeDir"
 }
 
-if (($App -eq 'synthseg' -or $App -eq 'qsmxt') -and [string]::IsNullOrWhiteSpace($VcRuntimeDirFull)) {
+$AppRequiresVcRuntime = ($App -eq 'qsmxt') -or ($WebappBundles.ContainsKey($App) -and $WebappBundles[$App].RequiresVcRuntime)
+if ($AppRequiresVcRuntime -and [string]::IsNullOrWhiteSpace($VcRuntimeDirFull)) {
     throw "-App $App requires pinned Visual C++ 14.40+ runtime DLLs: pass -VcRuntimeDir and -VcRuntimeChecksums (stage via ./scripts/export-vc-runtime.ps1 -FromPinnedRedist)"
 }
 
@@ -398,24 +440,44 @@ try {
         Copy-Item -LiteralPath $QsmLic -Destination (Join-Path $PackageDir 'qsmxt.LICENSE')
         Copy-Item -LiteralPath (Join-Path $AppDirFull 'pipeline-default.toml') -Destination (Join-Path $PackageDir 'pipeline-default.toml')
     }
-    elseif ($App -eq 'synthseg') {
+    elseif ($WebappBundles.ContainsKey($App)) {
+        $Webapp = $WebappBundles[$App]
         $DownloadsDir = Join-Path $ExtractTmp 'downloads'
-        $SsZip = Get-PinnedDownload $SynthSegZipUrl $SynthSegZipSha256 $CacheDirFull 'synthseg-0.11.20261119-windows-x64.zip' (Join-Path $DownloadsDir 'synthseg.zip')
+        $AppZip = Get-PinnedDownload $Webapp.ZipUrl $Webapp.ZipSha256 $CacheDirFull $Webapp.CacheFileName (Join-Path $DownloadsDir "$App.zip")
         $D2nZip = Get-PinnedDownload $Dcm2niixZipUrl $Dcm2niixZipSha256 $CacheDirFull 'dcm2niix_win-v1.0.20261029.zip' (Join-Path $DownloadsDir 'dcm2niix.zip')
         $D2nLic = Get-PinnedDownload $Dcm2niixLicUrl $Dcm2niixLicSha256 $CacheDirFull 'dcm2niix-v1.0.20261029.LICENSE' (Join-Path $DownloadsDir 'dcm2niix.LICENSE')
 
-        $SsExtract = Join-Path $ExtractTmp 'synthseg'
+        $AppExtract = Join-Path $ExtractTmp $App
         $D2nExtract = Join-Path $ExtractTmp 'dcm2niix'
-        [void][IO.Directory]::CreateDirectory($SsExtract)
+        [void][IO.Directory]::CreateDirectory($AppExtract)
         [void][IO.Directory]::CreateDirectory($D2nExtract)
-        [System.IO.Compression.ZipFile]::ExtractToDirectory($SsZip, $SsExtract)
+        [System.IO.Compression.ZipFile]::ExtractToDirectory($AppZip, $AppExtract)
         [System.IO.Compression.ZipFile]::ExtractToDirectory($D2nZip, $D2nExtract)
 
-        $SsTopDirs = @(Get-ChildItem -LiteralPath $SsExtract -Directory)
-        if ($SsTopDirs.Count -ne 1) {
-            throw "Expected one top-level directory inside SynthSeg archive; found $($SsTopDirs.Count)"
+        $AppDest = Join-Path $PackageDir $Webapp.SubDir
+        if ($Webapp.Layout -eq 'single-top-dir') {
+            $TopDirs = @(Get-ChildItem -LiteralPath $AppExtract -Directory)
+            if ($TopDirs.Count -ne 1) {
+                throw "Expected one top-level directory inside $App archive; found $($TopDirs.Count)"
+            }
+            Copy-Item -LiteralPath $TopDirs[0].FullName -Destination $AppDest -Recurse
         }
-        Copy-Item -LiteralPath $SsTopDirs[0].FullName -Destination (Join-Path $PackageDir 'synthseg') -Recurse
+        elseif ($Webapp.Layout -eq 'flat') {
+            $EntrySrc = Join-Path $AppExtract $Webapp.EntryExe
+            if (-not (Test-Path -LiteralPath $EntrySrc -PathType Leaf)) {
+                throw "Expected flat archive entry executable '$($Webapp.EntryExe)' not found in $App archive"
+            }
+            Copy-Item -LiteralPath $AppExtract -Destination $AppDest -Recurse
+        }
+        else {
+            throw "Unsupported webapp archive layout '$($Webapp.Layout)' for $App"
+        }
+
+        $StagedEntry = Join-Path $AppDest $Webapp.EntryExe
+        if (-not (Test-Path -LiteralPath $StagedEntry -PathType Leaf)) {
+            throw "Expected staged entry executable '$($Webapp.EntryExe)' not found under $AppDest"
+        }
+
         Copy-Item -LiteralPath (Join-Path $D2nExtract 'dcm2niix.exe') -Destination (Join-Path $PackageDir 'dcm2niix.exe')
         Copy-Item -LiteralPath $D2nLic -Destination (Join-Path $PackageDir 'dcm2niix.LICENSE')
     }
@@ -451,24 +513,39 @@ try {
     }
 
     $VcTargetDirs = @()
+    $VcOverwriteDirs = New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::Ordinal)
     if ($VcRuntimeDirFull) {
-        if ($App -eq 'synthseg') {
-            $BindingDir = Join-Path $PackageDir $OnnxBindingRelDir
-            if (-not (Test-Path -LiteralPath $BindingDir -PathType Container)) {
-                throw "Expected ONNX Runtime native binding directory not found: $BindingDir"
+        if ($WebappBundles.ContainsKey($App) -and -not [string]::IsNullOrWhiteSpace($WebappBundles[$App].ExtraVcRelDir)) {
+            $ExtraVcDir = Join-Path $PackageDir $WebappBundles[$App].ExtraVcRelDir
+            if (-not (Test-Path -LiteralPath $ExtraVcDir -PathType Container)) {
+                throw "Expected app-local VC++ runtime target directory not found: $ExtraVcDir"
             }
-            # Place VC++ 14.40+ DLLs both next to onnxruntime_binding.node AND next to dcm2niix.exe.
-            $VcTargetDirs = @($BindingDir, $PackageDir)
+            # Place VC++ 14.40+ DLLs both next to the native runtime/executable AND next to dcm2niix.exe.
+            # Allow overwriting older upstream CRT DLLs only inside $ExtraVcDir (e.g. flames' bundled
+            # onnxruntime-node folder), while failing closed on unexpected collisions in $PackageDir.
+            [void]$VcOverwriteDirs.Add($ExtraVcDir)
+            $VcTargetDirs = @($ExtraVcDir, $PackageDir)
         }
         else {
             $VcTargetDirs = @($PackageDir)
         }
 
         foreach ($TargetDir in $VcTargetDirs) {
+            $AllowOverwrite = $VcOverwriteDirs.Contains($TargetDir)
             foreach ($FileName in $ExpectedVcFiles) {
                 $SrcPath = Join-Path $VcRuntimeDirFull $FileName
                 $DstPath = Join-Path $TargetDir $FileName
-                Copy-Item -LiteralPath $SrcPath -Destination $DstPath
+                if (Test-Path -LiteralPath $DstPath) {
+                    if (-not $AllowOverwrite) {
+                        throw "Unexpected pre-existing VC++ file collision at $DstPath"
+                    }
+                    $PrevHash = (Get-FileHash -LiteralPath $DstPath -Algorithm SHA256).Hash.ToUpperInvariant()
+                    Write-Host "Replacing older upstream VC++ file $DstPath (previous SHA-256: $PrevHash)"
+                    Copy-Item -LiteralPath $SrcPath -Destination $DstPath -Force
+                }
+                else {
+                    Copy-Item -LiteralPath $SrcPath -Destination $DstPath
+                }
                 $StagedItem = Get-Item -LiteralPath $DstPath -Force
                 if (($StagedItem.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0) {
                     throw "Staged VC++ runtime file must not be a symbolic link or junction: $DstPath"

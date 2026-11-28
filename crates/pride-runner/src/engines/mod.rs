@@ -2,7 +2,7 @@
 
 pub mod qiba_msk;
 pub mod qsmxt;
-pub mod synthseg;
+pub mod webapp_nifti;
 
 use std::collections::BTreeMap;
 use std::fs;
@@ -15,8 +15,9 @@ use pride_core::paths::JobWorkspace;
 use pride_dicom::catalog::DicomCatalog;
 use pride_dicom::probe::ProbeReport;
 
-/// Supported app IDs implemented in `pride-runner run`.
-pub const SUPPORTED_ENGINE_IDS: &[&str] = &["probe", "qsmxt", "synthseg", "qiba-msk"];
+/// Built-in specialized app IDs (declarative `[webapp]` manifests are supported automatically via
+/// [`webapp_nifti`]).
+pub const SUPPORTED_ENGINE_IDS: &[&str] = &["probe", "qsmxt", "qiba-msk"];
 
 /// Shared validated context passed to each app engine after PRIDE export and source-integrity
 /// preflight succeed.
@@ -42,15 +43,19 @@ pub struct EngineOutcome {
     pub metrics: BTreeMap<String, serde_json::Value>,
 }
 
-/// Return `true` when `app_id` has an implemented execution engine in `pride-runner`.
-pub fn is_supported_engine(app_id: &str) -> bool {
-    SUPPORTED_ENGINE_IDS.contains(&app_id)
+/// Return `true` when `manifest` is supported by a built-in engine or the declarative `[webapp]`
+/// NIfTI engine.
+pub fn is_supported_engine(manifest: &AppManifest) -> bool {
+    manifest.webapp.is_some() || SUPPORTED_ENGINE_IDS.contains(&manifest.id.as_str())
 }
 
 /// Dispatch the app declared in `ctx.manifest` and return an [`EngineOutcome`] containing
 /// published paths and PHI-free diagnostic metrics (empty `published` for Phase 0 `probe`, which
 /// writes only `dicom-probe.json` under `work_dir`).
 pub fn execute_engine(ctx: &EngineContext<'_>) -> Result<EngineOutcome> {
+    if ctx.manifest.webapp.is_some() {
+        return webapp_nifti::run(ctx);
+    }
     match ctx.manifest.id.as_str() {
         "probe" => {
             let probe_path = ctx.workspace.work_dir.join("dicom-probe.json");
@@ -75,10 +80,9 @@ pub fn execute_engine(ctx: &EngineContext<'_>) -> Result<EngineOutcome> {
             })
         }
         "qsmxt" => qsmxt::run(ctx),
-        "synthseg" => synthseg::run(ctx),
         "qiba-msk" => qiba_msk::run(ctx),
         other => bail!(
-            "app engine '{other}' is not yet implemented in pride-runner (supported: {:?})",
+            "app engine '{other}' is not yet implemented in pride-runner (supported: {:?} or any [webapp] manifest)",
             SUPPORTED_ENGINE_IDS
         ),
     }

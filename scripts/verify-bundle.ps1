@@ -196,34 +196,99 @@ foreach ($PkgFile in $PackageFiles) {
     }
 }
 
-$SynthSegRoot = (Join-Path $PackageDir 'synthseg') + [IO.Path]::DirectorySeparatorChar
-$OnnxBindingDir = Join-Path $PackageDir (Join-Path 'synthseg' (Join-Path 'app' (Join-Path 'node_modules' (Join-Path 'onnxruntime-node' (Join-Path 'bin' (Join-Path 'napi-v6' (Join-Path 'win32' 'x64')))))))
-$HasSynthSegTree = Test-Path -LiteralPath (Join-Path $PackageDir 'synthseg') -PathType Container
+$AppManifestPath = Join-Path $PackageDir 'app.toml'
+if (-not (Test-Path -LiteralPath $AppManifestPath -PathType Leaf)) {
+    throw "Required app.toml not found in package directory $PackageDir"
+}
+Assert-NoReparsePointInPath $AppManifestPath 'app.toml' | Out-Null
+$BundleAppId = $null
+foreach ($ManifestLine in Get-Content -LiteralPath $AppManifestPath) {
+    $TrimmedLine = $ManifestLine.Trim()
+    if ($TrimmedLine.StartsWith('[')) { break }
+    if ($TrimmedLine -match '^id\s*=\s*"([^"]+)"') {
+        $BundleAppId = $Matches[1]
+        break
+    }
+}
+if ([string]::IsNullOrWhiteSpace($BundleAppId)) {
+    throw "Could not determine top-level app id from $AppManifestPath"
+}
 
-# Any DLL outside the pinned upstream SynthSeg release subtree must be one of the 8 recognized VC++
-# runtime DLLs. DLLs inside `synthseg\` (Electron/Chromium/ONNX Runtime native libraries from the
-# SHA-256-pinned SynthSeg release archive) are still covered by BUNDLE-MANIFEST.txt hash checks.
+$OrtBindingSubPath = Join-Path 'app' (Join-Path 'node_modules' (Join-Path 'onnxruntime-node' (Join-Path 'bin' (Join-Path 'napi-v6' (Join-Path 'win32' 'x64')))))
+$AllowedDllSubtree = $null
+$AllowedVcDirs = New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::Ordinal)
+[void]$AllowedVcDirs.Add($PackageDir)
+$RequiredVcDirs = New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::Ordinal)
+$RequiredExtraNotices = @()
+
+switch ($BundleAppId) {
+    'probe' { }
+    'qiba-msk' { }
+    'qsmxt' {
+        [void]$RequiredVcDirs.Add($PackageDir)
+        $RequiredExtraNotices = @('qsmxt.LICENSE', 'dcm2niix.LICENSE')
+    }
+    'synthseg' {
+        $AllowedDllSubtree = (Join-Path $PackageDir 'synthseg') + [IO.Path]::DirectorySeparatorChar
+        $BindingDir = Join-Path $PackageDir (Join-Path 'synthseg' $OrtBindingSubPath)
+        [void]$AllowedVcDirs.Add($BindingDir)
+        [void]$RequiredVcDirs.Add($BindingDir)
+        [void]$RequiredVcDirs.Add($PackageDir)
+        $RequiredExtraNotices = @('dcm2niix.LICENSE', (Join-Path 'synthseg' 'LICENSE'), (Join-Path 'synthseg' 'NOTICE'))
+    }
+    'synthsr' {
+        $SynthSrDir = Join-Path $PackageDir 'synthsr'
+        $AllowedDllSubtree = $SynthSrDir + [IO.Path]::DirectorySeparatorChar
+        [void]$AllowedVcDirs.Add($SynthSrDir)
+        [void]$RequiredVcDirs.Add($SynthSrDir)
+        [void]$RequiredVcDirs.Add($PackageDir)
+        $RequiredExtraNotices = @('dcm2niix.LICENSE', (Join-Path 'synthsr' 'LICENSE'), (Join-Path 'synthsr' 'NOTICE'), (Join-Path 'synthsr' 'THIRD_PARTY_NOTICES.md'))
+    }
+    'flames' {
+        $AllowedDllSubtree = (Join-Path $PackageDir 'flames') + [IO.Path]::DirectorySeparatorChar
+        $BindingDir = Join-Path $PackageDir (Join-Path 'flames' $OrtBindingSubPath)
+        [void]$AllowedVcDirs.Add($BindingDir)
+        [void]$RequiredVcDirs.Add($BindingDir)
+        [void]$RequiredVcDirs.Add($PackageDir)
+        $RequiredExtraNotices = @('dcm2niix.LICENSE', (Join-Path 'flames' 'LICENSE'), (Join-Path 'flames' 'NOTICE'))
+    }
+    'n4' {
+        # n4 (pure WASM + static Node launcher) and dcm2niix.exe v1.0.20261029 are statically
+        # linked with zero VC++ CRT imports; no third-party DLLs belong inside n4/.
+        $RequiredExtraNotices = @('dcm2niix.LICENSE', (Join-Path 'n4' 'LICENSE'), (Join-Path 'n4' 'NOTICE'))
+    }
+    default {
+        throw "Unrecognized app id '$BundleAppId' in $AppManifestPath"
+    }
+}
+
+foreach ($ExtraNoticeRel in $RequiredExtraNotices) {
+    $ExtraNoticeFull = [IO.Path]::GetFullPath((Join-Path $PackageDir $ExtraNoticeRel))
+    $MatchedNotice = @($ActualFiles | Where-Object {
+        [String]::Equals([IO.Path]::GetFullPath($_.FullName), $ExtraNoticeFull, [StringComparison]::OrdinalIgnoreCase) `
+            -and $_.Length -gt 0
+    })
+    if ($MatchedNotice.Count -eq 0) {
+        throw "Required upstream license/notice file missing or empty for app '$BundleAppId': $ExtraNoticeRel"
+    }
+}
+
+# Any DLL outside the app's own pinned upstream release subtree must be one of the 8 recognized VC++
+# runtime DLLs. DLLs inside the declared app subtree are still covered by BUNDLE-MANIFEST.txt and
+# PACKAGE-MANIFEST.txt SHA-256 checks.
 $BundledDllFiles = @($ActualFiles | Where-Object {
     $_.Name.EndsWith('.dll', [StringComparison]::OrdinalIgnoreCase)
 })
 foreach ($DllFile in $BundledDllFiles) {
-    $InsideSynthSeg = $HasSynthSegTree -and $DllFile.FullName.StartsWith($SynthSegRoot, [StringComparison]::OrdinalIgnoreCase)
-    if (-not $InsideSynthSeg -and -not $VcDllSet.Contains($DllFile.Name)) {
-        throw "Unexpected or unrecognized DLL in bundle: $($DllFile.Name)"
+    $InsideAllowedSubtree = (-not [string]::IsNullOrEmpty($AllowedDllSubtree)) `
+        -and $DllFile.FullName.StartsWith($AllowedDllSubtree, [StringComparison]::OrdinalIgnoreCase)
+    if (-not $InsideAllowedSubtree -and -not $VcDllSet.Contains($DllFile.Name)) {
+        throw "Unexpected or unrecognized DLL in '$BundleAppId' bundle: $($DllFile.FullName.Substring($RootWithSep.Length))"
     }
 }
 
 # Validate VC++ runtime completeness and VC_REDIST_NOTICE.txt in every permitted directory that
-# contains any VC++ runtime file. For SynthSeg bundles, BOTH $OnnxBindingDir and $PackageDir are
-# unconditionally required so omitting all CRT files can never bypass verification.
-$AllowedVcDirs = New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::Ordinal)
-[void]$AllowedVcDirs.Add($PackageDir)
-$RequiredVcDirs = New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::Ordinal)
-if ($HasSynthSegTree) {
-    [void]$AllowedVcDirs.Add($OnnxBindingDir)
-    [void]$RequiredVcDirs.Add($OnnxBindingDir)
-    [void]$RequiredVcDirs.Add($PackageDir)
-}
+# contains any VC++ runtime file, plus every app-mandatory directory.
 
 $BundledVcFiles = @($ActualFiles | Where-Object {
     $VcDllSet.Contains($_.Name) -or [String]::Equals($_.Name, 'VC_REDIST_NOTICE.txt', [StringComparison]::OrdinalIgnoreCase)

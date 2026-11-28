@@ -15,6 +15,20 @@ pub const DEFAULT_SELF_CHECK_TIMEOUT: Duration = Duration::from_secs(120);
 pub const DEFAULT_EXPORT_TIMEOUT: Duration = Duration::from_secs(600);
 /// Default wall-clock timeout for per-tool inference/conversion steps (`dcm2niix`, `qsmxt`, `synthseg`: 30 minutes).
 pub const DEFAULT_ENGINE_TIMEOUT: Duration = Duration::from_secs(1800);
+/// Environment variables stripped from untrusted/host inheritance before launching bundled webapps
+/// so inherited Node/Electron/Python/linker settings cannot inject code into child runtimes.
+pub const CHILD_ENV_SCRUB_LIST: &[&str] = &[
+    "NODE_OPTIONS",
+    "NODE_PATH",
+    "NODE_EXTRA_CA_CERTS",
+    "NODE_REPL_EXTERNAL_MODULE",
+    "NODE_TLS_REJECT_UNAUTHORIZED",
+    "ELECTRON_RUN_AS_NODE",
+    "PYTHONPATH",
+    "PYTHONHOME",
+    "LD_PRELOAD",
+    "DYLD_INSERT_LIBRARIES",
+];
 
 const CHILD_WAIT_POLL_INTERVAL: Duration = Duration::from_millis(50);
 
@@ -756,6 +770,27 @@ where
     I: IntoIterator<Item = S>,
     S: AsRef<OsStr>,
 {
+    run_captured_status_with_env_and_timeout(program, args, envs, &[], log_path, timeout)
+}
+
+/// Execute `program` with `args`, explicit `envs_set`, explicit `envs_remove` (scrubbed from the
+/// inherited environment before applying `envs_set`), and an optional wall-clock `timeout`.
+///
+/// # Errors
+/// Returns [`PrideError::Io`], [`PrideError::ProcessStart`], or [`PrideError::ProcessTimedOut`].
+pub fn run_captured_status_with_env_and_timeout<P, I, S>(
+    program: P,
+    args: I,
+    envs_set: &[(&OsStr, &OsStr)],
+    envs_remove: &[&str],
+    log_path: &Path,
+    timeout: Option<Duration>,
+) -> Result<ExitStatus>
+where
+    P: AsRef<OsStr>,
+    I: IntoIterator<Item = S>,
+    S: AsRef<OsStr>,
+{
     let program_ref = program.as_ref();
     let program_label = program_ref.to_string_lossy().into_owned();
 
@@ -772,7 +807,10 @@ where
         .stdin(Stdio::null())
         .stdout(Stdio::from(stdout_file))
         .stderr(Stdio::from(stderr_file));
-    for &(key, val) in envs {
+    for key in envs_remove {
+        command.env_remove(key);
+    }
+    for &(key, val) in envs_set {
         command.env(key, val);
     }
 
@@ -805,13 +843,13 @@ where
         });
     };
 
-    let deadline = Instant::now() + limit;
+    let started = Instant::now();
     loop {
         match child.try_wait() {
             Ok(Some(status)) => return Ok(status),
             Ok(None) => {
-                let now = Instant::now();
-                if now >= deadline {
+                let elapsed = started.elapsed();
+                if elapsed >= limit {
                     #[cfg(windows)]
                     if let Some(ref guard) = job_guard {
                         guard.terminate();
@@ -824,7 +862,7 @@ where
                         log_path: log_path.to_path_buf(),
                     });
                 }
-                let remaining = deadline.saturating_duration_since(now);
+                let remaining = limit.saturating_sub(elapsed);
                 thread::sleep(remaining.min(CHILD_WAIT_POLL_INTERVAL));
             }
             Err(source) => {

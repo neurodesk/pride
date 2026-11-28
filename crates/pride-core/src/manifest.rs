@@ -31,10 +31,118 @@ pub enum RuntimeTier {
 pub enum OutputEncodingKind {
     /// Discrete unsigned 16-bit segmentation label map (identity scaling + label window).
     LabelMap,
+    /// Continuous anatomical MR intensity image (linear scaling + percentile window, no RWVM).
+    IntensityImage,
     /// Continuous quantitative map with RWVM + UCUM units + Philips private scaling.
     QuantitativeMap,
     /// Burned-in QC / metrics report rendered as Classic MR frames.
     BurnedInReport,
+}
+
+/// Geometry strategy used when writing a webapp NIfTI output back to Classic MR DICOM.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum WebappGridMode {
+    /// Resample the NIfTI volume onto each source Classic MR slice in physical LPS coordinates.
+    SourceSlices,
+    /// Export the NIfTI volume on its own orthogonal slice grid (e.g. SynthSR 1 mm isotropic).
+    NiftiGrid,
+}
+
+/// Resampling contract verified between the `dcm2niix` input NIfTI and the webapp output NIfTI
+/// before DICOM conversion and publication.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum WebappGridCheck {
+    /// Output shape and affine must match the `dcm2niix` input NIfTI within `1e-3 mm` (e.g. N4).
+    ExactInput,
+    /// Output shape and affine must match the exact 1 mm isotropic `resample_1mm` transform (e.g. SynthSR).
+    #[serde(rename = "resample-1mm")]
+    Resample1mm,
+    /// Output must match either the exact `dcm2niix` input grid or the 1 mm `resample_1mm` grid (e.g. SynthSeg).
+    #[serde(rename = "resample-1mm-or-input")]
+    Resample1mmOrInput,
+    /// Output must match either the exact input grid or an edge-aligned downsampled grid (e.g. FLAMeS).
+    EdgeAligned,
+}
+
+/// Deterministic output contract for a declarative `[webapp]` NIfTI CLI.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "kebab-case", deny_unknown_fields)]
+pub enum WebappOutputSpec {
+    /// CLI writes into an empty output directory at a fixed filename (e.g. `defaced.nii`).
+    DirectoryExact {
+        /// Exact output NIfTI filename inside the empty output directory.
+        filename: String,
+    },
+    /// CLI writes into an empty output directory at `<input_stem><suffix>` (e.g. `_synthseg.nii.gz`).
+    DirectoryStemSuffix {
+        /// Suffix appended to the input NIfTI stem (including `.nii` or `.nii.gz`).
+        suffix: String,
+    },
+    /// CLI writes into an empty output directory using BIDS derivative naming (`<stem>_desc-<desc>[_<suffix>].nii.gz`, matching `@neurodesk/webapp-components`).
+    DirectoryBidsDerivative {
+        /// BIDS `desc-<desc>` entity label (e.g. `"n4"`).
+        desc: String,
+    },
+    /// CLI writes directly to an explicit output file path (`{output_file}` placeholder).
+    File {
+        /// Output filename created inside the private webapp output directory.
+        filename: String,
+    },
+}
+
+/// Declarative single-series `dcm2niix` -> NIfTI CLI -> Classic MR DICOM pipeline (`[webapp]`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WebappPipelineSpec {
+    /// Declared `[[assets]].id` for the bundled webapp executable.
+    pub cli_asset_id: String,
+    /// Declared `[[assets]].id` for bundled `dcm2niix` (default `"dcm2niix"`).
+    #[serde(default = "default_dcm2niix_asset_id")]
+    pub dcm2niix_asset_id: String,
+    /// Direct argument vector template; placeholders MUST be whole arguments (`{input}`,
+    /// `{output_dir}`, `{output_file}`, or `{opt:<option_name>}`).
+    pub args: Vec<String>,
+    /// Deterministic output target and filename selector.
+    pub output: WebappOutputSpec,
+    /// DICOM output geometry mode (`source-slices` or `nifti-grid`).
+    #[serde(default = "default_webapp_grid_mode")]
+    pub grid_mode: WebappGridMode,
+    /// DICOM `ImageType (0008,0008)` value written to derived frames.
+    pub image_type: String,
+    /// DICOM `DerivationDescription (0008,2111)` value written to derived frames.
+    pub derivation_description: String,
+    /// Minimum percentage (`1..=100`, default `50`) of source slice pixel centers whose physical
+    /// LPS coordinates must fall inside the output NIfTI volume before publishing.
+    #[serde(default = "default_min_in_bounds_percent")]
+    pub min_in_bounds_percent: u8,
+    /// Whether publishing requires at least one non-zero voxel in the output (`true` by default;
+    /// set `false` for lesion detectors like FLAMeS where healthy scans legitimately have 0 lesions).
+    #[serde(default = "default_true")]
+    pub require_nonzero_voxels: bool,
+    /// Resampling contract validated between `dcm2niix` input NIfTI and webapp output NIfTI.
+    #[serde(default = "default_webapp_grid_check")]
+    pub grid_check: WebappGridCheck,
+    /// Optional per-app wall-clock timeout in seconds (`1..=86400`; defaults to `DEFAULT_ENGINE_TIMEOUT`).
+    #[serde(default)]
+    pub timeout_secs: Option<u64>,
+}
+
+fn default_dcm2niix_asset_id() -> String {
+    "dcm2niix".to_string()
+}
+
+const fn default_webapp_grid_mode() -> WebappGridMode {
+    WebappGridMode::SourceSlices
+}
+
+const fn default_webapp_grid_check() -> WebappGridCheck {
+    WebappGridCheck::ExactInput
+}
+
+const fn default_min_in_bounds_percent() -> u8 {
+    50
 }
 
 /// PRIDE package configuration metadata used to generate `packageconfiguration/<App>.xml`.
@@ -229,6 +337,9 @@ pub struct AppManifest {
     /// Pinned external binaries, models, and config files.
     #[serde(default)]
     pub assets: Vec<PinnedAsset>,
+    /// Optional declarative single-series `neurodesk/webapps` NIfTI pipeline (`[webapp]`).
+    #[serde(default)]
+    pub webapp: Option<WebappPipelineSpec>,
 }
 
 impl AppManifest {
@@ -406,6 +517,188 @@ impl AppManifest {
                 )));
             }
         }
+        if let Some(ref webapp) = self.webapp {
+            self.validate_webapp_spec(webapp, path)?;
+        }
+        Ok(())
+    }
+
+    fn validate_webapp_spec(&self, webapp: &WebappPipelineSpec, path: &Path) -> Result<()> {
+        let fail = |reason: String| PrideError::InvalidManifest {
+            path: path.to_path_buf(),
+            reason,
+        };
+
+        if self.inputs.min_series != 1 || self.inputs.max_series != 1 {
+            return Err(fail(
+                "webapp pipeline requires inputs.min_series == 1 and inputs.max_series == 1"
+                    .to_string(),
+            ));
+        }
+        if self.inputs.allow_enhanced_mr {
+            return Err(fail(
+                "webapp pipeline requires inputs.allow_enhanced_mr = false (Classic MR only)"
+                    .to_string(),
+            ));
+        }
+        if self.outputs.len() != 1 {
+            return Err(fail(format!(
+                "webapp pipeline requires exactly 1 declared output; found {}",
+                self.outputs.len()
+            )));
+        }
+        if !matches!(
+            self.outputs[0].encoding,
+            OutputEncodingKind::LabelMap | OutputEncodingKind::IntensityImage
+        ) {
+            return Err(fail(format!(
+                "webapp pipeline supports only label-map or intensity-image outputs, got {:?}",
+                self.outputs[0].encoding
+            )));
+        }
+        if webapp.cli_asset_id == webapp.dcm2niix_asset_id {
+            return Err(fail(
+                "webapp.cli_asset_id and webapp.dcm2niix_asset_id must be distinct".to_string(),
+            ));
+        }
+        for (label, id) in [
+            ("cli_asset_id", &webapp.cli_asset_id),
+            ("dcm2niix_asset_id", &webapp.dcm2niix_asset_id),
+        ] {
+            if !self.assets.iter().any(|a| &a.id == id) {
+                return Err(fail(format!(
+                    "webapp.{label} '{id}' does not match any declared [[assets]] entry"
+                )));
+            }
+        }
+        if webapp.image_type.trim().is_empty() || webapp.derivation_description.trim().is_empty() {
+            return Err(fail(
+                "webapp.image_type and webapp.derivation_description must not be empty".to_string(),
+            ));
+        }
+        if !(1..=100).contains(&webapp.min_in_bounds_percent) {
+            return Err(fail(format!(
+                "webapp.min_in_bounds_percent must be in 1..=100, got {}",
+                webapp.min_in_bounds_percent
+            )));
+        }
+        if let Some(secs) = webapp.timeout_secs {
+            if !(1..=MAX_WEBAPP_TIMEOUT_SECS).contains(&secs) {
+                return Err(fail(format!(
+                    "webapp.timeout_secs must be in 1..={MAX_WEBAPP_TIMEOUT_SECS}, got {secs}"
+                )));
+            }
+        }
+        if webapp.grid_mode == WebappGridMode::NiftiGrid
+            && !matches!(
+                webapp.grid_check,
+                WebappGridCheck::ExactInput | WebappGridCheck::Resample1mm
+            )
+        {
+            return Err(fail(format!(
+                "webapp.grid_mode = \"nifti-grid\" requires grid_check = \"exact-input\" or \"resample-1mm\", got {:?}",
+                webapp.grid_check
+            )));
+        }
+
+        let expects_file = match &webapp.output {
+            WebappOutputSpec::File { filename } => {
+                if !is_safe_nifti_filename(filename) {
+                    return Err(fail(format!(
+                        "unsafe webapp output filename '{filename}': expected a single Windows-safe .nii or .nii.gz filename"
+                    )));
+                }
+                true
+            }
+            WebappOutputSpec::DirectoryExact { filename } => {
+                if !is_safe_nifti_filename(filename) {
+                    return Err(fail(format!(
+                        "unsafe webapp output filename '{filename}': expected a single Windows-safe .nii or .nii.gz filename"
+                    )));
+                }
+                false
+            }
+            WebappOutputSpec::DirectoryStemSuffix { suffix } => {
+                if !is_safe_nifti_suffix(suffix) {
+                    return Err(fail(format!(
+                        "unsafe webapp output suffix '{suffix}': expected a Windows-safe suffix ending in .nii or .nii.gz"
+                    )));
+                }
+                false
+            }
+            WebappOutputSpec::DirectoryBidsDerivative { desc } => {
+                if desc.is_empty() || !desc.bytes().all(|b| b.is_ascii_alphanumeric()) {
+                    return Err(fail(format!(
+                        "invalid webapp BIDS derivative desc '{desc}': expected non-empty ASCII alphanumeric"
+                    )));
+                }
+                false
+            }
+        };
+
+        let mut saw_input = false;
+        let mut saw_output_dir = false;
+        let mut saw_output_file = false;
+        for arg in &webapp.args {
+            if arg.is_empty() {
+                return Err(fail(
+                    "webapp.args must not contain empty strings".to_string(),
+                ));
+            }
+            if arg == "{input}" {
+                saw_input = true;
+            } else if arg == "{output_dir}" {
+                saw_output_dir = true;
+            } else if arg == "{output_file}" {
+                saw_output_file = true;
+            } else if let Some(rest) = arg.strip_prefix("{opt:") {
+                let Some(opt_name) = rest.strip_suffix('}') else {
+                    return Err(fail(format!(
+                        "malformed option placeholder '{arg}' in webapp.args"
+                    )));
+                };
+                let Some(opt) = self.options.iter().find(|o| o.name == opt_name) else {
+                    return Err(fail(format!(
+                        "webapp.args references undeclared option '{opt_name}'"
+                    )));
+                };
+                if opt.allowed_values.is_empty() {
+                    return Err(fail(format!(
+                        "option '{opt_name}' interpolated in webapp.args must define a non-empty allowed_values whitelist"
+                    )));
+                }
+                for val in &opt.allowed_values {
+                    if val.starts_with('-') {
+                        return Err(fail(format!(
+                            "option '{opt_name}' interpolated in webapp.args must not allow flag-like value '{val}'"
+                        )));
+                    }
+                }
+            } else if arg.contains('{') || arg.contains('}') {
+                return Err(fail(format!(
+                    "unsupported or partial placeholder '{arg}' in webapp.args (only whole-argument {{input}}, {{output_dir}}, {{output_file}}, {{opt:<name>}} are permitted)"
+                )));
+            }
+        }
+        if !saw_input {
+            return Err(fail(
+                "webapp.args must contain the {input} placeholder".to_string(),
+            ));
+        }
+        if expects_file {
+            if !saw_output_file || saw_output_dir {
+                return Err(fail(
+                    "webapp output kind 'file' requires {output_file} and forbids {output_dir} in webapp.args"
+                        .to_string(),
+                ));
+            }
+        } else if !saw_output_dir || saw_output_file {
+            return Err(fail(
+                "webapp directory output requires {output_dir} and forbids {output_file} in webapp.args"
+                    .to_string(),
+            ));
+        }
+
         Ok(())
     }
 
@@ -715,6 +1008,86 @@ fn is_safe_single_component(raw: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
 }
 
+const MAX_WEBAPP_TIMEOUT_SECS: u64 = 86_400;
+
+fn is_windows_reserved_stem(name: &str) -> bool {
+    let stem = name.split('.').next().unwrap_or(name).to_ascii_uppercase();
+    matches!(
+        stem.as_str(),
+        "CON"
+            | "PRN"
+            | "AUX"
+            | "NUL"
+            | "COM0"
+            | "COM1"
+            | "COM2"
+            | "COM3"
+            | "COM4"
+            | "COM5"
+            | "COM6"
+            | "COM7"
+            | "COM8"
+            | "COM9"
+            | "COM¹"
+            | "COM²"
+            | "COM³"
+            | "LPT0"
+            | "LPT1"
+            | "LPT2"
+            | "LPT3"
+            | "LPT4"
+            | "LPT5"
+            | "LPT6"
+            | "LPT7"
+            | "LPT8"
+            | "LPT9"
+            | "LPT¹"
+            | "LPT²"
+            | "LPT³"
+    )
+}
+
+/// Strip a `.nii.gz` or `.nii` extension case-insensitively and return the remaining stem.
+pub fn strip_nifti_extension_ci(raw: &str) -> Option<&str> {
+    let lower = raw.to_ascii_lowercase();
+    if lower.ends_with(".nii.gz") {
+        Some(&raw[..raw.len() - 7])
+    } else if lower.ends_with(".nii") {
+        Some(&raw[..raw.len() - 4])
+    } else {
+        None
+    }
+}
+
+fn has_windows_unsafe_filename_chars(raw: &str) -> bool {
+    raw.contains('/')
+        || raw.contains('\\')
+        || raw.contains(':')
+        || raw.contains("..")
+        || raw.ends_with('.')
+        || raw.ends_with(' ')
+        || raw.chars().any(|c| {
+            c.is_control() || c.is_whitespace() || matches!(c, '<' | '>' | '"' | '|' | '?' | '*')
+        })
+}
+
+fn is_safe_nifti_filename(raw: &str) -> bool {
+    if raw.is_empty()
+        || raw.starts_with('.')
+        || has_windows_unsafe_filename_chars(raw)
+        || is_windows_reserved_stem(raw)
+    {
+        return false;
+    }
+    matches!(strip_nifti_extension_ci(raw), Some(stem) if !stem.is_empty())
+}
+
+fn is_safe_nifti_suffix(raw: &str) -> bool {
+    !raw.is_empty()
+        && !has_windows_unsafe_filename_chars(raw)
+        && strip_nifti_extension_ci(raw).is_some()
+}
+
 fn is_valid_option_token(raw: &str) -> bool {
     !raw.is_empty()
         && raw
@@ -817,5 +1190,111 @@ fixed_slope = "0.01"
         let mut bad_entry = sample_manifest();
         bad_entry.pride.entrypoint = "other.pl".to_string();
         assert!(bad_entry.validate(Path::new("app.toml")).is_err());
+    }
+
+    #[test]
+    fn validates_declarative_webapp_pipeline_and_rejects_injection_or_unsafe_outputs() {
+        let valid_toml = r#"
+id = "demo-webapp"
+version = "0.1.0"
+runtime_tier = "portable-onnx"
+
+[pride]
+package_name = "Demo Webapp"
+install_dir = "inlineDemoPride"
+work_dir_name = "demo-work"
+
+[inputs]
+min_series = 1
+max_series = 1
+allow_enhanced_mr = false
+
+[[options]]
+name = "mode"
+default = "fast"
+allowed_values = ["fast", "default"]
+expose_in_xml = true
+
+[[outputs]]
+id = "labels"
+series_description = "Demo labels"
+encoding = "label-map"
+
+[[assets]]
+id = "demo-cli"
+relative_path = "demo/demo.exe"
+
+[[assets]]
+id = "dcm2niix"
+relative_path = "dcm2niix.exe"
+
+[webapp]
+cli_asset_id = "demo-cli"
+args = ["{input}", "{output_dir}", "--offline", "--mode", "{opt:mode}"]
+grid_mode = "source-slices"
+image_type = "DERIVED\\PRIMARY\\OTHER\\SEGMENTATION"
+derivation_description = "Demo"
+min_in_bounds_percent = 50
+require_nonzero_voxels = true
+
+[webapp.output]
+kind = "directory-stem-suffix"
+suffix = "_demo.nii.gz"
+"#;
+        let parsed: AppManifest = toml::from_str(valid_toml).unwrap();
+        parsed.validate(Path::new("app.toml")).unwrap();
+
+        // Reject option without allowed_values whitelist.
+        let mut no_whitelist = parsed.clone();
+        no_whitelist.options[0].allowed_values.clear();
+        assert!(no_whitelist.validate(Path::new("app.toml")).is_err());
+
+        // Reject flag-like allowed value (`--cache-dir`).
+        let mut flag_val = parsed.clone();
+        flag_val.options[0].allowed_values.push("--bad".to_string());
+        assert!(flag_val.validate(Path::new("app.toml")).is_err());
+
+        // Reject partial placeholder interpolation.
+        let mut partial = parsed.clone();
+        partial.webapp.as_mut().unwrap().args[0] = "--in={input}".to_string();
+        assert!(partial.validate(Path::new("app.toml")).is_err());
+
+        // Reject mismatched output kind vs placeholder (`File` with `{output_dir}`).
+        let mut mismatch = parsed.clone();
+        mismatch.webapp.as_mut().unwrap().output = WebappOutputSpec::File {
+            filename: "out.nii.gz".to_string(),
+        };
+        assert!(mismatch.validate(Path::new("app.toml")).is_err());
+
+        // Reject absurd timeout (> 86400s) and incompatible edge-aligned + nifti-grid.
+        let mut huge_timeout = parsed.clone();
+        huge_timeout.webapp.as_mut().unwrap().timeout_secs = Some(i64::MAX as u64);
+        assert!(huge_timeout.validate(Path::new("app.toml")).is_err());
+
+        let mut bad_grid = parsed.clone();
+        bad_grid.webapp.as_mut().unwrap().grid_mode = WebappGridMode::NiftiGrid;
+        bad_grid.webapp.as_mut().unwrap().grid_check = WebappGridCheck::EdgeAligned;
+        assert!(bad_grid.validate(Path::new("app.toml")).is_err());
+
+        // Reject unsafe Windows filenames (ADS `:`, wildcards `?*`, reserved DOS/superscript names, traversal).
+        for bad_name in [
+            "../x.nii",
+            "a:b.nii",
+            "CON.nii.gz",
+            "COM0.nii",
+            "COM¹.nii",
+            "bad?.nii",
+            "bad*.nii.gz",
+            "bad.nii ",
+            "bad.txt",
+        ] {
+            assert!(
+                !is_safe_nifti_filename(bad_name),
+                "should reject {bad_name}"
+            );
+        }
+        assert!(is_safe_nifti_filename("input_synthsr.nii.gz"));
+        assert!(is_safe_nifti_filename("defaced.nii"));
+        assert!(is_safe_nifti_filename("CASE.NII.GZ"));
     }
 }

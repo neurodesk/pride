@@ -111,7 +111,7 @@ jobs:
         shell: pwsh
         run: ./scripts/export-vc-runtime.ps1 -FromPinnedRedist -OutDir dist\vc-runtime -Force
 
-      - name: Assemble and verify probe, qsmxt, and synthseg offline Windows bundles
+      - name: Assemble and verify offline Windows bundles (probe, qsmxt, synthseg, synthsr, flames, n4)
         shell: pwsh
         env:
           BUNDLE_TAG: ${{ needs.resolve-target.outputs.bundle_tag }}
@@ -132,8 +132,7 @@ jobs:
           & dist\check-probe\inlineNeurodeskProbe\pride-runner.exe self-check --manifest dist\check-probe\inlineNeurodeskProbe\app.toml
           if ($LASTEXITCODE -ne 0) { throw 'Extracted probe self-check failed' }
 
-          # 2. QSMxT (Tier 1 native CLI; upstream qsmxt.exe v9.22.0 links VCRUNTIME140.dll dynamically,
-          # so bundle strictly pinned app-local VC++ 14.44.35211.0 DLLs alongside qsmxt.exe)
+          # 2. QSMxT (Tier 1 native CLI + pinned app-local VC++ 14.44.35211.0 DLLs)
           $QsmZip = "dist\release\neurodesk-pride-qsmxt-$Tag-windows-x64.zip"
           ./scripts/build-bundle.ps1 -App qsmxt -OutDir dist\qsmxt `
               -VcRuntimeDir dist\vc-runtime `
@@ -145,18 +144,26 @@ jobs:
           & C:\e2e\qsmxt-bundle\inlineQSMxTPride\pride-runner.exe self-check --manifest C:\e2e\qsmxt-bundle\inlineQSMxTPride\app.toml
           if ($LASTEXITCODE -ne 0) { throw 'Extracted qsmxt self-check failed' }
 
-          # 3. SynthSeg (Tier 2 portable ONNX + strictly pinned app-local VC++ 14.44.35211.0 DLLs)
-          # Note: Standard 8 GiB private windows-2022 runners have <8192 MiB free RAM, so CI passes
-          # -SkipRamCheck during build/container verification while scanner installs still enforce
-          # min_free_ram_mib = 8192 by default.
-          $SynthSegZip = "dist\release\neurodesk-pride-synthseg-$Tag-windows-x64.zip"
-          ./scripts/build-bundle.ps1 -App synthseg -OutDir dist\synthseg `
-              -VcRuntimeDir dist\vc-runtime `
-              -VcRuntimeChecksums packaging\vc-runtime\vc-runtime-14.44.35211.0.sha256 `
-              -SkipRamCheck -Zip $SynthSegZip -Force
-          ./scripts/verify-bundle.ps1 -Bundle dist\synthseg
-          Expand-Archive -LiteralPath $SynthSegZip -DestinationPath C:\e2e\synthseg-bundle -Force
-          ./scripts/verify-bundle.ps1 -Bundle C:\e2e\synthseg-bundle
+          # 3. Declarative neurodesk/webapps bundles (synthseg, synthsr, flames with strictly
+          #    pinned app-local VC++ 14.44.35211.0 DLLs; n4 is statically linked pure WASM and
+          #    needs no VC++ DLLs). Standard 8 GiB windows-2022 runners have <8192-12288 MiB
+          #    free RAM, so CI passes -SkipRamCheck while scanner installs enforce each app's
+          #    manifest min_free_ram_mib by default.
+          foreach ($WebappApp in @('synthseg', 'synthsr', 'flames')) {
+              $AppZip = "dist\release\neurodesk-pride-$WebappApp-$Tag-windows-x64.zip"
+              ./scripts/build-bundle.ps1 -App $WebappApp -OutDir "dist\$WebappApp" `
+                  -VcRuntimeDir dist\vc-runtime `
+                  -VcRuntimeChecksums packaging\vc-runtime\vc-runtime-14.44.35211.0.sha256 `
+                  -SkipRamCheck -Zip $AppZip -Force
+              ./scripts/verify-bundle.ps1 -Bundle "dist\$WebappApp"
+              Expand-Archive -LiteralPath $AppZip -DestinationPath "C:\e2e\$WebappApp-bundle" -Force
+              ./scripts/verify-bundle.ps1 -Bundle "C:\e2e\$WebappApp-bundle"
+          }
+          $N4Zip = "dist\release\neurodesk-pride-n4-$Tag-windows-x64.zip"
+          ./scripts/build-bundle.ps1 -App n4 -OutDir dist\n4 -SkipRamCheck -Zip $N4Zip -Force
+          ./scripts/verify-bundle.ps1 -Bundle dist\n4
+          Expand-Archive -LiteralPath $N4Zip -DestinationPath C:\e2e\n4-bundle -Force
+          ./scripts/verify-bundle.ps1 -Bundle C:\e2e\n4-bundle
 
           # Emit SHA-256 sidecar checksum files for every release ZIP and record built commit metadata.
           Get-ChildItem -LiteralPath dist\release -Filter '*.zip' | ForEach-Object {
@@ -170,7 +177,7 @@ jobs:
               "commit_sha=$BuiltCommit"
           ) -Encoding ASCII
 
-      - name: Verify QSMxT and SynthSeg bundles in clean Windows Server Core containers
+      - name: Verify offline bundles in clean Windows Server Core containers
         shell: pwsh
         run: |
           New-Item -ItemType Directory -Force C:\e2e | Out-Null
@@ -188,25 +195,25 @@ jobs:
           docker pull $env:SERVERCORE
           if ($LASTEXITCODE -ne 0) { throw "docker pull failed with exit code $LASTEXITCODE" }
 
-          Write-Host "=== Running Windows Server Core container verification: qsmxt (none) ==="
-          docker run --rm `
-              -v C:\e2e:C:\e2e `
-              -v "${env:GITHUB_WORKSPACE}:C:\repo:ro" `
-              $env:SERVERCORE powershell -NoProfile -ExecutionPolicy Bypass `
-              -File C:\repo\tests\e2e\in-container.ps1 -App qsmxt -SystemRuntime none -Bundle C:\e2e\qsmxt-bundle -SkipRamCheck
-          if ($LASTEXITCODE -ne 0) {
-              throw "Windows Server Core container verification (qsmxt/none) failed with exit code $LASTEXITCODE"
-          }
-
-          foreach ($Runtime in @('none', 'vc2019')) {
-              Write-Host "=== Running Windows Server Core container verification: synthseg ($Runtime) ==="
-              docker run --rm `
-                  -v C:\e2e:C:\e2e `
-                  -v "${env:GITHUB_WORKSPACE}:C:\repo:ro" `
-                  $env:SERVERCORE powershell -NoProfile -ExecutionPolicy Bypass `
-                  -File C:\repo\tests\e2e\in-container.ps1 -App synthseg -SystemRuntime $Runtime -Bundle C:\e2e\synthseg-bundle -SkipRamCheck
-              if ($LASTEXITCODE -ne 0) {
-                  throw "Windows Server Core container verification (synthseg/$Runtime) failed with exit code $LASTEXITCODE"
+          $ContainerChecks = @(
+              @{ App = 'qsmxt';    Runtimes = @('none') }
+              @{ App = 'n4';       Runtimes = @('none', 'vc2019') }
+              @{ App = 'synthseg'; Runtimes = @('none', 'vc2019') }
+              @{ App = 'flames';   Runtimes = @('none', 'vc2019') }
+              @{ App = 'synthsr';  Runtimes = @('none', 'vc2019') }
+          )
+          foreach ($Check in $ContainerChecks) {
+              foreach ($Runtime in $Check.Runtimes) {
+                  $TargetApp = $Check.App
+                  Write-Host "=== Running Windows Server Core container verification: $TargetApp ($Runtime) ==="
+                  docker run --rm `
+                      -v C:\e2e:C:\e2e `
+                      -v "${env:GITHUB_WORKSPACE}:C:\repo:ro" `
+                      $env:SERVERCORE powershell -NoProfile -ExecutionPolicy Bypass `
+                      -File C:\repo\tests\e2e\in-container.ps1 -App $TargetApp -SystemRuntime $Runtime -Bundle "C:\e2e\$TargetApp-bundle" -SkipRamCheck
+                  if ($LASTEXITCODE -ne 0) {
+                      throw "Windows Server Core container verification ($TargetApp/$Runtime) failed with exit code $LASTEXITCODE"
+                  }
               }
           }
 

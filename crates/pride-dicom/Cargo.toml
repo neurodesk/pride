@@ -7,6 +7,7 @@ description = "Unified Philips PRIDE DICOM catalog, Enhanced/Classic reader, Phi
 
 [dependencies]
 dicom = { workspace = true }
+flate2 = "1.1"
 ndarray = { workspace = true }
 nifti = { workspace = true }
 pride-core = { path = "../pride-core" }
@@ -14,6 +15,9 @@ serde = { workspace = true }
 serde_json = { workspace = true }
 thiserror = { workspace = true }
 uuid = { workspace = true }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
 
 [dev-dependencies]
 tempfile = { workspace = true }

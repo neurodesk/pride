@@ -3,6 +3,7 @@
 mod engines;
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::ffi::OsStr;
 use std::fs::{self, OpenOptions};
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -17,7 +18,8 @@ use pride_core::paths::{
     ACTIVE_JOB_MARKER_NAME,
 };
 use pride_core::process::{
-    run_captured_with_timeout, DEFAULT_EXPORT_TIMEOUT, DEFAULT_SELF_CHECK_TIMEOUT,
+    run_captured_status_with_env_and_timeout, run_captured_with_timeout, CHILD_ENV_SCRUB_LIST,
+    DEFAULT_EXPORT_TIMEOUT, DEFAULT_SELF_CHECK_TIMEOUT,
 };
 use pride_core::{PrideError, DEFAULT_PRIDE_INPUT_ROOT};
 use pride_dicom::catalog::DicomCatalog;
@@ -308,7 +310,7 @@ fn main() -> Result<()> {
         } => {
             let loaded = AppManifest::load(&manifest)?;
             // Fail fast BEFORE exporting if the requested app adapter is not yet implemented.
-            if !is_supported_engine(&loaded.id) {
+            if !is_supported_engine(&loaded) {
                 bail!(
                     "app engine '{}' declared in {} is not yet implemented in pride-runner; \
                      aborting before PRIDE export",
@@ -434,7 +436,7 @@ fn main() -> Result<()> {
             options,
         } => {
             let loaded = AppManifest::load(&manifest)?;
-            if !is_supported_engine(&loaded.id) {
+            if !is_supported_engine(&loaded) {
                 bail!(
                     "app engine '{}' declared in {} is not yet implemented in pride-runner",
                     loaded.id,
@@ -826,6 +828,17 @@ fn run_self_check(
             }
             candidate_parents.push(canon_bundle_dir.clone());
 
+            let scrub_webapp = manifest.webapp.is_some();
+            let private_tmp = if scrub_webapp {
+                Some(
+                    tempfile::Builder::new()
+                        .prefix(".pride-selfcheck-tmp-")
+                        .tempdir()
+                        .context("creating private self-check temp directory")?,
+                )
+            } else {
+                None
+            };
             stage_and_run_unix_candidates(
                 &verified_bytes,
                 exec_name,
@@ -833,12 +846,37 @@ fn run_self_check(
                 log_path,
                 &candidate_parents,
                 |exec_path, args, log_file| {
-                    run_captured_with_timeout(
-                        exec_path,
-                        args,
-                        log_file,
-                        Some(DEFAULT_SELF_CHECK_TIMEOUT),
-                    )
+                    if let Some(ref tmp_dir) = private_tmp {
+                        let tmp_cli = strip_windows_verbatim(tmp_dir.path());
+                        let envs = [
+                            (OsStr::new("ORT_DISABLE_TELEMETRY"), OsStr::new("1")),
+                            (OsStr::new("TEMP"), tmp_cli.as_os_str()),
+                            (OsStr::new("TMP"), tmp_cli.as_os_str()),
+                            (OsStr::new("TMPDIR"), tmp_cli.as_os_str()),
+                        ];
+                        let status = run_captured_status_with_env_and_timeout(
+                            exec_path,
+                            args,
+                            &envs,
+                            CHILD_ENV_SCRUB_LIST,
+                            log_file,
+                            Some(DEFAULT_SELF_CHECK_TIMEOUT),
+                        )?;
+                        if !status.success() {
+                            return Err(pride_core::PrideError::ProcessFailed {
+                                program: exec_path.display().to_string(),
+                                detail: format!("exited with {status}; see {}", log_file.display()),
+                            });
+                        }
+                        Ok(())
+                    } else {
+                        run_captured_with_timeout(
+                            exec_path,
+                            args,
+                            log_file,
+                            Some(DEFAULT_SELF_CHECK_TIMEOUT),
+                        )
+                    }
                 },
             )
             .with_context(|| format!("running preflight self-check {}", cmd_path.display()))?;
@@ -870,12 +908,41 @@ fn run_self_check(
             // On Windows, open_confined_file holds FILE_SHARE_READ only, preventing concurrent
             // modification, rename, or deletion while cmd_file remains open during execution.
             let cmd_path_cli = strip_windows_verbatim(&cmd_path);
-            let run_result = run_captured_with_timeout(
-                &cmd_path_cli,
-                &manifest.self_check.args,
-                &resolved_log,
-                Some(DEFAULT_SELF_CHECK_TIMEOUT),
-            );
+            let run_result = if manifest.webapp.is_some() {
+                let private_tmp = tempfile::Builder::new()
+                    .prefix(".pride-selfcheck-tmp-")
+                    .tempdir()
+                    .context("creating private self-check temp directory")?;
+                let tmp_cli = strip_windows_verbatim(private_tmp.path());
+                let envs = [
+                    (OsStr::new("ORT_DISABLE_TELEMETRY"), OsStr::new("1")),
+                    (OsStr::new("TEMP"), tmp_cli.as_os_str()),
+                    (OsStr::new("TMP"), tmp_cli.as_os_str()),
+                    (OsStr::new("TMPDIR"), tmp_cli.as_os_str()),
+                ];
+                match run_captured_status_with_env_and_timeout(
+                    &cmd_path_cli,
+                    &manifest.self_check.args,
+                    &envs,
+                    CHILD_ENV_SCRUB_LIST,
+                    &resolved_log,
+                    Some(DEFAULT_SELF_CHECK_TIMEOUT),
+                ) {
+                    Ok(status) if status.success() => Ok(()),
+                    Ok(status) => Err(pride_core::PrideError::ProcessFailed {
+                        program: cmd_path_cli.display().to_string(),
+                        detail: format!("exited with {status}; see {}", resolved_log.display()),
+                    }),
+                    Err(err) => Err(err),
+                }
+            } else {
+                run_captured_with_timeout(
+                    &cmd_path_cli,
+                    &manifest.self_check.args,
+                    &resolved_log,
+                    Some(DEFAULT_SELF_CHECK_TIMEOUT),
+                )
+            };
             drop(cmd_file);
             match run_result {
                 Ok(()) => {}
@@ -1344,7 +1411,10 @@ fn verify_package_manifest(
     };
 
     if !manifest_exists {
-        if require_package_manifest || canon_bundle_dir.join("synthseg").join("app").is_dir() {
+        if require_package_manifest
+            || manifest.webapp.is_some()
+            || canon_bundle_dir.join("synthseg").join("app").is_dir()
+        {
             bail!(
                 "deployed bundle at {} requires {PACKAGE_MANIFEST_FILENAME} for full-tree \
                  runtime integrity verification",

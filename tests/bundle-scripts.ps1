@@ -75,7 +75,39 @@ try {
         throw "Expected standalone ZIP '$ValidZip' to be created"
     }
 
-    # 4. install-bundle.ps1 fresh install + atomic upgrade into a clean PRIDE root must pass self-check.
+    # 4. verify-bundle.ps1 must tie DLL allowlisting strictly to app.toml id (not directory existence):
+    #    planting a fake synthseg\rogue.dll inside a probe bundle (even with updated manifests) must fail.
+    $SpoofBundle = Join-Path $Work 'spoof-probe-bundle'
+    Copy-Item -LiteralPath $ValidBundle -Destination $SpoofBundle -Recurse
+    $SpoofPkg = Join-Path $SpoofBundle 'inlineNeurodeskProbe'
+    $SpoofSub = Join-Path $SpoofPkg 'synthseg'
+    [void][IO.Directory]::CreateDirectory($SpoofSub)
+    $RogueDll = Join-Path $SpoofSub 'rogue.dll'
+    Set-Content -LiteralPath $RogueDll -Value 'not-a-real-dll' -NoNewline -Encoding ASCII
+    $RogueHash = (Get-FileHash -LiteralPath $RogueDll -Algorithm SHA256).Hash.ToUpperInvariant()
+    Add-Content -LiteralPath (Join-Path $SpoofPkg 'PACKAGE-MANIFEST.txt') -Value "$RogueHash  synthseg/rogue.dll" -Encoding UTF8
+    $UpdatedPkgHash = (Get-FileHash -LiteralPath (Join-Path $SpoofPkg 'PACKAGE-MANIFEST.txt') -Algorithm SHA256).Hash.ToUpperInvariant()
+    $BundleManifestPath = Join-Path $SpoofBundle 'BUNDLE-MANIFEST.txt'
+    $UpdatedOuterLines = @(Get-Content -LiteralPath $BundleManifestPath | ForEach-Object {
+        if ($_ -match '^([0-9A-Fa-f]{64})  (.+PACKAGE-MANIFEST\.txt)$') {
+            "$UpdatedPkgHash  $($Matches[2])"
+        }
+        else { $_ }
+    })
+    $UpdatedOuterLines += "$RogueHash  inlineNeurodeskProbe$([IO.Path]::DirectorySeparatorChar)synthseg$([IO.Path]::DirectorySeparatorChar)rogue.dll"
+    Set-Content -LiteralPath $BundleManifestPath -Value $UpdatedOuterLines -Encoding UTF8
+    $RejectedRogueDll = $false
+    try {
+        & $VerifyScript -Bundle $SpoofBundle
+    }
+    catch {
+        $RejectedRogueDll = $_.Exception.Message -like "*Unexpected or unrecognized DLL in 'probe' bundle*"
+    }
+    if (-not $RejectedRogueDll) {
+        throw "verify-bundle.ps1 failed to reject rogue DLL placed under synthseg/ in a probe bundle"
+    }
+
+    # 5. install-bundle.ps1 fresh install + atomic upgrade into a clean PRIDE root must pass self-check.
     $InstallScript = Join-Path $RepoRoot 'scripts' 'install-bundle.ps1'
     $PrideRoot = Join-Path $Work 'pride-root'
     & $InstallScript -Bundle $ValidBundle -PrideRoot $PrideRoot

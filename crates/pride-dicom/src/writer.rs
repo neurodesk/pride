@@ -21,6 +21,8 @@ use crate::philips::{
     find_private_creator_block, private_tag, update_philips_derived_metadata,
     validate_part10_mr_wire, PHILIPS_IMAGING_DD_001, PHILIPS_IMAGING_GROUP,
     PHILIPS_IMAGING_SLICE_ORIENTATION, PHILIPS_MR_GROUP, PHILIPS_MR_IMAGING_DD_001,
+    PHILIPS_MR_SCALE_INTERCEPT, PHILIPS_MR_SCALE_SLOPE, PHILIPS_MR_WINDOW_CENTER,
+    PHILIPS_MR_WINDOW_WIDTH,
 };
 use crate::{
     DicomError, Result, CLASSIC_MR_IMAGE_STORAGE, DICOM_UID_ROOT, ENHANCED_MR_IMAGE_STORAGE,
@@ -59,6 +61,14 @@ pub enum DerivedOutputMode {
         /// Optional `(window_center, window_width)` in rescaled units.
         window: Option<(String, String)>,
     },
+    /// Continuous anatomical MR intensity image (series-wide linear scaling into `1..=65535` with
+    /// unsigned `PixelPaddingValue = 0`, 2nd–98th percentile display window with `WindowWidth >= 1`,
+    /// consistent Philips private scaling, and no `RealWorldValueMappingSequence`).
+    IntensityImage {
+        series_description: String,
+        image_type: String,
+        derivation_description: String,
+    },
     /// Monochrome 12-bit burned-in QC summary frame rendered as a Classic MR Standard Extended
     /// image with a synthetic coordinate frame and reset Philips private scaling.
     BurnedInReport {
@@ -66,6 +76,52 @@ pub enum DerivedOutputMode {
         image_type: String,
         derivation_description: String,
     },
+}
+
+/// Compute a legal DICOM display window `(WindowCenter, WindowWidth)` from finite rescaled
+/// anatomical intensities using the 2nd–98th percentile of non-zero finite values (falling back to
+/// all finite values if the volume is all-zero/constant), always enforcing `WindowWidth >= 1.0`.
+fn intensity_window_from_finite(finite_values: &[f32]) -> (String, String) {
+    let mut non_zero: Vec<f64> = finite_values
+        .iter()
+        .copied()
+        .filter(|v| v.is_finite() && *v != 0.0)
+        .map(f64::from)
+        .collect();
+    if non_zero.is_empty() {
+        non_zero = finite_values
+            .iter()
+            .copied()
+            .filter(|v| v.is_finite())
+            .map(f64::from)
+            .collect();
+    }
+    if non_zero.is_empty() {
+        return ("1".to_string(), "2".to_string());
+    }
+    non_zero.sort_by(f64::total_cmp);
+    let n = non_zero.len();
+    let p2_idx = ((n.saturating_sub(1)) * 2) / 100;
+    let p98_idx = ((n.saturating_sub(1)) * 98) / 100;
+    let lo = non_zero[p2_idx];
+    let hi = non_zero[p98_idx];
+    let center = (lo + hi) * 0.5;
+    let width = (hi - lo).max(1.0);
+    (format_ds(center), format_ds(width))
+}
+
+/// Validate one discrete label sample (`v` must be finite, non-negative, integer-valued within
+/// `1e-5` to absorb float32 representation noise without accepting fractional outputs like `0.0005`,
+/// and `<= u16::MAX`). Returns `Some(label)` on valid samples and `None` on invalid ones.
+fn decode_valid_label_sample(v: f32) -> Option<u16> {
+    if !v.is_finite() || v < 0.0 || v > f32::from(u16::MAX) {
+        return None;
+    }
+    let rounded = v.round();
+    if (v - rounded).abs() > 1e-5 {
+        return None;
+    }
+    Some(rounded as u16)
 }
 
 struct ValidatedSourceSlice {
@@ -125,18 +181,25 @@ fn strip_stale_source_tags(object: &mut InMemDicomObject) {
     }
 }
 
-/// Sampling coverage and series metadata returned by [`write_derived_classic_series_with_report`].
+/// Sampling coverage and series metadata returned by [`write_derived_classic_series_with_report`]
+/// and [`write_nifti_grid_classic_series_with_report`].
 #[derive(Debug, Clone)]
 pub struct DerivedSeriesReport {
     /// Written derived DICOM file paths in slice order.
     pub files: Vec<PathBuf>,
     /// Freshly generated `SeriesInstanceUID` assigned to the derived series.
     pub series_instance_uid: String,
-    /// Total source slice pixels evaluated across the reference stack.
+    /// Total source slice pixels evaluated against the output NIfTI volume in physical LPS space.
     pub total_voxels: usize,
     /// Number of source slice pixels whose physical LPS coordinate fell inside the NIfTI volume.
     pub in_bounds_voxels: usize,
-    /// Number of non-zero label pixels (for `LabelMap`) or finite in-bounds samples (for `QuantitativeMap`).
+    /// Number of valid decoded voxels written (valid finite labels for `LabelMap`; finite values
+    /// for `IntensityImage` / `QuantitativeMap`).
+    pub valid_voxels: usize,
+    /// Number of in-bounds output voxels that were invalid (`NaN`/Inf, negative/non-integer label,
+    /// or out-of-range label). Callers enforcing strict integrity fail closed when `> 0`.
+    pub invalid_in_bounds_voxels: usize,
+    /// Number of valid written voxels with strictly non-zero decoded value (`label > 0` or `val != 0.0`).
     pub nonzero_voxels: usize,
 }
 
@@ -203,8 +266,10 @@ pub fn write_derived_classic_series_with_report(
     // output_dir or writing anything to disk so derived pixels always agree with their header.
     let mut total_voxels = 0usize;
     let mut in_bounds_voxels = 0usize;
+    let mut valid_voxels = 0usize;
+    let mut invalid_in_bounds_voxels = 0usize;
     let mut nonzero_voxels = 0usize;
-    let (pixel_slices, slope, intercept, rescale_type, rwvm, window, is_quantitative) = match mode {
+    let (pixel_slices, slope, intercept, rescale_type, rwvm, window, has_padding) = match mode {
         DerivedOutputMode::LabelMap { .. } => {
             let mut max_label = 0_u16;
             let mut sampled = Vec::with_capacity(slices.len());
@@ -214,17 +279,25 @@ pub fn write_derived_classic_series_with_report(
                     for col in 0..slice.plane.columns {
                         total_voxels += 1;
                         let lps = slice.plane.pixel_position_lps(slice.position_lps, row, col);
-                        let raw = volume.sample_nearest_lps(lps);
-                        if raw.is_some() {
-                            in_bounds_voxels += 1;
-                        }
-                        let label = raw
-                            .filter(|v| v.is_finite() && *v >= 0.0)
-                            .map(|v| v.round().clamp(0.0, f32::from(u16::MAX)) as u16)
-                            .unwrap_or(0);
-                        if label > 0 {
-                            nonzero_voxels += 1;
-                        }
+                        let label = match volume.sample_nearest_lps(lps) {
+                            Some(raw) => {
+                                in_bounds_voxels += 1;
+                                match decode_valid_label_sample(raw) {
+                                    Some(lbl) => {
+                                        valid_voxels += 1;
+                                        if lbl > 0 {
+                                            nonzero_voxels += 1;
+                                        }
+                                        lbl
+                                    }
+                                    None => {
+                                        invalid_in_bounds_voxels += 1;
+                                        0
+                                    }
+                                }
+                            }
+                            None => 0,
+                        };
                         max_label = max_label.max(label);
                         buf.push(label);
                     }
@@ -233,6 +306,61 @@ pub fn write_derived_classic_series_with_report(
             }
             let win = label_window(max_label);
             (sampled, 1.0, 0.0, "US".to_string(), None, Some(win), false)
+        }
+        DerivedOutputMode::IntensityImage { .. } => {
+            let mut raw_slices: Vec<Vec<Option<f32>>> = Vec::with_capacity(slices.len());
+            let mut finite_vals = Vec::new();
+            for slice in &slices {
+                let mut buf = Vec::with_capacity(slice.plane.rows * slice.plane.columns);
+                for row in 0..slice.plane.rows {
+                    for col in 0..slice.plane.columns {
+                        total_voxels += 1;
+                        let lps = slice.plane.pixel_position_lps(slice.position_lps, row, col);
+                        let in_grid = volume.sample_nearest_lps(lps);
+                        if in_grid.is_some() {
+                            in_bounds_voxels += 1;
+                        }
+                        let val = volume.sample_trilinear_lps(lps);
+                        match val {
+                            Some(v) if v.is_finite() => {
+                                valid_voxels += 1;
+                                if v != 0.0 {
+                                    nonzero_voxels += 1;
+                                }
+                                finite_vals.push(v);
+                                buf.push(Some(v));
+                            }
+                            _ => {
+                                if in_grid.is_some() {
+                                    invalid_in_bounds_voxels += 1;
+                                }
+                                buf.push(None);
+                            }
+                        }
+                    }
+                }
+                raw_slices.push(buf);
+            }
+            let rescale = QuantitativeRescale::dynamic_from_finite(finite_vals.iter().copied())?;
+            let encoded = raw_slices
+                .into_iter()
+                .map(|row_vals| {
+                    row_vals
+                        .into_iter()
+                        .map(|v| rescale.encode(v))
+                        .collect::<Result<Vec<u16>>>()
+                })
+                .collect::<Result<Vec<Vec<u16>>>>()?;
+            let win = intensity_window_from_finite(&finite_vals);
+            (
+                encoded,
+                rescale.slope,
+                rescale.intercept,
+                "US".to_string(),
+                None,
+                Some(win),
+                true,
+            )
         }
         DerivedOutputMode::QuantitativeMap {
             rescale_type,
@@ -252,9 +380,12 @@ pub fn write_derived_classic_series_with_report(
                         total_voxels += 1;
                         let lps = slice.plane.pixel_position_lps(slice.position_lps, row, col);
                         let val = volume.sample_trilinear_lps(lps);
-                        if val.is_some() {
+                        if let Some(v) = val {
                             in_bounds_voxels += 1;
-                            nonzero_voxels += 1;
+                            valid_voxels += 1;
+                            if v != 0.0 {
+                                nonzero_voxels += 1;
+                            }
                         }
                         buf.push(val);
                     }
@@ -333,6 +464,11 @@ pub fn write_derived_classic_series_with_report(
                     image_type,
                     derivation_description,
                 }
+                | DerivedOutputMode::IntensityImage {
+                    series_description,
+                    image_type,
+                    derivation_description,
+                }
                 | DerivedOutputMode::QuantitativeMap {
                     series_description,
                     image_type,
@@ -404,7 +540,7 @@ pub fn write_derived_classic_series_with_report(
                     DataSetSequence::from(vec![rwvm_item.clone()]),
                 ));
             }
-            if is_quantitative {
+            if has_padding {
                 put_u16(&mut object, tags::PIXEL_PADDING_VALUE, 0);
             }
 
@@ -503,6 +639,8 @@ pub fn write_derived_classic_series_with_report(
         series_instance_uid: new_series_uid,
         total_voxels,
         in_bounds_voxels,
+        valid_voxels,
+        invalid_in_bounds_voxels,
         nonzero_voxels,
     })
 }
@@ -557,6 +695,62 @@ pub fn write_nifti_grid_classic_series(
     series_index: usize,
     mode: &DerivedOutputMode,
 ) -> Result<Vec<PathBuf>> {
+    let report = write_nifti_grid_classic_series_with_report(
+        volume,
+        reference_slice_paths,
+        output_dir,
+        series_index,
+        mode,
+    )?;
+    Ok(report.files)
+}
+
+/// Write a 3D NIfTI volume directly on its own orthogonal physical LPS voxel grid and return a
+/// [`DerivedSeriesReport`] whose `in_bounds_voxels` / `total_voxels` measure physical coverage of
+/// the **source** reference stack against `volume` (so displaced outputs fail closed cleanly).
+///
+/// Preserves the source `FrameOfReferenceUID` only when at least one output plane directly matches
+/// a source plane. Callers that have independently verified the NIfTI resampling transform against
+/// the converter input (e.g., SynthSR 1 mm super-resolution, which may preserve a `dcm2niix`
+/// row-order flip while maintaining exact patient coordinates) should use
+/// [`write_nifti_grid_classic_series_aligned`].
+///
+/// # Errors
+/// Returns [`DicomError`] if the source stack is invalid, the NIfTI grid is non-orthogonal or has
+/// invalid dimensions, output files already exist, or writing fails.
+pub fn write_nifti_grid_classic_series_with_report(
+    volume: &NiftiVolume,
+    reference_slice_paths: &[PathBuf],
+    output_dir: &Path,
+    series_index: usize,
+    mode: &DerivedOutputMode,
+) -> Result<DerivedSeriesReport> {
+    write_nifti_grid_classic_series_aligned(
+        volume,
+        reference_slice_paths,
+        output_dir,
+        series_index,
+        mode,
+        false,
+    )
+}
+
+/// Write a 3D NIfTI volume directly on its own orthogonal physical LPS voxel grid, optionally
+/// retaining the source `FrameOfReferenceUID` when `preserve_source_for_if_overlapping` is `true`
+/// (only after the caller has validated the NIfTI output grid against the converter input) and
+/// physical source-stack coverage is `>= 50%`.
+///
+/// # Errors
+/// Returns [`DicomError`] if the source stack is invalid, the NIfTI grid is non-orthogonal or has
+/// invalid dimensions, output files already exist, or writing fails.
+pub fn write_nifti_grid_classic_series_aligned(
+    volume: &NiftiVolume,
+    reference_slice_paths: &[PathBuf],
+    output_dir: &Path,
+    series_index: usize,
+    mode: &DerivedOutputMode,
+    preserve_source_for_if_overlapping: bool,
+) -> Result<DerivedSeriesReport> {
     if reference_slice_paths.is_empty() {
         return Err(DicomError::InvalidGeometry {
             reason: "reference slice list is empty".to_string(),
@@ -639,15 +833,46 @@ pub fn write_nifti_grid_classic_series(
         });
         matched_source.push(found);
     }
+    // Measure physical coverage of the SOURCE slice pixel centers against `volume` in LPS space so
+    // a displaced NIfTI output cannot report a vacuous 100% self-coverage.
+    let mut total_voxels = 0usize;
+    let mut in_bounds_voxels = 0usize;
+    for slice in &slices {
+        for row in 0..slice.plane.rows {
+            for col in 0..slice.plane.columns {
+                total_voxels += 1;
+                let lps = slice.plane.pixel_position_lps(slice.position_lps, row, col);
+                if volume.sample_nearest_lps(lps).is_some() {
+                    in_bounds_voxels += 1;
+                }
+            }
+        }
+    }
+    let source_overlap_fraction = if total_voxels == 0 {
+        0.0
+    } else {
+        (in_bounds_voxels as f64) / (total_voxels as f64)
+    };
+
     let any_plane_matched = matched_source.iter().any(Option::is_some);
-    let derived_frame_uid = if any_plane_matched {
+    let all_planes_matched = nz == slices.len() && matched_source.iter().all(Option::is_some);
+    // Preserve source FrameOfReferenceUID when planes match directly OR when the caller explicitly
+    // verified the NIfTI resampling transform against the converter input AND source coverage is
+    // >= 50%. Never guess alignment from voxel handedness (which legitimately differs when
+    // dcm2niix flips row order while preserving patient coordinates).
+    let preserve_source_for =
+        any_plane_matched || (preserve_source_for_if_overlapping && source_overlap_fraction >= 0.5);
+    let derived_frame_uid = if preserve_source_for {
         read_trimmed_str(&slices[0].object, tags::FRAME_OF_REFERENCE_UID).unwrap_or_else(new_uid)
     } else {
         new_uid()
     };
 
     // Encode pixels directly from NIfTI voxels `(x = col, y = row, z = slice)`.
-    let (pixel_slices, slope, intercept, rescale_type, rwvm, window, is_quantitative) = match mode {
+    let mut valid_voxels = 0usize;
+    let mut invalid_in_bounds_voxels = 0usize;
+    let mut nonzero_voxels = 0usize;
+    let (pixel_slices, slope, intercept, rescale_type, rwvm, window, has_padding) = match mode {
         DerivedOutputMode::LabelMap { .. } => {
             let mut max_label = 0_u16;
             let mut encoded = Vec::with_capacity(nz);
@@ -656,15 +881,18 @@ pub fn write_nifti_grid_classic_series(
                 for r in 0..ny {
                     for c in 0..nx {
                         let v = volume.voxel(c, r, k);
-                        let code = if v.is_finite() && v > 0.0 {
-                            let rounded = v.round();
-                            if rounded >= f32::from(u16::MAX) {
-                                u16::MAX
-                            } else {
-                                rounded as u16
+                        let code = match decode_valid_label_sample(v) {
+                            Some(lbl) => {
+                                valid_voxels += 1;
+                                if lbl > 0 {
+                                    nonzero_voxels += 1;
+                                }
+                                lbl
                             }
-                        } else {
-                            0
+                            None => {
+                                invalid_in_bounds_voxels += 1;
+                                0
+                            }
                         };
                         max_label = max_label.max(code);
                         buf.push(code);
@@ -681,6 +909,47 @@ pub fn write_nifti_grid_classic_series(
                 None,
                 Some((wc, ww)),
                 false,
+            )
+        }
+        DerivedOutputMode::IntensityImage { .. } => {
+            let mut finite = Vec::with_capacity(nx * ny * nz);
+            for k in 0..nz {
+                for r in 0..ny {
+                    for c in 0..nx {
+                        let v = volume.voxel(c, r, k);
+                        if v.is_finite() {
+                            valid_voxels += 1;
+                            if v != 0.0 {
+                                nonzero_voxels += 1;
+                            }
+                            finite.push(v);
+                        } else {
+                            invalid_in_bounds_voxels += 1;
+                        }
+                    }
+                }
+            }
+            let scale = QuantitativeRescale::dynamic_from_finite(finite.iter().copied())?;
+            let mut encoded = Vec::with_capacity(nz);
+            for k in 0..nz {
+                let mut buf = Vec::with_capacity(nx * ny);
+                for r in 0..ny {
+                    for c in 0..nx {
+                        let v = volume.voxel(c, r, k);
+                        buf.push(scale.encode(v.is_finite().then_some(v))?);
+                    }
+                }
+                encoded.push(buf);
+            }
+            let win = intensity_window_from_finite(&finite);
+            (
+                encoded,
+                scale.slope,
+                scale.intercept,
+                "US".to_string(),
+                None,
+                Some(win),
+                true,
             )
         }
         DerivedOutputMode::QuantitativeMap {
@@ -716,6 +985,14 @@ pub fn write_nifti_grid_classic_series(
                 for r in 0..ny {
                     for c in 0..nx {
                         let v = volume.voxel(c, r, k);
+                        if v.is_finite() {
+                            valid_voxels += 1;
+                            if v != 0.0 {
+                                nonzero_voxels += 1;
+                            }
+                        } else {
+                            invalid_in_bounds_voxels += 1;
+                        }
                         let opt = v.is_finite().then_some(v);
                         buf.push(scale.encode(opt)?);
                     }
@@ -773,6 +1050,11 @@ pub fn write_nifti_grid_classic_series(
             let new_sop_uid = new_uid();
             let (series_description, image_type, derivation_description) = match mode {
                 DerivedOutputMode::LabelMap {
+                    series_description,
+                    image_type,
+                    derivation_description,
+                }
+                | DerivedOutputMode::IntensityImage {
                     series_description,
                     image_type,
                     derivation_description,
@@ -892,6 +1174,41 @@ pub fn write_nifti_grid_classic_series(
                 spacing_between_slices_ds,
             );
             put_str(&mut object, tags::ECHO_TIME, VR::DS, "");
+            if !all_planes_matched {
+                // Regridded output slice count/orientation no longer matches the source stack;
+                // drop stale source ImagesInAcquisition (0020,1002) and Philips private Slice
+                // Orientation (2001,xx0B) across the whole series so they cannot contradict the
+                // rewritten IOP/count or vary inconsistently between slices.
+                object.remove_element(tags::IMAGES_IN_ACQUISITION);
+                if let Some(imaging_block) = find_private_creator_block(
+                    &object,
+                    PHILIPS_IMAGING_GROUP,
+                    PHILIPS_IMAGING_DD_001,
+                ) {
+                    object.remove_element(private_tag(
+                        PHILIPS_IMAGING_GROUP,
+                        imaging_block,
+                        PHILIPS_IMAGING_SLICE_ORIENTATION,
+                    ));
+                }
+            }
+            if matches!(mode, DerivedOutputMode::IntensityImage { .. })
+                && image_type
+                    .split('\\')
+                    .any(|part| part.eq_ignore_ascii_case("SYNTHETIC"))
+            {
+                // Synthetic contrast (e.g. SynthSR synthetic T1w): do not carry over misleading
+                // source acquisition parameters (FLAIR/TSE/EPI TR, TI, flip angle, sequence name).
+                put_str(&mut object, tags::SCANNING_SEQUENCE, VR::CS, "RM");
+                put_str(&mut object, tags::SEQUENCE_VARIANT, VR::CS, "NONE");
+                put_str(&mut object, tags::SCAN_OPTIONS, VR::CS, "");
+                put_str(&mut object, tags::MR_ACQUISITION_TYPE, VR::CS, "3D");
+                put_str(&mut object, tags::REPETITION_TIME, VR::DS, "");
+                put_str(&mut object, tags::ECHO_TRAIN_LENGTH, VR::IS, "");
+                object.remove_element(tags::INVERSION_TIME);
+                object.remove_element(tags::FLIP_ANGLE);
+                object.remove_element(tags::SEQUENCE_NAME);
+            }
             ensure_classic_mr_required_tags(&mut object);
 
             if let Some(src_idx) = matched_idx {
@@ -919,7 +1236,7 @@ pub fn write_nifti_grid_classic_series(
                     DataSetSequence::from(vec![rwvm_item.clone()]),
                 ));
             }
-            if is_quantitative {
+            if has_padding {
                 put_u16(&mut object, tags::PIXEL_PADDING_VALUE, 0);
             }
 
@@ -1006,7 +1323,15 @@ pub fn write_nifti_grid_classic_series(
         return Err(err);
     }
 
-    Ok(created_files)
+    Ok(DerivedSeriesReport {
+        files: created_files,
+        series_instance_uid: new_series_uid,
+        total_voxels,
+        in_bounds_voxels,
+        valid_voxels,
+        invalid_in_bounds_voxels,
+        nonzero_voxels,
+    })
 }
 
 /// Write a 3D `Array3<f32>` volume (`(columns, rows, slices)`) that is already aligned cell-for-cell
@@ -1056,7 +1381,7 @@ pub fn write_cell_exact_classic_series(
         });
     }
 
-    let (pixel_slices, slope, intercept, rescale_type, rwvm, window, is_quantitative) = match mode {
+    let (pixel_slices, slope, intercept, rescale_type, rwvm, window, has_padding) = match mode {
         DerivedOutputMode::LabelMap { .. } => {
             let mut max_label = 0_u16;
             let mut encoded = Vec::with_capacity(nz);
@@ -1078,6 +1403,31 @@ pub fn write_cell_exact_classic_series(
             }
             let win = label_window(max_label);
             (encoded, 1.0, 0.0, "US".to_string(), None, Some(win), false)
+        }
+        DerivedOutputMode::IntensityImage { .. } => {
+            let finite: Vec<f32> = volume.iter().copied().filter(|v| v.is_finite()).collect();
+            let rescale = QuantitativeRescale::dynamic_from_finite(finite.iter().copied())?;
+            let mut encoded = Vec::with_capacity(nz);
+            for k in 0..nz {
+                let mut buf = Vec::with_capacity(nx * ny);
+                for r in 0..ny {
+                    for c in 0..nx {
+                        let v = volume[[c, r, k]];
+                        buf.push(rescale.encode(v.is_finite().then_some(v))?);
+                    }
+                }
+                encoded.push(buf);
+            }
+            let win = intensity_window_from_finite(&finite);
+            (
+                encoded,
+                rescale.slope,
+                rescale.intercept,
+                "US".to_string(),
+                None,
+                Some(win),
+                true,
+            )
         }
         DerivedOutputMode::QuantitativeMap {
             rescale_type,
@@ -1161,6 +1511,11 @@ pub fn write_cell_exact_classic_series(
                     image_type,
                     derivation_description,
                 }
+                | DerivedOutputMode::IntensityImage {
+                    series_description,
+                    image_type,
+                    derivation_description,
+                }
                 | DerivedOutputMode::QuantitativeMap {
                     series_description,
                     image_type,
@@ -1232,7 +1587,7 @@ pub fn write_cell_exact_classic_series(
                     DataSetSequence::from(vec![rwvm_item.clone()]),
                 ));
             }
-            if is_quantitative {
+            if has_padding {
                 put_u16(&mut object, tags::PIXEL_PADDING_VALUE, 0);
             }
 
@@ -1989,6 +2344,172 @@ pub fn validate_derived_classic_mr_files(
             }
         }
 
+        // Verify public RescaleSlope/RescaleIntercept, WindowCenter/WindowWidth, and Philips
+        // private scaling/window consistency across all derived Classic MR outputs.
+        let mut parsed_slope: Option<f64> = None;
+        if let Some(rs_raw) = read_trimmed_str(inner, tags::RESCALE_SLOPE) {
+            let rs: f64 = rs_raw.parse().map_err(|_| DicomError::InvalidAttribute {
+                path: path.clone(),
+                attribute: "RescaleSlope",
+                detail: format!("unparseable DS value '{rs_raw}'"),
+            })?;
+            if !rs.is_finite() || rs <= 0.0 {
+                return Err(DicomError::InvalidAttribute {
+                    path: path.clone(),
+                    attribute: "RescaleSlope",
+                    detail: format!("must be finite and > 0, got {rs}"),
+                });
+            }
+            parsed_slope = Some(rs);
+        }
+        let mut parsed_intercept: Option<f64> = None;
+        if let Some(ri_raw) = read_trimmed_str(inner, tags::RESCALE_INTERCEPT) {
+            let ri: f64 = ri_raw.parse().map_err(|_| DicomError::InvalidAttribute {
+                path: path.clone(),
+                attribute: "RescaleIntercept",
+                detail: format!("unparseable DS value '{ri_raw}'"),
+            })?;
+            if !ri.is_finite() {
+                return Err(DicomError::InvalidAttribute {
+                    path: path.clone(),
+                    attribute: "RescaleIntercept",
+                    detail: format!("must be finite, got {ri}"),
+                });
+            }
+            parsed_intercept = Some(ri);
+        }
+        let mut parsed_wc: Option<f64> = None;
+        if let Some(wc_raw) = read_trimmed_str(inner, tags::WINDOW_CENTER) {
+            let wc: f64 = wc_raw.parse().map_err(|_| DicomError::InvalidAttribute {
+                path: path.clone(),
+                attribute: "WindowCenter",
+                detail: format!("unparseable DS value '{wc_raw}'"),
+            })?;
+            if !wc.is_finite() {
+                return Err(DicomError::InvalidAttribute {
+                    path: path.clone(),
+                    attribute: "WindowCenter",
+                    detail: format!("must be finite, got {wc}"),
+                });
+            }
+            parsed_wc = Some(wc);
+        }
+        let mut parsed_ww: Option<f64> = None;
+        if let Some(ww_raw) = read_trimmed_str(inner, tags::WINDOW_WIDTH) {
+            let ww: f64 = ww_raw.parse().map_err(|_| DicomError::InvalidAttribute {
+                path: path.clone(),
+                attribute: "WindowWidth",
+                detail: format!("unparseable DS value '{ww_raw}'"),
+            })?;
+            if !ww.is_finite() || ww < 1.0 {
+                return Err(DicomError::InvalidAttribute {
+                    path: path.clone(),
+                    attribute: "WindowWidth",
+                    detail: format!("must be finite and >= 1.0 per DICOM PS3.3, got {ww}"),
+                });
+            }
+            parsed_ww = Some(ww);
+        }
+        if let Some(block) =
+            find_private_creator_block(inner, PHILIPS_MR_GROUP, PHILIPS_MR_IMAGING_DD_001)
+        {
+            let read_philips_f64 = |offset: u8, attr: &'static str| -> Result<Option<f64>> {
+                let tag = private_tag(PHILIPS_MR_GROUP, block, offset);
+                match inner.element(tag) {
+                    Ok(elem) => {
+                        let val = elem
+                            .to_float64()
+                            .or_else(|_| {
+                                elem.to_str()
+                                    .ok()
+                                    .and_then(|s| s.trim().parse::<f64>().ok())
+                                    .ok_or(())
+                            })
+                            .map_err(|_| DicomError::InvalidAttribute {
+                                path: path.clone(),
+                                attribute: attr,
+                                detail: format!(
+                                    "unparseable Philips private value ({PHILIPS_MR_GROUP:04X},{:04X})",
+                                    (u16::from(block) << 8) | u16::from(offset)
+                                ),
+                            })?;
+                        if !val.is_finite() {
+                            return Err(DicomError::InvalidAttribute {
+                                path: path.clone(),
+                                attribute: attr,
+                                detail: format!("non-finite Philips private value {val}"),
+                            });
+                        }
+                        Ok(Some(val))
+                    }
+                    Err(_) => Ok(None),
+                }
+            };
+
+            if let (Some(rs), Some(ss)) = (
+                parsed_slope,
+                read_philips_f64(PHILIPS_MR_SCALE_SLOPE, "PhilipsScaleSlope")?,
+            ) {
+                let expected_ss = 1.0 / rs;
+                let rel_err = (ss - expected_ss).abs() / expected_ss.abs().max(1e-12);
+                if ss <= 0.0 || rel_err > 1e-3 {
+                    return Err(DicomError::InvalidAttribute {
+                        path: path.clone(),
+                        attribute: "PhilipsScaleSlope",
+                        detail: format!(
+                            "Philips ScaleSlope ({ss}) disagrees with 1/RescaleSlope ({expected_ss})"
+                        ),
+                    });
+                }
+            }
+            if let (Some(ri), Some(si)) = (
+                parsed_intercept,
+                read_philips_f64(PHILIPS_MR_SCALE_INTERCEPT, "PhilipsScaleIntercept")?,
+            ) {
+                let expected_si = ri;
+                let tol = expected_si.abs().max(1.0) * 1e-3;
+                if (si - expected_si).abs() > tol {
+                    return Err(DicomError::InvalidAttribute {
+                        path: path.clone(),
+                        attribute: "PhilipsScaleIntercept",
+                        detail: format!(
+                            "Philips ScaleIntercept ({si}) disagrees with RescaleIntercept ({expected_si})"
+                        ),
+                    });
+                }
+            }
+            if let (Some(wc), Some(pwc)) = (
+                parsed_wc,
+                read_philips_f64(PHILIPS_MR_WINDOW_CENTER, "PhilipsWindowCenter")?,
+            ) {
+                let tol = wc.abs().max(1.0) * 1e-3;
+                if (pwc - wc).abs() > tol {
+                    return Err(DicomError::InvalidAttribute {
+                        path: path.clone(),
+                        attribute: "PhilipsWindowCenter",
+                        detail: format!(
+                            "Philips WindowCenter ({pwc}) disagrees with public WindowCenter ({wc})"
+                        ),
+                    });
+                }
+            }
+            if let (Some(ww), Some(pww)) = (
+                parsed_ww,
+                read_philips_f64(PHILIPS_MR_WINDOW_WIDTH, "PhilipsWindowWidth")?,
+            ) {
+                let tol = ww.abs().max(1.0) * 1e-3;
+                if (pww - ww).abs() > tol {
+                    return Err(DicomError::InvalidAttribute {
+                        path: path.clone(),
+                        attribute: "PhilipsWindowWidth",
+                        detail: format!(
+                            "Philips WindowWidth ({pww}) disagrees with public WindowWidth ({ww})"
+                        ),
+                    });
+                }
+            }
+        }
+
         let meta_ts = raw_meta.transfer_syntax().trim_end_matches(['\0', ' ']);
         if let Err(detail) = validate_mr_pixel_data(path, inner, &sop_class, Some(meta_ts)) {
             return Err(DicomError::InvalidAttribute {
@@ -1996,6 +2517,112 @@ pub fn validate_derived_classic_mr_files(
                 attribute: "PixelData",
                 detail,
             });
+        }
+    }
+    Ok(())
+}
+
+/// Validate staged derived Classic MR files against both the base Classic MR IOD rules and the
+/// mode-specific scaling, padding, window, and RWVM invariants for `mode`.
+pub fn validate_derived_classic_mr_files_for_mode(
+    files: &[PathBuf],
+    expected_study_uid: &str,
+    mode: &DerivedOutputMode,
+) -> Result<()> {
+    validate_derived_classic_mr_files(files, expected_study_uid)?;
+    for path in files {
+        let obj = open_file(path).map_err(|source| DicomError::DicomRead {
+            path: path.clone(),
+            detail: source.to_string(),
+        })?;
+        match mode {
+            DerivedOutputMode::IntensityImage { .. } => {
+                let pad = obj
+                    .element(tags::PIXEL_PADDING_VALUE)
+                    .ok()
+                    .and_then(|e| e.to_int::<u16>().ok());
+                if pad != Some(0) {
+                    return Err(DicomError::InvalidAttribute {
+                        path: path.clone(),
+                        attribute: "PixelPaddingValue",
+                        detail: format!(
+                            "IntensityImage output requires PixelPaddingValue = 0, got {pad:?}"
+                        ),
+                    });
+                }
+                if obj.element(tags::REAL_WORLD_VALUE_MAPPING_SEQUENCE).is_ok() {
+                    return Err(DicomError::InvalidAttribute {
+                        path: path.clone(),
+                        attribute: "RealWorldValueMappingSequence",
+                        detail:
+                            "IntensityImage output must not include RealWorldValueMappingSequence"
+                                .to_string(),
+                    });
+                }
+                for (tag, name) in [
+                    (tags::RESCALE_SLOPE, "RescaleSlope"),
+                    (tags::RESCALE_INTERCEPT, "RescaleIntercept"),
+                    (tags::WINDOW_CENTER, "WindowCenter"),
+                    (tags::WINDOW_WIDTH, "WindowWidth"),
+                ] {
+                    if read_trimmed_str(&obj, tag).is_none() {
+                        return Err(DicomError::InvalidAttribute {
+                            path: path.clone(),
+                            attribute: name,
+                            detail: "missing required IntensityImage display/scaling attribute"
+                                .to_string(),
+                        });
+                    }
+                }
+            }
+            DerivedOutputMode::LabelMap { .. } => {
+                let rs: Option<f64> =
+                    read_trimmed_str(&obj, tags::RESCALE_SLOPE).and_then(|s| s.parse().ok());
+                let ri: Option<f64> =
+                    read_trimmed_str(&obj, tags::RESCALE_INTERCEPT).and_then(|s| s.parse().ok());
+                if rs.map(|v| (v - 1.0).abs() > 1e-6).unwrap_or(true)
+                    || ri.map(|v| v.abs() > 1e-6).unwrap_or(true)
+                {
+                    return Err(DicomError::InvalidAttribute {
+                        path: path.clone(),
+                        attribute: "RescaleSlope",
+                        detail: format!(
+                            "LabelMap output requires identity scaling (1/0), got slope={rs:?} intercept={ri:?}"
+                        ),
+                    });
+                }
+                if obj.element(tags::REAL_WORLD_VALUE_MAPPING_SEQUENCE).is_ok() {
+                    return Err(DicomError::InvalidAttribute {
+                        path: path.clone(),
+                        attribute: "RealWorldValueMappingSequence",
+                        detail: "LabelMap output must not include RealWorldValueMappingSequence"
+                            .to_string(),
+                    });
+                }
+                if read_trimmed_str(&obj, tags::WINDOW_CENTER).is_none()
+                    || read_trimmed_str(&obj, tags::WINDOW_WIDTH).is_none()
+                {
+                    return Err(DicomError::InvalidAttribute {
+                        path: path.clone(),
+                        attribute: "WindowWidth",
+                        detail: "LabelMap output requires WindowCenter and WindowWidth".to_string(),
+                    });
+                }
+            }
+            DerivedOutputMode::QuantitativeMap { .. } => {
+                if obj
+                    .element(tags::REAL_WORLD_VALUE_MAPPING_SEQUENCE)
+                    .is_err()
+                {
+                    return Err(DicomError::InvalidAttribute {
+                        path: path.clone(),
+                        attribute: "RealWorldValueMappingSequence",
+                        detail: "QuantitativeMap output requires RealWorldValueMappingSequence"
+                            .to_string(),
+                    });
+                }
+            }
+            DerivedOutputMode::BurnedInReport { .. } => {}
         }
     }
     Ok(())
@@ -4825,5 +5452,300 @@ mod tests {
         let ppg_path = dir.path().join("ppg_no_tt.dcm");
         ppg_no_tt.write_to_file(&ppg_path).unwrap();
         assert!(validate_derived_classic_mr_files(&[ppg_path], study_uid).is_err());
+    }
+
+    #[test]
+    fn intensity_image_encodes_padding_philips_scaling_window_and_nifti_grid_source_overlap() {
+        let dir = tempfile::tempdir().unwrap();
+        let study_uid = "2.25.9100";
+        let source_for = "2.25.9102";
+        // Two thick (2 mm) axial source slices at z = 0.0 and z = 2.0 (2x2, 1 mm in-plane)
+        // with Philips private ScaleSlope so we verify private scaling rewrite too.
+        let src0 = write_philips_source_slice(dir.path(), "src0.dcm", "2.25.5010", 0.0, 0.25);
+        let src1 = write_philips_source_slice(dir.path(), "src1.dcm", "2.25.5011", 2.0, 0.25);
+        for p in [&src0, &src1] {
+            let mut obj = open_file(p).unwrap();
+            put_str(&mut obj, tags::SCANNING_SEQUENCE, VR::CS, "GR");
+            put_str(&mut obj, tags::SEQUENCE_VARIANT, VR::CS, "SP");
+            put_str(&mut obj, tags::SCAN_OPTIONS, VR::CS, "");
+            put_str(&mut obj, tags::MR_ACQUISITION_TYPE, VR::CS, "3D");
+            put_str(&mut obj, tags::REPETITION_TIME, VR::DS, "10.0");
+            put_str(&mut obj, tags::ECHO_TRAIN_LENGTH, VR::IS, "1");
+            put_str(&mut obj, tags::SLICE_THICKNESS, VR::DS, "2.0");
+            obj.write_to_file(p).unwrap();
+        }
+
+        // 1. SourceSlices IntensityImage on a tiny-range float volume [0.0, 0.4] (like N4 output):
+        //    must encode finite physical 0.0 into 1..=65535, emit PixelPaddingValue=0, omit RWVM,
+        //    enforce WindowWidth >= 1.0, and round-trip via Philips private ScaleSlope.
+        let nii_small = dir.path().join("small.nii.gz");
+        let hdr_match = nifti::NiftiHeader {
+            sform_code: 1,
+            srow_x: [-1.0, 0.0, 0.0, 0.0],
+            srow_y: [0.0, -1.0, 0.0, 0.0],
+            srow_z: [0.0, 0.0, 2.0, 0.0],
+            ..Default::default()
+        };
+        let mut small_arr = ndarray::Array3::<f32>::zeros((2, 2, 2));
+        small_arr[[0, 0, 0]] = 0.0;
+        small_arr[[1, 0, 0]] = 0.4;
+        small_arr[[0, 1, 1]] = 0.2;
+        nifti::writer::WriterOptions::new(&nii_small)
+            .reference_header(&hdr_match)
+            .write_nifti(&small_arr)
+            .unwrap();
+        let vol_small = NiftiVolume::read(&nii_small).unwrap();
+        let out_src = dir.path().join("out_src");
+        let intensity_mode = DerivedOutputMode::IntensityImage {
+            series_description: "N4 Corrected".to_string(),
+            image_type: "DERIVED\\PRIMARY\\OTHER\\PROCESSED".to_string(),
+            derivation_description: "Bias-corrected MR".to_string(),
+        };
+        let rep_src = write_derived_classic_series_with_report(
+            &vol_small,
+            &[src0.clone(), src1.clone()],
+            &out_src,
+            1,
+            &intensity_mode,
+        )
+        .unwrap();
+        assert_eq!(rep_src.in_bounds_voxels, 8);
+        assert_eq!(rep_src.valid_voxels, 8);
+        assert_eq!(rep_src.invalid_in_bounds_voxels, 0);
+        assert_eq!(rep_src.nonzero_voxels, 2);
+        validate_derived_classic_mr_files(&rep_src.files, study_uid).unwrap();
+
+        let d0 = open_file(&rep_src.files[0]).unwrap();
+        assert_eq!(
+            d0.element(tags::PIXEL_PADDING_VALUE)
+                .unwrap()
+                .to_int::<u16>()
+                .unwrap(),
+            0
+        );
+        assert!(d0.element(tags::REAL_WORLD_VALUE_MAPPING_SEQUENCE).is_err());
+        let ww: f64 = read_trimmed_str(&d0, tags::WINDOW_WIDTH)
+            .unwrap()
+            .parse()
+            .unwrap();
+        assert!(ww >= 1.0, "WindowWidth must be >= 1.0, got {ww}");
+        let px_bytes = d0.element(tags::PIXEL_DATA).unwrap().to_bytes().unwrap();
+        let sv0 = u16::from_le_bytes([px_bytes[0], px_bytes[1]]);
+        assert!(
+            sv0 >= 1,
+            "finite physical 0.0 must not collide with padding SV=0"
+        );
+        let rs: f64 = read_trimmed_str(&d0, tags::RESCALE_SLOPE)
+            .unwrap()
+            .parse()
+            .unwrap();
+        let ri: f64 = read_trimmed_str(&d0, tags::RESCALE_INTERCEPT)
+            .unwrap()
+            .parse()
+            .unwrap();
+        assert!((f64::from(sv0) * rs + ri - 0.0).abs() < 1e-4);
+
+        // Corrupting WindowWidth < 1.0, malformed WindowCenter, missing PixelPaddingValue, or
+        // discordant Philips private scaling/window must fail mode-aware validation.
+        validate_derived_classic_mr_files_for_mode(&rep_src.files, study_uid, &intensity_mode)
+            .unwrap();
+        let mut bad_ww = d0.clone();
+        put_str(&mut bad_ww, tags::WINDOW_WIDTH, VR::DS, "0.5");
+        let bad_ww_path = dir.path().join("bad_ww.dcm");
+        bad_ww.write_to_file(&bad_ww_path).unwrap();
+        assert!(validate_derived_classic_mr_files(&[bad_ww_path], study_uid).is_err());
+
+        let mut bad_wc = d0.clone();
+        put_str(&mut bad_wc, tags::WINDOW_CENTER, VR::DS, "not-a-number");
+        let bad_wc_path = dir.path().join("bad_wc.dcm");
+        bad_wc.write_to_file(&bad_wc_path).unwrap();
+        assert!(validate_derived_classic_mr_files(&[bad_wc_path], study_uid).is_err());
+
+        let mut no_pad = d0.clone();
+        no_pad.remove_element(tags::PIXEL_PADDING_VALUE);
+        let no_pad_path = dir.path().join("no_pad.dcm");
+        no_pad.write_to_file(&no_pad_path).unwrap();
+        assert!(validate_derived_classic_mr_files_for_mode(
+            &[no_pad_path],
+            study_uid,
+            &intensity_mode
+        )
+        .is_err());
+
+        let mut bad_si = d0.clone();
+        bad_si.put_element(DataElement::new(
+            private_tag(PHILIPS_MR_GROUP, 0x10, PHILIPS_MR_SCALE_INTERCEPT),
+            VR::FL,
+            PrimitiveValue::from(999.0_f32),
+        ));
+        let bad_si_path = dir.path().join("bad_si.dcm");
+        bad_si.write_to_file(&bad_si_path).unwrap();
+        assert!(validate_derived_classic_mr_files(&[bad_si_path], study_uid).is_err());
+
+        // 2. NiftiGrid synthetic IntensityImage (1 mm isotropic SynthSR covering z = 0..=2 mm):
+        //    preserves 1 mm slices (3 slices), reports 100% source overlap, keeps source FoR,
+        //    strips contradictory Philips private Slice Orientation (2001,xx0B) and stale
+        //    ImagesInAcquisition (0020,1002), and resets synthetic acquisition tags.
+        let mut src0_sag = open_file(&src0).unwrap();
+        put_str(&mut src0_sag, tags::IMAGES_IN_ACQUISITION, VR::IS, "2");
+        put_str(&mut src0_sag, tags::INVERSION_TIME, VR::DS, "1800");
+        src0_sag.write_to_file(&src0).unwrap();
+        let synthetic_mode = DerivedOutputMode::IntensityImage {
+            series_description: "SynthSR 1mm synthetic T1w".to_string(),
+            image_type: "DERIVED\\PRIMARY\\OTHER\\SYNTHETIC".to_string(),
+            derivation_description: "Synthetic T1w".to_string(),
+        };
+        let nii_sr = dir.path().join("sr_1mm.nii.gz");
+        let hdr_1mm = nifti::NiftiHeader {
+            sform_code: 1,
+            srow_x: [-1.0, 0.0, 0.0, 0.0],
+            srow_y: [0.0, -1.0, 0.0, 0.0],
+            srow_z: [0.0, 0.0, 1.0, 0.0],
+            ..Default::default()
+        };
+        nifti::writer::WriterOptions::new(&nii_sr)
+            .reference_header(&hdr_1mm)
+            .write_nifti(&ndarray::Array3::<f32>::from_elem((2, 2, 3), 120.0))
+            .unwrap();
+        let vol_sr = NiftiVolume::read(&nii_sr).unwrap();
+        let out_sr = dir.path().join("out_sr");
+        let rep_sr = write_nifti_grid_classic_series_aligned(
+            &vol_sr,
+            &[src0.clone(), src1.clone()],
+            &out_sr,
+            1,
+            &synthetic_mode,
+            true,
+        )
+        .unwrap();
+        assert_eq!(rep_sr.files.len(), 3);
+        assert!((rep_sr.in_bounds_fraction() - 1.0).abs() < 1e-9);
+        validate_derived_classic_mr_files_for_mode(&rep_sr.files, study_uid, &synthetic_mode)
+            .unwrap();
+        let sr0 = open_file(&rep_sr.files[0]).unwrap();
+        assert_eq!(
+            read_trimmed_str(&sr0, tags::FRAME_OF_REFERENCE_UID).as_deref(),
+            Some(source_for)
+        );
+        // A valid dcm2niix row-flipped volume (srow_y = [0, +1, 0, -1], preserving patient
+        // coordinates) MUST STILL retain source FoR when caller-authorized!
+        let nii_row_flip = dir.path().join("sr_row_flip.nii.gz");
+        let hdr_row_flip = nifti::NiftiHeader {
+            sform_code: 1,
+            srow_x: [-1.0, 0.0, 0.0, 0.0],
+            srow_y: [0.0, 1.0, 0.0, -1.0],
+            srow_z: [0.0, 0.0, 1.0, 0.0],
+            ..Default::default()
+        };
+        nifti::writer::WriterOptions::new(&nii_row_flip)
+            .reference_header(&hdr_row_flip)
+            .write_nifti(&ndarray::Array3::<f32>::from_elem((2, 2, 3), 120.0))
+            .unwrap();
+        let vol_row_flip = NiftiVolume::read(&nii_row_flip).unwrap();
+        let rep_row_flip = write_nifti_grid_classic_series_aligned(
+            &vol_row_flip,
+            &[src0.clone(), src1.clone()],
+            &dir.path().join("out_row_flip"),
+            1,
+            &synthetic_mode,
+            true,
+        )
+        .unwrap();
+        let rf0 = open_file(&rep_row_flip.files[0]).unwrap();
+        assert_eq!(
+            read_trimmed_str(&rf0, tags::FRAME_OF_REFERENCE_UID).as_deref(),
+            Some(source_for)
+        );
+        // Contradictory source Philips Slice Orientation (2001,100B = "SAGITTAL") and stale
+        // ImagesInAcquisition must be stripped on regridded slices!
+        assert!(sr0
+            .element(private_tag(
+                PHILIPS_IMAGING_GROUP,
+                0x10,
+                PHILIPS_IMAGING_SLICE_ORIENTATION,
+            ))
+            .is_err());
+        assert!(sr0.element(tags::IMAGES_IN_ACQUISITION).is_err());
+        assert_eq!(
+            read_trimmed_str(&sr0, tags::SCANNING_SEQUENCE).as_deref(),
+            Some("RM")
+        );
+        assert!(sr0.element(tags::INVERSION_TIME).is_err());
+
+        // 3. Unverified non-coincident OR displaced NiftiGrid IntensityImage must mint a fresh FoR.
+        for (tag, shape, srow_x, allow_for) in [
+            (
+                "sr_unverified_partial",
+                (4, 2, 3),
+                [-1.0_f32, 0.0, 0.0, 2.0],
+                false,
+            ),
+            ("sr_shifted", (2, 2, 3), [-1.0_f32, 0.0, 0.0, 500.0], true),
+            (
+                "sr_unverified_mirrored",
+                (2, 2, 3),
+                [1.0_f32, 0.0, 0.0, -1.0],
+                false,
+            ),
+        ] {
+            let nii_shifted = dir.path().join(format!("{tag}.nii.gz"));
+            let hdr_shifted = nifti::NiftiHeader {
+                sform_code: 1,
+                srow_x,
+                srow_y: [0.0, -1.0, 0.0, 0.0],
+                srow_z: [0.0, 0.0, 1.0, 0.0],
+                ..Default::default()
+            };
+            nifti::writer::WriterOptions::new(&nii_shifted)
+                .reference_header(&hdr_shifted)
+                .write_nifti(&ndarray::Array3::<f32>::from_elem(shape, 120.0))
+                .unwrap();
+            let vol_shifted = NiftiVolume::read(&nii_shifted).unwrap();
+            let out_shifted = dir.path().join(format!("out_{tag}"));
+            let rep_shifted = write_nifti_grid_classic_series_aligned(
+                &vol_shifted,
+                &[src0.clone(), src1.clone()],
+                &out_shifted,
+                1,
+                &intensity_mode,
+                allow_for,
+            )
+            .unwrap();
+            let sh0 = open_file(&rep_shifted.files[0]).unwrap();
+            assert_ne!(
+                read_trimmed_str(&sh0, tags::FRAME_OF_REFERENCE_UID).as_deref(),
+                Some(source_for),
+                "{tag} must mint a fresh FrameOfReferenceUID"
+            );
+        }
+
+        // 4. LabelMap distinguishes valid all-zero labels from invalid NaN/non-integer/0.0005 labels.
+        let nii_bad_lbl = dir.path().join("bad_lbl.nii.gz");
+        let mut bad_lbl = ndarray::Array3::<f32>::zeros((2, 2, 2));
+        bad_lbl[[0, 0, 0]] = f32::NAN;
+        bad_lbl[[1, 0, 0]] = 1.5;
+        bad_lbl[[0, 1, 0]] = 0.0005;
+        nifti::writer::WriterOptions::new(&nii_bad_lbl)
+            .reference_header(&hdr_match)
+            .write_nifti(&bad_lbl)
+            .unwrap();
+        let vol_bad_lbl = NiftiVolume::read(&nii_bad_lbl).unwrap();
+        let lbl_mode = DerivedOutputMode::LabelMap {
+            series_description: "Labels".to_string(),
+            image_type: "DERIVED\\PRIMARY\\OTHER\\SEGMENTATION".to_string(),
+            derivation_description: "Test".to_string(),
+        };
+        let rep_bad = write_derived_classic_series_with_report(
+            &vol_bad_lbl,
+            &[src0, src1],
+            &dir.path().join("out_bad_lbl"),
+            1,
+            &lbl_mode,
+        )
+        .unwrap();
+        assert_eq!(rep_bad.in_bounds_voxels, 8);
+        assert_eq!(rep_bad.invalid_in_bounds_voxels, 3);
+        assert_eq!(rep_bad.valid_voxels, 5);
+        assert_eq!(rep_bad.nonzero_voxels, 0);
     }
 }

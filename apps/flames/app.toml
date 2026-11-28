@@ -1,0 +1,69 @@
+id = "flames"
+version = "0.1.0"
+runtime_tier = "portable-onnx"
+
+[pride]
+package_name = "Inline FLAMeS Pride"
+install_dir = "inlineFLAMeSPride"
+entrypoint = "pride-launch.pl"
+work_dir_name = "flames-work"
+
+[inputs]
+min_series = 1
+max_series = 1
+allow_enhanced_mr = false
+
+[[inputs.roles]]
+id = "flair"
+required = true
+description_hints = ["flair"]
+min_contrasts = 1
+
+[self_check]
+command = "flames/flames.exe"
+args = ["self-check"]
+min_free_ram_mib = 8192
+
+[[options]]
+name = "folds"
+default = "1"
+allowed_values = ["1", "5"]
+expose_in_xml = false
+description = "FLAMeS ensemble fold count (1 for fast single-fold inference, 5 for full ensemble)"
+
+[[outputs]]
+id = "lesions"
+series_description = "FLAMeS WM lesion mask"
+encoding = "label-map"
+
+[webapp]
+cli_asset_id = "flames-cli"
+dcm2niix_asset_id = "dcm2niix"
+args = ["{input}", "{output_dir}", "--offline", "--folds", "{opt:folds}"]
+grid_mode = "source-slices"
+grid_check = "edge-aligned"
+image_type = "DERIVED\\PRIMARY\\OTHER\\SEGMENTATION"
+derivation_description = "Derived from FLAMeS white-matter lesion segmentation; unsigned 16-bit label map"
+min_in_bounds_percent = 50
+require_nonzero_voxels = false
+timeout_secs = 3600
+
+[webapp.output]
+kind = "directory-stem-suffix"
+suffix = "_lesions.nii"
+
+[[assets]]
+id = "flames-cli"
+relative_path = "flames/flames.exe"
+file_sha256 = "9d852b296bfbdde730daaec430c08585aa96505fa6433acddf1c50917d110168"
+archive_sha256 = "dad004d70d631d667c3a8c1303f05d8007840b7e9c6b3f6ac8f63563a6ea715e"
+source_url = "https://github.com/neurodesk/webapps/releases/download/white-matter-lesions-v0.5.20261119/flames-0.5.20261119-windows-x64.zip"
+license = "Apache-2.0 code / CC-BY-4.0 FLAMeS weights / MIT SynthStrip (see flames/LICENSE and flames/NOTICE)"
+
+[[assets]]
+id = "dcm2niix"
+relative_path = "dcm2niix.exe"
+file_sha256 = "583b3066cdc961f33662562be15fbd925411b3ff6126aa822a8050550449cb0a"
+archive_sha256 = "71ab03724075c2bf95841588a12efa64c89aff5cc52a36b04d40ac378e9c31fd"
+source_url = "https://github.com/rordenlab/dcm2niix/releases/download/v1.0.20261029/dcm2niix_win.zip"
+license = "BSD-2-Clause (see dcm2niix.LICENSE)"

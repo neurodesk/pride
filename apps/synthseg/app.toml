@@ -35,6 +35,21 @@ id = "labels"
 series_description = "SynthSeg 2.0 labels"
 encoding = "label-map"
 
+[webapp]
+cli_asset_id = "synthseg-cli"
+dcm2niix_asset_id = "dcm2niix"
+args = ["{input}", "{output_dir}", "--no-ct", "--offline", "--mode", "{opt:mode}"]
+grid_mode = "source-slices"
+grid_check = "resample-1mm-or-input"
+image_type = "DERIVED\\PRIMARY\\OTHER\\SEGMENTATION"
+derivation_description = "Derived from SynthSeg 2.0 brain parcellation; unsigned 16-bit label map"
+min_in_bounds_percent = 50
+require_nonzero_voxels = true
+
+[webapp.output]
+kind = "directory-stem-suffix"
+suffix = "_synthseg.nii.gz"
+
 [[assets]]
 id = "synthseg-cli"
 relative_path = "synthseg/synthseg.exe"

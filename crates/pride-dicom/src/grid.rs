@@ -1,9 +1,12 @@
 //! Physical LPS plane geometry and safe, panic-free NIfTI volume sampling (`LPS -> RAS`).
 
-use std::path::Path;
+use std::fs::{self, File};
+use std::io::{BufReader, Read, Seek, SeekFrom};
+use std::path::{Path, PathBuf};
 
+use flate2::bufread::MultiGzDecoder;
 use ndarray::Array3;
-use nifti::{IntoNdArray, NiftiHeader, NiftiObject, ReaderOptions};
+use nifti::{InMemNiftiObject, IntoNdArray, NiftiHeader, NiftiObject, ReaderOptions};
 
 use crate::{DicomError, Result};
 
@@ -71,6 +74,106 @@ impl NiftiVolume {
                 path: path.to_path_buf(),
                 detail: err.to_string(),
             })?;
+        let affine = extract_validated_nifti_affine_mm(object.header(), path)?;
+        let inv_affine = invert_4x4(affine).ok_or_else(|| DicomError::Nifti {
+            path: path.to_path_buf(),
+            detail: "NIfTI affine matrix is singular".to_string(),
+        })?;
+        let dyn_vol =
+            object
+                .into_volume()
+                .into_ndarray::<f32>()
+                .map_err(|err| DicomError::Nifti {
+                    path: path.to_path_buf(),
+                    detail: err.to_string(),
+                })?;
+        let data = dyn_vol
+            .into_dimensionality::<ndarray::Ix3>()
+            .map_err(|err| DicomError::Nifti {
+                path: path.to_path_buf(),
+                detail: format!("expected 3D NIfTI volume: {err}"),
+            })?;
+        Ok(Self {
+            data,
+            affine,
+            inv_affine,
+        })
+    }
+
+    /// Read a confined single-file 3D NIfTI volume (`.nii` or `.nii.gz`) strictly from an
+    /// already-verified file handle under `confined_root`.
+    ///
+    /// Rejects symbolic links / junctions on `confined_root` and every relative component down to
+    /// `path`, refuses detached `.hdr`/`.img` (`ni1`) NIfTI headers (never opening sibling files),
+    /// and validates spatial units + sform/qform affine.
+    ///
+    /// # Errors
+    /// Returns [`DicomError::SymlinkRefused`], [`DicomError::Io`], or [`DicomError::Nifti`].
+    pub fn read_confined_single_file(confined_root: &Path, path: &Path) -> Result<Self> {
+        // Open the staging root with platform-appropriate directory + no-follow flags so its
+        // kernel identity/path is anchored before opening the leaf file.
+        let root_handle = open_dir_nofollow(confined_root)?;
+        let rel = path
+            .strip_prefix(confined_root)
+            .map_err(|_| DicomError::Nifti {
+                path: path.to_path_buf(),
+                detail: format!("path escapes confined root '{}'", confined_root.display()),
+            })?;
+        let mut cur = confined_root.to_path_buf();
+        for comp in rel.components() {
+            match comp {
+                std::path::Component::Normal(seg) => {
+                    cur.push(seg);
+                    let meta = fs::symlink_metadata(&cur).map_err(|source| DicomError::Io {
+                        action: "inspecting NIfTI path component",
+                        path: cur.clone(),
+                        source,
+                    })?;
+                    if meta.file_type().is_symlink() {
+                        return Err(DicomError::SymlinkRefused { path: cur });
+                    }
+                }
+                _ => {
+                    return Err(DicomError::Nifti {
+                        path: path.to_path_buf(),
+                        detail: "refusing non-normal path component in confined NIfTI path"
+                            .to_string(),
+                    });
+                }
+            }
+        }
+        let mut file = open_regular_nofollow(path)?;
+
+        // Verify confinement directly from the TWO ALREADY-OPENED kernel handles (staging root
+        // directory handle and leaf file handle) without re-resolving paths on disk.
+        verify_handle_confined_within(&root_handle, &file, confined_root, path)?;
+        drop(root_handle);
+
+        let mut magic = [0_u8; 2];
+        file.read_exact(&mut magic)
+            .map_err(|source| DicomError::Io {
+                action: "reading NIfTI magic bytes",
+                path: path.to_path_buf(),
+                source,
+            })?;
+        file.seek(SeekFrom::Start(0))
+            .map_err(|source| DicomError::Io {
+                action: "rewinding NIfTI file",
+                path: path.to_path_buf(),
+                source,
+            })?;
+
+        let reader = BufReader::new(file);
+        let object = if magic == [0x1f, 0x8b] {
+            InMemNiftiObject::from_reader(MultiGzDecoder::new(reader))
+        } else {
+            InMemNiftiObject::from_reader(reader)
+        }
+        .map_err(|err| DicomError::Nifti {
+            path: path.to_path_buf(),
+            detail: format!("decoding single-file NIfTI stream: {err}"),
+        })?;
+
         let affine = extract_validated_nifti_affine_mm(object.header(), path)?;
         let inv_affine = invert_4x4(affine).ok_or_else(|| DicomError::Nifti {
             path: path.to_path_buf(),
@@ -445,6 +548,247 @@ pub(crate) fn invert_4x4(m: [[f64; 4]; 4]) -> Option<[[f64; 4]; 4]> {
     }))
 }
 
+fn open_dir_nofollow(dir: &Path) -> Result<File> {
+    let pre_meta = fs::symlink_metadata(dir).map_err(|source| DicomError::Io {
+        action: "inspecting NIfTI staging root",
+        path: dir.to_path_buf(),
+        source,
+    })?;
+    if pre_meta.file_type().is_symlink() || !pre_meta.is_dir() {
+        return Err(DicomError::SymlinkRefused {
+            path: dir.to_path_buf(),
+        });
+    }
+    let mut opts = fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        const FILE_SHARE_READ: u32 = 0x0000_0001;
+        const FILE_SHARE_WRITE: u32 = 0x0000_0002;
+        const FILE_SHARE_DELETE: u32 = 0x0000_0004;
+        const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+        const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+        opts.share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT);
+    }
+    let handle = opts.open(dir).map_err(|source| DicomError::Io {
+        action: "opening NIfTI staging root handle",
+        path: dir.to_path_buf(),
+        source,
+    })?;
+    let meta = handle.metadata().map_err(|source| DicomError::Io {
+        action: "inspecting NIfTI staging root handle",
+        path: dir.to_path_buf(),
+        source,
+    })?;
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+        if (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+            return Err(DicomError::SymlinkRefused {
+                path: dir.to_path_buf(),
+            });
+        }
+    }
+    if !meta.is_dir() {
+        return Err(DicomError::SymlinkRefused {
+            path: dir.to_path_buf(),
+        });
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if meta.dev() != pre_meta.dev() || meta.ino() != pre_meta.ino() {
+            return Err(DicomError::SymlinkRefused {
+                path: dir.to_path_buf(),
+            });
+        }
+    }
+    Ok(handle)
+}
+
+fn open_regular_nofollow(path: &Path) -> Result<File> {
+    let pre_meta = fs::symlink_metadata(path).map_err(|source| DicomError::Io {
+        action: "inspecting NIfTI file",
+        path: path.to_path_buf(),
+        source,
+    })?;
+    if pre_meta.file_type().is_symlink() {
+        return Err(DicomError::SymlinkRefused {
+            path: path.to_path_buf(),
+        });
+    }
+    if !pre_meta.is_file() {
+        return Err(DicomError::Nifti {
+            path: path.to_path_buf(),
+            detail: "NIfTI path is not a regular file".to_string(),
+        });
+    }
+
+    let mut opts = fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(libc::O_NOFOLLOW);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        const FILE_SHARE_READ: u32 = 0x0000_0001;
+        const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+        opts.share_mode(FILE_SHARE_READ)
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+    }
+
+    let file = opts.open(path).map_err(|source| DicomError::Io {
+        action: "opening NIfTI file without following links",
+        path: path.to_path_buf(),
+        source,
+    })?;
+    let fmeta = file.metadata().map_err(|source| DicomError::Io {
+        action: "inspecting opened NIfTI handle",
+        path: path.to_path_buf(),
+        source,
+    })?;
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+        if (fmeta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+            return Err(DicomError::SymlinkRefused {
+                path: path.to_path_buf(),
+            });
+        }
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if fmeta.dev() != pre_meta.dev() || fmeta.ino() != pre_meta.ino() {
+            return Err(DicomError::SymlinkRefused {
+                path: path.to_path_buf(),
+            });
+        }
+    }
+    if !fmeta.is_file() || fmeta.len() == 0 {
+        return Err(DicomError::Nifti {
+            path: path.to_path_buf(),
+            detail: "opened NIfTI handle is not a non-empty regular file".to_string(),
+        });
+    }
+    Ok(file)
+}
+
+#[cfg(target_os = "linux")]
+fn handle_resolved_path(handle: &File, fallback_path: &Path) -> Result<PathBuf> {
+    use std::os::unix::io::AsRawFd;
+    let fd_link = format!("/proc/self/fd/{}", handle.as_raw_fd());
+    fs::read_link(&fd_link).map_err(|source| DicomError::Io {
+        action: "resolving opened descriptor path",
+        path: fallback_path.to_path_buf(),
+        source,
+    })
+}
+
+#[cfg(target_os = "macos")]
+fn handle_resolved_path(handle: &File, fallback_path: &Path) -> Result<PathBuf> {
+    use std::ffi::OsString;
+    use std::os::unix::ffi::OsStringExt;
+    use std::os::unix::io::AsRawFd;
+
+    let mut buf = vec![0_u8; libc::PATH_MAX as usize];
+    let rc = unsafe { libc::fcntl(handle.as_raw_fd(), libc::F_GETPATH, buf.as_mut_ptr()) };
+    if rc == -1 {
+        return Err(DicomError::Io {
+            action: "resolving opened macOS descriptor path",
+            path: fallback_path.to_path_buf(),
+            source: std::io::Error::last_os_error(),
+        });
+    }
+    let len = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
+    Ok(PathBuf::from(OsString::from_vec(buf[..len].to_vec())))
+}
+
+#[cfg(windows)]
+fn handle_resolved_path(handle: &File, fallback_path: &Path) -> Result<PathBuf> {
+    use std::ffi::OsString;
+    use std::os::windows::ffi::OsStringExt;
+    use std::os::windows::io::AsRawHandle;
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetFinalPathNameByHandleW(
+            hfile: *mut std::ffi::c_void,
+            lpsz_file_path: *mut u16,
+            cch_file_path: u32,
+            dw_flags: u32,
+        ) -> u32;
+    }
+
+    const VOLUME_NAME_DOS: u32 = 0x0;
+    let raw = handle.as_raw_handle();
+    let needed =
+        unsafe { GetFinalPathNameByHandleW(raw, std::ptr::null_mut(), 0, VOLUME_NAME_DOS) };
+    if needed == 0 {
+        return Err(DicomError::Io {
+            action: "sizing opened Windows handle path",
+            path: fallback_path.to_path_buf(),
+            source: std::io::Error::last_os_error(),
+        });
+    }
+    let mut buf = vec![0_u16; needed as usize];
+    let written =
+        unsafe { GetFinalPathNameByHandleW(raw, buf.as_mut_ptr(), needed, VOLUME_NAME_DOS) };
+    if written == 0 || written >= needed {
+        return Err(DicomError::Io {
+            action: "reading opened Windows handle path",
+            path: fallback_path.to_path_buf(),
+            source: std::io::Error::last_os_error(),
+        });
+    }
+    Ok(PathBuf::from(OsString::from_wide(&buf[..written as usize])))
+}
+
+fn verify_handle_confined_within(
+    root_handle: &File,
+    file_handle: &File,
+    root_path: &Path,
+    file_path: &Path,
+) -> Result<()> {
+    let resolved_root = handle_resolved_path(root_handle, root_path)?;
+    let resolved_file = handle_resolved_path(file_handle, file_path)?;
+    #[cfg(windows)]
+    let confined = {
+        let root_norm = resolved_root
+            .to_string_lossy()
+            .trim_end_matches(['\\', '/'])
+            .to_ascii_lowercase();
+        let file_norm = resolved_file.to_string_lossy().to_ascii_lowercase();
+        file_norm.starts_with(&format!("{root_norm}\\"))
+    };
+    #[cfg(not(windows))]
+    let confined = resolved_file.starts_with(&resolved_root) && resolved_file != resolved_root;
+
+    if !confined {
+        return Err(DicomError::Nifti {
+            path: file_path.to_path_buf(),
+            detail: format!(
+                "opened NIfTI handle '{}' escapes staging root handle '{}'",
+                resolved_file.display(),
+                resolved_root.display()
+            ),
+        });
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -504,5 +848,48 @@ mod tests {
         let vol = NiftiVolume::from_array(data, affine_ras).unwrap();
         let lps = [ox + sp, oy + sp, oz + dz];
         assert_eq!(vol.sample_trilinear_lps(lps), Some(42.75_f32));
+    }
+
+    #[test]
+    fn read_confined_single_file_accepts_valid_nii_and_gz_and_rejects_escape_or_detached() {
+        let dir = tempfile::tempdir().unwrap();
+        let data = Array3::from_elem((2, 2, 2), 11.5_f32);
+        let affine = [
+            [-1.0, 0.0, 0.0, 0.0],
+            [0.0, -1.0, 0.0, 0.0],
+            [0.0, 0.0, 2.0, 0.0],
+            [0.0, 0.0, 0.0, 1.0],
+        ];
+        for name in ["valid.nii", "valid.nii.gz"] {
+            let p = dir.path().join(name);
+            NiftiVolume::write_f32(&p, &data, affine).unwrap();
+            let loaded = NiftiVolume::read_confined_single_file(dir.path(), &p).unwrap();
+            assert_eq!(loaded.shape(), (2, 2, 2));
+            assert!((loaded.voxel(0, 0, 0) - 11.5).abs() < 1e-6);
+        }
+
+        // Reject file outside staging root (both lexically and directly via opened kernel handles).
+        let outside = tempfile::tempdir().unwrap();
+        let out_nii = outside.path().join("escape.nii.gz");
+        NiftiVolume::write_f32(&out_nii, &data, affine).unwrap();
+        assert!(NiftiVolume::read_confined_single_file(dir.path(), &out_nii).is_err());
+        let root_h = open_dir_nofollow(dir.path()).unwrap();
+        let out_h = open_regular_nofollow(&out_nii).unwrap();
+        assert!(verify_handle_confined_within(&root_h, &out_h, dir.path(), &out_nii).is_err());
+
+        // Reject detached .hdr/.img (ni1\0 magic).
+        let fake_hdr = dir.path().join("detached.nii");
+        let mut hdr = vec![0_u8; 352];
+        hdr[0..4].copy_from_slice(&348_i32.to_le_bytes());
+        hdr[40..42].copy_from_slice(&3_i16.to_le_bytes());
+        hdr[42..44].copy_from_slice(&2_i16.to_le_bytes());
+        hdr[44..46].copy_from_slice(&2_i16.to_le_bytes());
+        hdr[46..48].copy_from_slice(&2_i16.to_le_bytes());
+        hdr[70..72].copy_from_slice(&16_i16.to_le_bytes());
+        hdr[72..74].copy_from_slice(&32_i16.to_le_bytes());
+        hdr[344..348].copy_from_slice(b"ni1\0");
+        fs::write(&fake_hdr, &hdr).unwrap();
+        fs::write(dir.path().join("detached.img"), vec![0_u8; 32]).unwrap();
+        assert!(NiftiVolume::read_confined_single_file(dir.path(), &fake_hdr).is_err());
     }
 }

@@ -1,0 +1,61 @@
+id = "synthsr"
+version = "0.1.0"
+runtime_tier = "portable-onnx"
+
+[pride]
+package_name = "Inline SynthSR Pride"
+install_dir = "inlineSynthSRPride"
+entrypoint = "pride-launch.pl"
+work_dir_name = "synthsr-work"
+
+[inputs]
+min_series = 1
+max_series = 1
+allow_enhanced_mr = false
+
+[[inputs.roles]]
+id = "mr_brain"
+required = true
+min_contrasts = 1
+
+[self_check]
+command = "synthsr/synthsr.exe"
+args = ["--self-check"]
+min_free_ram_mib = 12288
+
+[[outputs]]
+id = "synthetic_t1w"
+series_description = "SynthSR 1mm synthetic T1w"
+encoding = "intensity-image"
+
+[webapp]
+cli_asset_id = "synthsr-cli"
+dcm2niix_asset_id = "dcm2niix"
+args = ["{input}", "{output_file}", "--device", "cpu"]
+grid_mode = "nifti-grid"
+grid_check = "resample-1mm"
+image_type = "DERIVED\\PRIMARY\\OTHER\\SYNTHETIC"
+derivation_description = "Derived from SynthSR 1mm isotropic synthetic T1w (research only; synthetic image may alter or fill lesions)"
+min_in_bounds_percent = 50
+require_nonzero_voxels = true
+timeout_secs = 1800
+
+[webapp.output]
+kind = "file"
+filename = "input_synthsr.nii.gz"
+
+[[assets]]
+id = "synthsr-cli"
+relative_path = "synthsr/synthsr.exe"
+file_sha256 = "7de6eb01d4fe1ce5af4fd3723c524e0992a0db11416eb4460c70eea076398a54"
+archive_sha256 = "3e636950977b7d44cff73503ea2a976dd976648c0f9d7584b40c0eb1ace90f5e"
+source_url = "https://github.com/neurodesk/webapps/releases/download/synthsr-v0.6.20261119/synthsr-0.6.20261119-windows-x64.zip"
+license = "Apache-2.0 (see synthsr/LICENSE, synthsr/NOTICE, and synthsr/THIRD_PARTY_NOTICES.md)"
+
+[[assets]]
+id = "dcm2niix"
+relative_path = "dcm2niix.exe"
+file_sha256 = "583b3066cdc961f33662562be15fbd925411b3ff6126aa822a8050550449cb0a"
+archive_sha256 = "71ab03724075c2bf95841588a12efa64c89aff5cc52a36b04d40ac378e9c31fd"
+source_url = "https://github.com/rordenlab/dcm2niix/releases/download/v1.0.20261029/dcm2niix_win.zip"
+license = "BSD-2-Clause (see dcm2niix.LICENSE)"
