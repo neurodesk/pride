@@ -302,8 +302,8 @@ if ($VcRuntimeChecksumsFull -and [string]::IsNullOrWhiteSpace($VcRuntimeDirFull)
     throw "-VcRuntimeChecksums requires -VcRuntimeDir"
 }
 
-if ($App -eq 'synthseg' -and [string]::IsNullOrWhiteSpace($VcRuntimeDirFull)) {
-    throw "-App synthseg requires pinned Visual C++ 14.40+ runtime DLLs: pass -VcRuntimeDir and -VcRuntimeChecksums (stage via ./scripts/export-vc-runtime.ps1 -FromPinnedRedist)"
+if (($App -eq 'synthseg' -or $App -eq 'qsmxt') -and [string]::IsNullOrWhiteSpace($VcRuntimeDirFull)) {
+    throw "-App $App requires pinned Visual C++ 14.40+ runtime DLLs: pass -VcRuntimeDir and -VcRuntimeChecksums (stage via ./scripts/export-vc-runtime.ps1 -FromPinnedRedist)"
 }
 
 if ($VcRuntimeDirFull) {
