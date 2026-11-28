@@ -125,6 +125,32 @@ fn strip_stale_source_tags(object: &mut InMemDicomObject) {
     }
 }
 
+/// Sampling coverage and series metadata returned by [`write_derived_classic_series_with_report`].
+#[derive(Debug, Clone)]
+pub struct DerivedSeriesReport {
+    /// Written derived DICOM file paths in slice order.
+    pub files: Vec<PathBuf>,
+    /// Freshly generated `SeriesInstanceUID` assigned to the derived series.
+    pub series_instance_uid: String,
+    /// Total source slice pixels evaluated across the reference stack.
+    pub total_voxels: usize,
+    /// Number of source slice pixels whose physical LPS coordinate fell inside the NIfTI volume.
+    pub in_bounds_voxels: usize,
+    /// Number of non-zero label pixels (for `LabelMap`) or finite in-bounds samples (for `QuantitativeMap`).
+    pub nonzero_voxels: usize,
+}
+
+impl DerivedSeriesReport {
+    /// Fraction of source pixels sampled inside the NIfTI volume (`0.0..=1.0`).
+    pub fn in_bounds_fraction(&self) -> f64 {
+        if self.total_voxels == 0 {
+            0.0
+        } else {
+            (self.in_bounds_voxels as f64) / (self.total_voxels as f64)
+        }
+    }
+}
+
 /// Write a 3D NIfTI volume as a derived Classic MR series by cloning every validated slice in
 /// `reference_slice_paths` and sampling `volume` at each pixel's exact physical LPS coordinate.
 ///
@@ -142,6 +168,29 @@ pub fn write_derived_classic_series(
     series_index: usize,
     mode: &DerivedOutputMode,
 ) -> Result<Vec<PathBuf>> {
+    let report = write_derived_classic_series_with_report(
+        volume,
+        reference_slice_paths,
+        output_dir,
+        series_index,
+        mode,
+    )?;
+    Ok(report.files)
+}
+
+/// Write a 3D NIfTI volume as a derived Classic MR series and return a [`DerivedSeriesReport`]
+/// containing physical sampling coverage, non-zero voxel count, and assigned `SeriesInstanceUID`.
+///
+/// # Errors
+/// Returns [`DicomError`] if any source slice fails upfront validation, geometry is inconsistent,
+/// output files already exist, or writing fails.
+pub fn write_derived_classic_series_with_report(
+    volume: &NiftiVolume,
+    reference_slice_paths: &[PathBuf],
+    output_dir: &Path,
+    series_index: usize,
+    mode: &DerivedOutputMode,
+) -> Result<DerivedSeriesReport> {
     if reference_slice_paths.is_empty() {
         return Err(DicomError::InvalidGeometry {
             reason: "reference slice list is empty".to_string(),
@@ -152,6 +201,9 @@ pub fn write_derived_classic_series(
 
     // Sample each slice using its own validated header geometry (`slice.plane`) before creating
     // output_dir or writing anything to disk so derived pixels always agree with their header.
+    let mut total_voxels = 0usize;
+    let mut in_bounds_voxels = 0usize;
+    let mut nonzero_voxels = 0usize;
     let (pixel_slices, slope, intercept, rescale_type, rwvm, window, is_quantitative) = match mode {
         DerivedOutputMode::LabelMap { .. } => {
             let mut max_label = 0_u16;
@@ -160,12 +212,19 @@ pub fn write_derived_classic_series(
                 let mut buf = Vec::with_capacity(slice.plane.rows * slice.plane.columns);
                 for row in 0..slice.plane.rows {
                     for col in 0..slice.plane.columns {
+                        total_voxels += 1;
                         let lps = slice.plane.pixel_position_lps(slice.position_lps, row, col);
-                        let label = volume
-                            .sample_nearest_lps(lps)
+                        let raw = volume.sample_nearest_lps(lps);
+                        if raw.is_some() {
+                            in_bounds_voxels += 1;
+                        }
+                        let label = raw
                             .filter(|v| v.is_finite() && *v >= 0.0)
                             .map(|v| v.round().clamp(0.0, f32::from(u16::MAX)) as u16)
                             .unwrap_or(0);
+                        if label > 0 {
+                            nonzero_voxels += 1;
+                        }
                         max_label = max_label.max(label);
                         buf.push(label);
                     }
@@ -190,8 +249,14 @@ pub fn write_derived_classic_series(
                 let mut buf = Vec::with_capacity(slice.plane.rows * slice.plane.columns);
                 for row in 0..slice.plane.rows {
                     for col in 0..slice.plane.columns {
+                        total_voxels += 1;
                         let lps = slice.plane.pixel_position_lps(slice.position_lps, row, col);
-                        buf.push(volume.sample_trilinear_lps(lps));
+                        let val = volume.sample_trilinear_lps(lps);
+                        if val.is_some() {
+                            in_bounds_voxels += 1;
+                            nonzero_voxels += 1;
+                        }
+                        buf.push(val);
                     }
                 }
                 raw_slices.push(buf);
@@ -433,7 +498,13 @@ pub fn write_derived_classic_series(
         return Err(err);
     }
 
-    Ok(created_files)
+    Ok(DerivedSeriesReport {
+        files: created_files,
+        series_instance_uid: new_series_uid,
+        total_voxels,
+        in_bounds_voxels,
+        nonzero_voxels,
+    })
 }
 
 /// Reuse a clean source DICOM `DS` string when a matched source slice already carries the same

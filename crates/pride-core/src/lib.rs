@@ -22,17 +22,23 @@ pub const DEFAULT_PRIDE_OUTPUT_ROOT: &str = r"G:\Pride\PrideInternalOutputseries
 /// Default Philips PRIDE DICOM import/export utility path.
 pub const DEFAULT_PRIDE_EXPORTER: &str =
     r"C:\Program Files (x86)\PMS\Mipnet91x64\PrideImportExport_win_cs.exe";
+/// Maximum allowed PRIDE job GUID length (matches `perl/pride-launch.pl`).
+pub const MAX_GUID_LEN: usize = 64;
 
 /// Typed error surface for `pride-core`.
 #[derive(Debug, Error)]
 pub enum PrideError {
     /// Invalid PRIDE job GUID.
-    #[error("invalid PRIDE job GUID '{value}': expected ASCII alphanumeric, '_' or '-'")]
+    #[error("invalid PRIDE job GUID '{value}': expected 1..=64 ASCII alphanumeric, '_' or '-' characters")]
     InvalidGuid { value: String },
 
     /// Invalid DICOM SeriesInstanceUID or comma-separated UID list.
     #[error("invalid SeriesInstanceUID list '{value}': expected comma-separated numeric OIDs with no spaces")]
     InvalidSeriesUidList { value: String },
+
+    /// Duplicate DICOM SeriesInstanceUID in comma-separated UID list.
+    #[error("duplicate SeriesInstanceUID '{uid}' in PRIDE invocation")]
+    DuplicateSeriesUid { uid: String },
 
     /// Invalid `key=value` command argument forwarded from PRIDE XML.
     #[error("invalid command argument '{raw}': expected name=value")]
@@ -96,6 +102,16 @@ pub enum PrideError {
     /// Child process returned a non-zero exit status.
     #[error("command '{program}' failed: {detail}")]
     ProcessFailed { program: String, detail: String },
+
+    /// Child process exceeded its wall-clock timeout and was terminated.
+    #[error(
+        "command '{program}' timed out after {timeout_secs}s and was terminated; see '{log_path}'"
+    )]
+    ProcessTimedOut {
+        program: String,
+        timeout_secs: u64,
+        log_path: PathBuf,
+    },
 
     /// No derived DICOM files were staged before publication.
     #[error("no derived DICOM files found under '{dir}'")]

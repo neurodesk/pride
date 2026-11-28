@@ -1,8 +1,8 @@
 //! Validation and parsing of PRIDE command-line arguments.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
-use crate::{PrideError, Result};
+use crate::{PrideError, Result, MAX_GUID_LEN};
 
 /// Parsed PRIDE job invocation: `<job-guid> <comma-separated-SeriesInstanceUIDs> [key=value ...]`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -36,18 +36,21 @@ impl JobInvocation {
             });
         }
 
-        let series_uids = raw_series_uids
-            .split(',')
-            .map(|uid| {
-                if is_valid_dicom_uid(uid) {
-                    Ok(uid.to_string())
-                } else {
-                    Err(PrideError::InvalidSeriesUidList {
-                        value: raw_series_uids.to_string(),
-                    })
-                }
-            })
-            .collect::<Result<Vec<_>>>()?;
+        let mut seen_uids = BTreeSet::new();
+        let mut series_uids = Vec::new();
+        for uid in raw_series_uids.split(',') {
+            if !is_valid_dicom_uid(uid) {
+                return Err(PrideError::InvalidSeriesUidList {
+                    value: raw_series_uids.to_string(),
+                });
+            }
+            if !seen_uids.insert(uid) {
+                return Err(PrideError::DuplicateSeriesUid {
+                    uid: uid.to_string(),
+                });
+            }
+            series_uids.push(uid.to_string());
+        }
 
         let mut options = BTreeMap::new();
         for raw in extra_args {
@@ -73,9 +76,11 @@ impl JobInvocation {
     }
 }
 
-/// Return `true` when `guid` is non-empty ASCII alphanumeric, `_`, or `-`.
+/// Return `true` when `guid` is `1..=64` ASCII alphanumeric, `_`, or `-` characters
+/// (matching `perl/pride-launch.pl`).
 pub fn is_valid_guid(guid: &str) -> bool {
     !guid.is_empty()
+        && guid.len() <= MAX_GUID_LEN
         && guid
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
@@ -129,6 +134,21 @@ mod tests {
         assert!(JobInvocation::parse("ok_guid", "1.2.3, 1.2.4", &[]).is_err());
         assert!(JobInvocation::parse("ok_guid", "1.2.03", &[]).is_err());
         assert!(JobInvocation::parse("ok_guid", "12345", &[]).is_err());
+
+        // GUIDs > 64 chars must be rejected to stay aligned with perl/pride-launch.pl.
+        let max_guid = "a".repeat(MAX_GUID_LEN);
+        assert!(JobInvocation::parse(&max_guid, "1.2.3", &[]).is_ok());
+        let too_long = "a".repeat(MAX_GUID_LEN + 1);
+        assert!(matches!(
+            JobInvocation::parse(&too_long, "1.2.3", &[]),
+            Err(PrideError::InvalidGuid { .. })
+        ));
+
+        // Duplicate SeriesInstanceUIDs must fail fast before PRIDE export.
+        assert!(matches!(
+            JobInvocation::parse("ok_guid", "1.2.3,1.2.3", &[]),
+            Err(PrideError::DuplicateSeriesUid { .. })
+        ));
     }
 
     #[test]

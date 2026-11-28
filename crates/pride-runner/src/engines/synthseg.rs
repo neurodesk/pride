@@ -1,34 +1,47 @@
 //! Tier 2 portable ONNX CLI engine for `apps/synthseg` (`dcm2niix` + `synthseg` + `pride-dicom`).
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsStr;
 use std::fs;
 use std::path::{Path, PathBuf};
 
 use anyhow::{bail, Context, Result};
-use pride_core::process::run_captured;
+use pride_core::paths::strip_windows_verbatim;
+use pride_core::process::{run_captured_with_timeout, DEFAULT_ENGINE_TIMEOUT};
 use pride_core::publish::publish_derived_dicoms_with_validator;
 use pride_dicom::catalog::MrStorageKind;
 use pride_dicom::grid::NiftiVolume;
 use pride_dicom::writer::{
-    validate_derived_classic_mr_files, write_derived_classic_series, DerivedOutputMode,
+    validate_derived_classic_mr_files, write_derived_classic_series_with_report, DerivedOutputMode,
 };
 
-use super::{resolve_bundled_asset, EngineContext};
+use super::{resolve_bundled_asset, EngineContext, EngineOutcome};
 
 const SYNTHSEG_IMAGE_TYPE: &str = "DERIVED\\PRIMARY\\OTHER\\SEGMENTATION";
 const SYNTHSEG_DERIVATION_DESCRIPTION: &str =
     "Derived from SynthSeg 2.0 brain parcellation; unsigned 16-bit label map";
+/// Minimum fraction of source T1w pixels whose physical LPS coordinates must fall inside the
+/// SynthSeg label NIfTI volume before publication is permitted.
+const MIN_PHYSICAL_IN_BOUNDS_FRACTION: f64 = 0.5;
 
 /// Execute the SynthSeg PRIDE workflow:
 /// 1. Collect the single requested Classic MR T1w slice stack from the validated export catalog.
 /// 2. Convert the exported DICOM series to NIfTI with bundled `dcm2niix`.
-/// 3. Run bundled `synthseg` CLI with `--input`, `--output`, and `--mode <fast|default>`.
+/// 3. Run bundled `synthseg` CLI with positional `<input> <output-dir> --no-ct --offline --mode <fast|default>`.
 /// 4. Resample the predicted label volume onto each source T1w slice in physical LPS coordinates
-///    (nearest-neighbor), write Classic MR label DICOMs, and publish atomically to `output_dir`.
-pub fn run(ctx: &EngineContext<'_>) -> Result<Vec<PathBuf>> {
-    let synthseg_exe = resolve_bundled_asset(ctx.manifest, ctx.bundle_dir, "synthseg-cli")?;
-    let dcm2niix_exe = resolve_bundled_asset(ctx.manifest, ctx.bundle_dir, "dcm2niix")?;
+///    (nearest-neighbor), verify physical coverage and non-empty labels, write Classic MR label
+///    DICOMs, and publish atomically to `output_dir`.
+pub fn run(ctx: &EngineContext<'_>) -> Result<EngineOutcome> {
+    let synthseg_exe = strip_windows_verbatim(&resolve_bundled_asset(
+        ctx.manifest,
+        ctx.bundle_dir,
+        "synthseg-cli",
+    )?);
+    let dcm2niix_exe = strip_windows_verbatim(&resolve_bundled_asset(
+        ctx.manifest,
+        ctx.bundle_dir,
+        "dcm2niix",
+    )?);
 
     if ctx.catalog.series.len() != 1 {
         bail!(
@@ -60,26 +73,31 @@ pub fn run(ctx: &EngineContext<'_>) -> Result<Vec<PathBuf>> {
 
     let nifti_dir = ctx.workspace.work_dir.join("nifti");
     fs::create_dir_all(&nifti_dir).with_context(|| format!("creating {}", nifti_dir.display()))?;
+    let nifti_dir_cli = strip_windows_verbatim(&nifti_dir);
+    let export_dir_cli = strip_windows_verbatim(ctx.export_dir);
     let dcm2niix_log = ctx.workspace.work_dir.join("dcm2niix.log");
-    run_captured(
+    run_captured_with_timeout(
         &dcm2niix_exe,
         [
             OsStr::new("-z"),
             OsStr::new("y"),
             OsStr::new("-o"),
-            nifti_dir.as_os_str(),
+            nifti_dir_cli.as_os_str(),
             OsStr::new("-f"),
             OsStr::new("input"),
-            ctx.export_dir.as_os_str(),
+            export_dir_cli.as_os_str(),
         ],
         &dcm2niix_log,
+        Some(DEFAULT_ENGINE_TIMEOUT),
     )
     .context("converting T1w DICOM to NIfTI with dcm2niix")?;
 
     let input_nifti = find_single_nifti(&nifti_dir)?;
+    let input_nifti_cli = strip_windows_verbatim(&input_nifti);
     let synthseg_out_dir = ctx.workspace.work_dir.join("synthseg-output");
     fs::create_dir_all(&synthseg_out_dir)
         .with_context(|| format!("creating {}", synthseg_out_dir.display()))?;
+    let synthseg_out_dir_cli = strip_windows_verbatim(&synthseg_out_dir);
     let synthseg_log = ctx.workspace.work_dir.join("synthseg.log");
     let mode_opt = ctx
         .resolved_options
@@ -90,17 +108,18 @@ pub fn run(ctx: &EngineContext<'_>) -> Result<Vec<PathBuf>> {
     // Pinned neurodesk/webapps synthseg CLI contract (`packages/synthseg/bin/synthseg.js`):
     // positional `<input.nii(.gz)> <output-dir> --no-ct --offline --mode <fast|default>`,
     // emitting `<input-stem>_synthseg.nii.gz` inside `<output-dir>`.
-    run_captured(
+    run_captured_with_timeout(
         &synthseg_exe,
         [
-            input_nifti.as_os_str(),
-            synthseg_out_dir.as_os_str(),
+            input_nifti_cli.as_os_str(),
+            synthseg_out_dir_cli.as_os_str(),
             OsStr::new("--no-ct"),
             OsStr::new("--offline"),
             OsStr::new("--mode"),
             OsStr::new(mode_opt),
         ],
         &synthseg_log,
+        Some(DEFAULT_ENGINE_TIMEOUT),
     )
     .context("running SynthSeg inference")?;
 
@@ -122,7 +141,7 @@ pub fn run(ctx: &EngineContext<'_>) -> Result<Vec<PathBuf>> {
         derivation_description: SYNTHSEG_DERIVATION_DESCRIPTION.to_string(),
     };
 
-    write_derived_classic_series(
+    let report = write_derived_classic_series_with_report(
         &label_volume,
         &reference_slices,
         &ctx.workspace.derived_dir,
@@ -136,6 +155,27 @@ pub fn run(ctx: &EngineContext<'_>) -> Result<Vec<PathBuf>> {
         )
     })?;
 
+    let coverage = report.in_bounds_fraction();
+    if coverage < MIN_PHYSICAL_IN_BOUNDS_FRACTION {
+        bail!(
+            "SynthSeg label volume {} covered only {:.1}% ({}/{}) of source T1w pixels in physical \
+             LPS space (minimum {:.0}%); refusing to publish misaligned blank series",
+            labels_nifti.display(),
+            coverage * 100.0,
+            report.in_bounds_voxels,
+            report.total_voxels,
+            MIN_PHYSICAL_IN_BOUNDS_FRACTION * 100.0
+        );
+    }
+    if report.nonzero_voxels == 0 {
+        bail!(
+            "SynthSeg label volume {} produced 0 non-zero brain labels across {} in-bounds source \
+             pixels; refusing to publish blank series",
+            labels_nifti.display(),
+            report.in_bounds_voxels
+        );
+    }
+
     let expected_study_uid = frames
         .first()
         .map(|f| f.study_instance_uid.clone())
@@ -144,6 +184,7 @@ pub fn run(ctx: &EngineContext<'_>) -> Result<Vec<PathBuf>> {
     let published = publish_derived_dicoms_with_validator(
         &ctx.workspace.derived_dir,
         &ctx.workspace.output_dir,
+        &ctx.workspace.work_dir,
         |staged| {
             validate_derived_classic_mr_files(staged, &expected_study_uid)
                 .map_err(|err| err.to_string())
@@ -151,12 +192,36 @@ pub fn run(ctx: &EngineContext<'_>) -> Result<Vec<PathBuf>> {
     )
     .context("publishing SynthSeg derived DICOM series to PRIDE output")?;
     println!(
-        "Published {} SynthSeg derived DICOM image(s) (mode={mode_opt}) to {}; originals retained in {}",
+        "Published {} SynthSeg derived DICOM image(s) (mode={mode_opt}, coverage={:.1}%, nonzero_voxels={}) to {}; originals retained in {}",
         published.len(),
+        coverage * 100.0,
+        report.nonzero_voxels,
         ctx.workspace.output_dir.display(),
         ctx.workspace.derived_dir.display()
     );
-    Ok(published)
+    let mut metrics = BTreeMap::new();
+    metrics.insert("mode".to_string(), serde_json::json!(mode_opt));
+    metrics.insert(
+        "total_voxels".to_string(),
+        serde_json::json!(report.total_voxels),
+    );
+    metrics.insert(
+        "in_bounds_voxels".to_string(),
+        serde_json::json!(report.in_bounds_voxels),
+    );
+    metrics.insert(
+        "in_bounds_fraction".to_string(),
+        serde_json::json!(coverage),
+    );
+    metrics.insert(
+        "nonzero_label_voxels".to_string(),
+        serde_json::json!(report.nonzero_voxels),
+    );
+    Ok(EngineOutcome {
+        published,
+        published_series_uids: vec![report.series_instance_uid],
+        metrics,
+    })
 }
 
 fn resolve_synthseg_output_nifti(input_nifti: &Path, output_dir: &Path) -> Result<PathBuf> {
@@ -466,8 +531,13 @@ mod tests {
             resolved_options: &opts,
         };
 
-        let published = run(&ctx).unwrap();
+        let outcome = run(&ctx).unwrap();
+        let published = outcome.published;
         assert_eq!(published.len(), 2);
+        assert_eq!(
+            outcome.metrics.get("in_bounds_fraction"),
+            Some(&serde_json::json!(1.0))
+        );
         let out0 = open_file(&published[0]).unwrap();
         assert_eq!(
             out0.element(tags::SERIES_DESCRIPTION)
@@ -479,5 +549,134 @@ mod tests {
         );
         let pixels = out0.element(tags::PIXEL_DATA).unwrap().to_bytes().unwrap();
         assert_eq!(u16::from_le_bytes([pixels[0], pixels[1]]), 17);
+    }
+
+    #[test]
+    fn synthseg_refuses_displaced_affine_and_blank_label_volume_before_publishing() {
+        for (case_name, shift_x, label_val, expected_err) in [
+            ("displaced-affine", 500.0_f32, 17.0_f32, "covered only"),
+            (
+                "all-zero-labels",
+                0.0_f32,
+                0.0_f32,
+                "0 non-zero brain labels",
+            ),
+        ] {
+            let temp = tempfile::tempdir().unwrap();
+            let bundle = temp.path().join("bundle");
+            let input_root = temp.path().join("input");
+            let output_root = temp.path().join("output");
+            fs::create_dir_all(bundle.join("synthseg")).unwrap();
+            fs::create_dir_all(&input_root).unwrap();
+            fs::create_dir_all(&output_root).unwrap();
+
+            let bad_nii = bundle.join("bad.nii.gz");
+            let header = nifti::NiftiHeader {
+                sform_code: 1,
+                srow_x: [-1.0, 0.0, 0.0, shift_x],
+                srow_y: [0.0, -1.0, 0.0, 0.0],
+                srow_z: [0.0, 0.0, 2.0, 0.0],
+                ..Default::default()
+            };
+            nifti::writer::WriterOptions::new(&bad_nii)
+                .reference_header(&header)
+                .write_nifti(&ndarray::Array3::from_elem((2, 2, 2), label_val))
+                .unwrap();
+
+            let dcm2niix = bundle.join("dcm2niix");
+            fs::write(
+                &dcm2niix,
+                format!(
+                    "#!/bin/sh\nset -eu\ncp \"{}\" \"$4/input.nii.gz\"\n",
+                    bad_nii.display()
+                ),
+            )
+            .unwrap();
+            fs::set_permissions(&dcm2niix, fs::Permissions::from_mode(0o755)).unwrap();
+
+            let synthseg = bundle.join("synthseg").join("synthseg");
+            fs::write(
+                &synthseg,
+                format!(
+                    "#!/bin/sh\nset -eu\ncp \"{}\" \"$2/input_synthseg.nii.gz\"\n",
+                    bad_nii.display()
+                ),
+            )
+            .unwrap();
+            fs::set_permissions(&synthseg, fs::Permissions::from_mode(0o755)).unwrap();
+
+            let env = PrideEnvironment {
+                input_root: input_root.clone(),
+                output_root: output_root.clone(),
+                exporter: dcm2niix.clone(),
+            };
+            let workspace =
+                pride_core::paths::JobWorkspace::prepare(&env, case_name, "synthseg-work").unwrap();
+            let export_dir = workspace.input_dir.join("DICOM_0001");
+            fs::create_dir_all(&export_dir).unwrap();
+            let study = "2.25.8101";
+            let series = "2.25.8102";
+            let frame_uid = "2.25.8103";
+            write_t1w_slice(
+                &export_dir.join("t0.dcm"),
+                study,
+                series,
+                frame_uid,
+                "2.25.8110",
+                0.0,
+            );
+            write_t1w_slice(
+                &export_dir.join("t1.dcm"),
+                study,
+                series,
+                frame_uid,
+                "2.25.8111",
+                2.0,
+            );
+            let (catalog, probe_report) = probe_directory(&export_dir, false).unwrap();
+            let invocation = JobInvocation::parse(case_name, series, &[]).unwrap();
+            let mut manifest = AppManifest::load(Path::new(concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/../../apps/synthseg/app.toml"
+            )))
+            .unwrap();
+            manifest.assets = vec![
+                PinnedAsset {
+                    id: "synthseg-cli".to_string(),
+                    relative_path: "synthseg/synthseg.exe".to_string(),
+                    file_sha256: None,
+                    archive_sha256: None,
+                    source_url: None,
+                    license: None,
+                },
+                PinnedAsset {
+                    id: "dcm2niix".to_string(),
+                    relative_path: "dcm2niix.exe".to_string(),
+                    file_sha256: None,
+                    archive_sha256: None,
+                    source_url: None,
+                    license: None,
+                },
+            ];
+            let opts = BTreeMap::new();
+            let ctx = EngineContext {
+                manifest: &manifest,
+                bundle_dir: &bundle,
+                workspace: &workspace,
+                export_dir: &export_dir,
+                catalog: &catalog,
+                probe_report: &probe_report,
+                invocation: &invocation,
+                resolved_options: &opts,
+            };
+
+            let err = run(&ctx).unwrap_err();
+            assert!(
+                format!("{err:#}").contains(expected_err),
+                "case {case_name}: expected '{expected_err}', got '{err:#}'"
+            );
+            // Output directory MUST remain completely empty on failure.
+            assert_eq!(fs::read_dir(&workspace.output_dir).unwrap().count(), 0);
+        }
     }
 }

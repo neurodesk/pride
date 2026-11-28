@@ -3,16 +3,23 @@
 mod engines;
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::fs;
+use std::fs::{self, OpenOptions};
 use std::io::Read;
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant, SystemTime};
 
 use anyhow::{bail, Context, Result};
 use clap::{Parser, Subcommand};
 use pride_core::args::JobInvocation;
 use pride_core::manifest::{sha256_reader, AppManifest};
-use pride_core::paths::{discover_export_dir, JobWorkspace, PrideEnvironment};
-use pride_core::process::run_captured;
+use pride_core::paths::{
+    discover_export_dir, strip_windows_verbatim, JobWorkspace, PrideEnvironment,
+    ACTIVE_JOB_MARKER_NAME,
+};
+use pride_core::process::{
+    run_captured_with_timeout, DEFAULT_EXPORT_TIMEOUT, DEFAULT_SELF_CHECK_TIMEOUT,
+};
+use pride_core::{PrideError, DEFAULT_PRIDE_INPUT_ROOT};
 use pride_dicom::catalog::DicomCatalog;
 use pride_dicom::probe::probe_directory;
 use pride_dicom::provenance::check_source_directory;
@@ -21,6 +28,8 @@ use sysinfo::{MemoryRefreshKind, RefreshKind, System};
 use crate::engines::{execute_engine, is_supported_engine, EngineContext};
 
 const PACKAGE_MANIFEST_FILENAME: &str = "PACKAGE-MANIFEST.txt";
+const JOB_SUMMARY_FILENAME: &str = "job-summary.json";
+const JOB_SUMMARY_SCHEMA_VERSION: u32 = 1;
 
 #[derive(Debug, Parser)]
 #[command(
@@ -156,6 +165,21 @@ enum Command {
         /// Optional key=value command arguments matching app.toml options.
         #[arg(trailing_var_arg = true)]
         options: Vec<String>,
+    },
+
+    /// Safely prune aged completed `<guid>/<app>-work` and `DICOM_*` export directories under
+    /// `PrideInternalInputseries` while keeping `.pride-job.lock` reservations and never touching
+    /// active jobs, symbolic links, or `PrideInternalOutputseries`.
+    Gc {
+        /// PRIDE input series root (defaults to `G:\Pride\PrideInternalInputseries`).
+        #[arg(long)]
+        input_root: Option<PathBuf>,
+        /// Minimum age in whole days (must be >= 1) before a completed job directory is pruned.
+        #[arg(long, default_value_t = 30)]
+        older_than_days: u64,
+        /// Print candidate directories without deleting anything.
+        #[arg(long, default_value_t = false)]
+        dry_run: bool,
     },
 }
 
@@ -311,47 +335,90 @@ fn main() -> Result<()> {
                 bail!("PRIDE exporter not found: {}", env.exporter.display());
             }
 
+            let job_start = Instant::now();
+            let mut stage_timings_ms: BTreeMap<String, u64> = BTreeMap::new();
+
+            // Run preflight self-check into a temporary log BEFORE creating `<app>-work` or
+            // `.pride-job.lock` so a failed preflight (e.g. RAM or hash error) leaves the GUID
+            // workspace untouched and cleanly retryable once fixed.
+            let t_sc = Instant::now();
+            let temp_sc_dir = tempfile::Builder::new()
+                .prefix(".pride-run-selfcheck-")
+                .tempdir()
+                .context("creating temporary self-check log directory")?;
+            let temp_sc_log = temp_sc_dir.path().join("self-check.log");
+            let pkg_manifest_sha =
+                run_self_check(&loaded, &bundle_dir, Some(&temp_sc_log), false, true)
+                    .map_err(|err| append_log_tail_to_error(err, &temp_sc_log))?;
+            stage_timings_ms.insert("self_check".to_string(), elapsed_ms(t_sc));
+
             let workspace =
                 JobWorkspace::prepare(&env, &invocation.guid, &loaded.pride.work_dir_name)?;
-            let self_check_log = workspace.work_dir.join("self-check.log");
-            run_self_check(&loaded, &bundle_dir, Some(&self_check_log), false, true)?;
+            let _active_guard = ActiveJobGuard::create(&workspace.work_dir)?;
+            if temp_sc_log.is_file() {
+                let _ = fs::copy(&temp_sc_log, workspace.work_dir.join("self-check.log"));
+            }
 
-            let export_log = workspace.work_dir.join("pride-export.log");
-            run_captured(
-                &env.exporter,
-                [
-                    "-p",
-                    &workspace.input_dir.to_string_lossy(),
-                    "-t",
-                    "DICOM",
-                    &invocation.raw_series_uids,
-                ],
-                &export_log,
-            )
-            .context("exporting source DICOM via PrideImportExport")?;
+            let job_result: Result<crate::engines::EngineOutcome> = (|| {
+                let t_exp = Instant::now();
+                let export_log = workspace.work_dir.join("pride-export.log");
+                let exporter_cli = strip_windows_verbatim(&env.exporter);
+                let input_dir_cli = strip_windows_verbatim(&workspace.input_dir);
+                run_captured_with_timeout(
+                    &exporter_cli,
+                    [
+                        "-p",
+                        &input_dir_cli.to_string_lossy(),
+                        "-t",
+                        "DICOM",
+                        &invocation.raw_series_uids,
+                    ],
+                    &export_log,
+                    Some(DEFAULT_EXPORT_TIMEOUT),
+                )
+                .context("exporting source DICOM via PrideImportExport")?;
+                stage_timings_ms.insert("export".to_string(), elapsed_ms(t_exp));
 
-            let export_dir = discover_export_dir(&workspace.input_dir)?;
-            let (catalog, probe_report) =
-                validate_and_probe_export(&loaded, &invocation, &export_dir)?;
+                let t_probe = Instant::now();
+                let export_dir = discover_export_dir(&workspace.input_dir)?;
+                let (catalog, probe_report) =
+                    validate_and_probe_export(&loaded, &invocation, &export_dir)?;
+                stage_timings_ms.insert("probe_and_validate".to_string(), elapsed_ms(t_probe));
 
-            let ctx = EngineContext {
-                manifest: &loaded,
-                bundle_dir: &bundle_dir,
-                workspace: &workspace,
-                export_dir: &export_dir,
-                catalog: &catalog,
-                probe_report: &probe_report,
-                invocation: &invocation,
-                resolved_options: &resolved_options,
-            };
-            let published = execute_engine(&ctx)?;
+                let t_eng = Instant::now();
+                let ctx = EngineContext {
+                    manifest: &loaded,
+                    bundle_dir: &bundle_dir,
+                    workspace: &workspace,
+                    export_dir: &export_dir,
+                    catalog: &catalog,
+                    probe_report: &probe_report,
+                    invocation: &invocation,
+                    resolved_options: &resolved_options,
+                };
+                let outcome = execute_engine(&ctx)?;
+                stage_timings_ms.insert("engine".to_string(), elapsed_ms(t_eng));
+                Ok(outcome)
+            })();
+
+            stage_timings_ms.insert("total".to_string(), elapsed_ms(job_start));
+            write_job_summary(
+                &workspace.work_dir,
+                "run",
+                &loaded,
+                invocation.series_uids.len(),
+                pkg_manifest_sha,
+                stage_timings_ms,
+                &job_result,
+            );
+            let outcome = job_result?;
             if loaded.id == "probe" {
                 println!("Probe-only package completed; no derived DICOM published.");
             } else {
                 println!(
                     "App '{}' completed; published {} derived DICOM file(s).",
                     loaded.id,
-                    published.len()
+                    outcome.published.len()
                 );
             }
         }
@@ -378,15 +445,20 @@ fn main() -> Result<()> {
             let canon_bundle_dir = AppManifest::validate_bundle_root(&resolved_bundle)
                 .with_context(|| format!("validating bundle root {}", resolved_bundle.display()))?;
 
+            let job_start = Instant::now();
+            let mut stage_timings_ms: BTreeMap<String, u64> = BTreeMap::new();
+
             // Run preflight self-check BEFORE creating work/output directories so a failed
             // self-check never leaves a stale `.work` directory blocking the next attempt.
-            run_self_check(
+            let t_sc = Instant::now();
+            let pkg_manifest_sha = run_self_check(
                 &loaded,
                 &canon_bundle_dir,
                 None,
                 skip_ram_check,
                 !allow_missing_package_manifest,
             )?;
+            stage_timings_ms.insert("self_check".to_string(), elapsed_ms(t_sc));
 
             let resolved_work_dir = match work_dir {
                 Some(path) => path,
@@ -402,58 +474,95 @@ fn main() -> Result<()> {
                 &output_dir,
                 &canon_bundle_dir,
             )?;
+            let _active_guard = ActiveJobGuard::create(&workspace.work_dir)?;
 
-            let (initial_catalog, _) = probe_directory(&workspace.input_dir, false)?;
-            reject_unreadable_or_malformed(&workspace.input_dir, &initial_catalog)?;
-            let raw_series_uids = match series_uids {
-                Some(raw) => raw,
-                None => {
-                    if initial_catalog.series.is_empty() {
-                        bail!(
-                            "replay input {} contains zero readable MR series",
-                            workspace.input_dir.display()
-                        );
+            let mut series_count = 0usize;
+            let job_result: Result<crate::engines::EngineOutcome> = (|| {
+                let t_probe = Instant::now();
+                let (initial_catalog, _) = probe_directory(&workspace.input_dir, false)?;
+                reject_unreadable_or_malformed(&workspace.input_dir, &initial_catalog)?;
+                let raw_series_uids = match series_uids {
+                    Some(raw) => raw,
+                    None => {
+                        if initial_catalog.series.is_empty() {
+                            bail!(
+                                "replay input {} contains zero readable MR series",
+                                workspace.input_dir.display()
+                            );
+                        }
+                        initial_catalog
+                            .series
+                            .keys()
+                            .cloned()
+                            .collect::<Vec<_>>()
+                            .join(",")
                     }
-                    initial_catalog
-                        .series
-                        .keys()
-                        .cloned()
-                        .collect::<Vec<_>>()
-                        .join(",")
-                }
-            };
-            let invocation = JobInvocation::parse("replay_job", &raw_series_uids, &options)?;
-            let resolved_options = loaded.resolve_options(&invocation)?;
+                };
+                let invocation = JobInvocation::parse("replay_job", &raw_series_uids, &options)?;
+                series_count = invocation.series_uids.len();
+                let resolved_options = loaded.resolve_options(&invocation)?;
 
-            let effective_export_dir = materialize_replay_input_if_subset(
-                &workspace.input_dir,
+                let effective_export_dir = materialize_replay_input_if_subset(
+                    &workspace.input_dir,
+                    &workspace.work_dir,
+                    &initial_catalog,
+                    &invocation,
+                )?;
+                let (catalog, probe_report) =
+                    validate_and_probe_export(&loaded, &invocation, &effective_export_dir)?;
+                stage_timings_ms.insert("probe_and_validate".to_string(), elapsed_ms(t_probe));
+
+                let t_eng = Instant::now();
+                let ctx = EngineContext {
+                    manifest: &loaded,
+                    bundle_dir: &canon_bundle_dir,
+                    workspace: &workspace,
+                    export_dir: &effective_export_dir,
+                    catalog: &catalog,
+                    probe_report: &probe_report,
+                    invocation: &invocation,
+                    resolved_options: &resolved_options,
+                };
+                let outcome = execute_engine(&ctx)?;
+                stage_timings_ms.insert("engine".to_string(), elapsed_ms(t_eng));
+                Ok(outcome)
+            })();
+
+            stage_timings_ms.insert("total".to_string(), elapsed_ms(job_start));
+            write_job_summary(
                 &workspace.work_dir,
-                &initial_catalog,
-                &invocation,
-            )?;
-            let (catalog, probe_report) =
-                validate_and_probe_export(&loaded, &invocation, &effective_export_dir)?;
-
-            let ctx = EngineContext {
-                manifest: &loaded,
-                bundle_dir: &canon_bundle_dir,
-                workspace: &workspace,
-                export_dir: &effective_export_dir,
-                catalog: &catalog,
-                probe_report: &probe_report,
-                invocation: &invocation,
-                resolved_options: &resolved_options,
-            };
-            let published = execute_engine(&ctx)?;
+                "replay",
+                &loaded,
+                series_count,
+                pkg_manifest_sha,
+                stage_timings_ms,
+                &job_result,
+            );
+            let outcome = job_result?;
             if loaded.id == "probe" {
                 println!("Replay probe completed; no derived DICOM published.");
             } else {
                 println!(
                     "Replay '{}' completed; published {} derived DICOM file(s).",
                     loaded.id,
-                    published.len()
+                    outcome.published.len()
                 );
             }
+        }
+        Command::Gc {
+            input_root,
+            older_than_days,
+            dry_run,
+        } => {
+            let root = input_root.unwrap_or_else(|| PathBuf::from(DEFAULT_PRIDE_INPUT_ROOT));
+            let report = run_gc(&root, older_than_days, dry_run)?;
+            println!(
+                "GC {} under {}: pruned {} directory(s), skipped {} active/recent/non-matching entry(s).",
+                if dry_run { "dry-run" } else { "completed" },
+                root.display(),
+                report.pruned.len(),
+                report.skipped
+            );
         }
     }
     Ok(())
@@ -601,7 +710,7 @@ fn run_self_check(
     log_path: Option<&Path>,
     skip_ram_check: bool,
     require_package_manifest: bool,
-) -> Result<()> {
+) -> Result<Option<String>> {
     // Always validate bundle_dir itself (not a symlink, existing directory), even for manifests
     // with no external assets or self-check commands such as `probe`.
     let canon_bundle_dir = AppManifest::validate_bundle_root(bundle_dir)
@@ -610,7 +719,8 @@ fn run_self_check(
         check_available_memory(manifest.self_check.min_free_ram_mib)?;
     }
 
-    verify_package_manifest(manifest, &canon_bundle_dir, require_package_manifest)?;
+    let pkg_manifest_sha =
+        verify_package_manifest(manifest, &canon_bundle_dir, require_package_manifest)?;
 
     for asset in &manifest.assets {
         let (asset_path, mut asset_file) = manifest
@@ -722,7 +832,14 @@ fn run_self_check(
                 &manifest.self_check.args,
                 log_path,
                 &candidate_parents,
-                |exec_path, args, log_file| run_captured(exec_path, args, log_file),
+                |exec_path, args, log_file| {
+                    run_captured_with_timeout(
+                        exec_path,
+                        args,
+                        log_file,
+                        Some(DEFAULT_SELF_CHECK_TIMEOUT),
+                    )
+                },
             )
             .with_context(|| format!("running preflight self-check {}", cmd_path.display()))?;
         }
@@ -752,7 +869,13 @@ fn run_self_check(
             };
             // On Windows, open_confined_file holds FILE_SHARE_READ only, preventing concurrent
             // modification, rename, or deletion while cmd_file remains open during execution.
-            let run_result = run_captured(&cmd_path, &manifest.self_check.args, &resolved_log);
+            let cmd_path_cli = strip_windows_verbatim(&cmd_path);
+            let run_result = run_captured_with_timeout(
+                &cmd_path_cli,
+                &manifest.self_check.args,
+                &resolved_log,
+                Some(DEFAULT_SELF_CHECK_TIMEOUT),
+            );
             drop(cmd_file);
             match run_result {
                 Ok(()) => {}
@@ -769,7 +892,7 @@ fn run_self_check(
             }
         }
     }
-    Ok(())
+    Ok(pkg_manifest_sha)
 }
 
 fn push_decoded_snippet(
@@ -1200,7 +1323,7 @@ fn verify_package_manifest(
     manifest: &AppManifest,
     canon_bundle_dir: &Path,
     require_package_manifest: bool,
-) -> Result<()> {
+) -> Result<Option<String>> {
     let manifest_path = canon_bundle_dir.join(PACKAGE_MANIFEST_FILENAME);
     let manifest_exists = match fs::symlink_metadata(&manifest_path) {
         Ok(meta) => {
@@ -1228,7 +1351,7 @@ fn verify_package_manifest(
                 canon_bundle_dir.display()
             );
         }
-        return Ok(());
+        return Ok(None);
     }
 
     let (_, mut manifest_file) = manifest
@@ -1238,6 +1361,7 @@ fn verify_package_manifest(
     manifest_file
         .read_to_string(&mut text)
         .with_context(|| format!("reading {}", manifest_path.display()))?;
+    let manifest_sha = sha256_reader(&mut std::io::Cursor::new(text.as_bytes()), &manifest_path)?;
 
     let mut entries: BTreeMap<String, String> = BTreeMap::new();
     let mut in_table = false;
@@ -1336,7 +1460,239 @@ fn verify_package_manifest(
             observed_keys.len()
         );
     }
-    Ok(())
+    Ok(Some(manifest_sha))
+}
+
+fn elapsed_ms(start: Instant) -> u64 {
+    u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX)
+}
+
+fn append_log_tail_to_error(err: anyhow::Error, log_path: &Path) -> anyhow::Error {
+    if let Ok(text) = fs::read_to_string(log_path) {
+        let trimmed = text.trim();
+        if !trimmed.is_empty() {
+            let tail: String = trimmed.chars().take(1024).collect();
+            return err.context(format!("self-check output: {tail}"));
+        }
+    }
+    err
+}
+
+/// RAII marker file placed inside `<app>-work` while a job is running so `pride-runner gc` never
+/// prunes an active workspace.
+struct ActiveJobGuard {
+    marker_path: PathBuf,
+}
+
+impl ActiveJobGuard {
+    fn create(work_dir: &Path) -> Result<Self> {
+        let marker_path = work_dir.join(ACTIVE_JOB_MARKER_NAME);
+        let mut file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&marker_path)
+            .with_context(|| format!("creating active-job marker {}", marker_path.display()))?;
+        let _ = std::io::Write::write_all(
+            &mut file,
+            format!("pid={}\n", std::process::id()).as_bytes(),
+        );
+        Ok(Self { marker_path })
+    }
+}
+
+impl Drop for ActiveJobGuard {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.marker_path);
+    }
+}
+
+fn classify_failure_code(err: &anyhow::Error) -> &'static str {
+    for cause in err.chain() {
+        if let Some(pe) = cause.downcast_ref::<PrideError>() {
+            return match pe {
+                PrideError::ProcessTimedOut { .. } => "process_timed_out",
+                PrideError::ProcessStart { .. } => "process_start_failed",
+                PrideError::ProcessFailed { .. } => "process_failed",
+                PrideError::DirectoryNotClean { .. } => "workspace_not_clean",
+                PrideError::SymlinkRefused { .. } => "symlink_refused",
+                PrideError::UnexpectedExportCount { .. } => "export_dir_mismatch",
+                PrideError::PublishValidationFailed { .. } => "publish_validation_failed",
+                PrideError::NoDerivedDicoms { .. } => "no_derived_dicoms",
+                PrideError::RoleAssignment { .. } => "role_assignment_failed",
+                _ => "pride_core_error",
+            };
+        }
+    }
+    let msg = format!("{err:#}").to_ascii_lowercase();
+    if msg.contains("exporting source dicom") {
+        "export_failed"
+    } else if msg.contains("source integrity preflight") {
+        "source_preflight_failed"
+    } else if msg.contains("refusing to publish") {
+        "empty_or_misaligned_output"
+    } else {
+        "engine_failed"
+    }
+}
+
+fn write_job_summary(
+    work_dir: &Path,
+    mode: &str,
+    manifest: &AppManifest,
+    input_series_count: usize,
+    package_manifest_sha256: Option<String>,
+    stage_timings_ms: BTreeMap<String, u64>,
+    outcome: &Result<crate::engines::EngineOutcome>,
+) {
+    let summary = match outcome {
+        Ok(ok) => serde_json::json!({
+            "schema_version": JOB_SUMMARY_SCHEMA_VERSION,
+            "mode": mode,
+            "app_id": manifest.id,
+            "app_version": manifest.version,
+            "status": "succeeded",
+            "failure_code": serde_json::Value::Null,
+            "error_message": serde_json::Value::Null,
+            "input_series_count": input_series_count,
+            "package_manifest_sha256": package_manifest_sha256,
+            "stage_timings_ms": stage_timings_ms,
+            "published_file_count": ok.published.len(),
+            "published_series_uids": ok.published_series_uids,
+            "metrics": ok.metrics,
+        }),
+        Err(err) => serde_json::json!({
+            "schema_version": JOB_SUMMARY_SCHEMA_VERSION,
+            "mode": mode,
+            "app_id": manifest.id,
+            "app_version": manifest.version,
+            "status": "failed",
+            "failure_code": classify_failure_code(err),
+            "error_message": format!("{err:#}"),
+            "input_series_count": input_series_count,
+            "package_manifest_sha256": package_manifest_sha256,
+            "stage_timings_ms": stage_timings_ms,
+            "published_file_count": 0,
+            "published_series_uids": Vec::<String>::new(),
+            "metrics": BTreeMap::<String, serde_json::Value>::new(),
+        }),
+    };
+    if let Ok(json) = serde_json::to_string_pretty(&summary) {
+        let _ = fs::write(work_dir.join(JOB_SUMMARY_FILENAME), format!("{json}\n"));
+    }
+}
+
+#[derive(Debug, Default)]
+struct GcReport {
+    pruned: Vec<PathBuf>,
+    skipped: usize,
+}
+
+fn newest_mtime_no_symlinks(dir: &Path) -> Result<Option<SystemTime>> {
+    let meta =
+        fs::symlink_metadata(dir).with_context(|| format!("inspecting {}", dir.display()))?;
+    if meta.file_type().is_symlink() {
+        return Ok(None);
+    }
+    let mut newest = meta.modified().ok();
+    let mut stack = vec![dir.to_path_buf()];
+    while let Some(cur) = stack.pop() {
+        let entries = fs::read_dir(&cur).with_context(|| format!("reading {}", cur.display()))?;
+        for entry in entries {
+            let entry = entry.with_context(|| format!("listing {}", cur.display()))?;
+            let path = entry.path();
+            let emeta = fs::symlink_metadata(&path)
+                .with_context(|| format!("inspecting {}", path.display()))?;
+            if emeta.file_type().is_symlink() {
+                return Ok(None);
+            }
+            if let Ok(mt) = emeta.modified() {
+                newest = Some(match newest {
+                    Some(prev) if prev >= mt => prev,
+                    _ => mt,
+                });
+            }
+            if emeta.is_dir() {
+                stack.push(path);
+            }
+        }
+    }
+    Ok(newest)
+}
+
+fn run_gc(input_root: &Path, older_than_days: u64, dry_run: bool) -> Result<GcReport> {
+    if older_than_days == 0 {
+        bail!("--older-than-days must be at least 1 to protect active jobs");
+    }
+    let root_meta = fs::symlink_metadata(input_root)
+        .with_context(|| format!("inspecting input root {}", input_root.display()))?;
+    if root_meta.file_type().is_symlink() || !root_meta.is_dir() {
+        bail!(
+            "refusing GC on non-directory or symlinked input root: {}",
+            input_root.display()
+        );
+    }
+    let cutoff = SystemTime::now()
+        .checked_sub(Duration::from_secs(older_than_days.saturating_mul(86_400)))
+        .ok_or_else(|| anyhow::anyhow!("invalid --older-than-days value: {older_than_days}"))?;
+
+    let mut report = GcReport::default();
+    for guid_entry in fs::read_dir(input_root)
+        .with_context(|| format!("reading input root {}", input_root.display()))?
+    {
+        let guid_entry = guid_entry?;
+        let guid_path = guid_entry.path();
+        let guid_meta = fs::symlink_metadata(&guid_path)?;
+        if guid_meta.file_type().is_symlink() || !guid_meta.is_dir() {
+            report.skipped += 1;
+            continue;
+        }
+        // Scan children inside `<input_root>/<guid>` and skip the entire GUID if ANY work dir
+        // holds an active-job marker.
+        let mut candidates = Vec::new();
+        let mut guid_has_active = false;
+        for child in fs::read_dir(&guid_path)? {
+            let child = child?;
+            let child_path = child.path();
+            let child_meta = fs::symlink_metadata(&child_path)?;
+            if child_meta.file_type().is_symlink() || !child_meta.is_dir() {
+                continue;
+            }
+            let name = child.file_name();
+            let Some(name_str) = name.to_str() else {
+                continue;
+            };
+            if name_str.ends_with("-work") {
+                if child_path.join(ACTIVE_JOB_MARKER_NAME).exists() {
+                    guid_has_active = true;
+                    break;
+                }
+                candidates.push(child_path);
+            } else if name_str.starts_with("DICOM_") {
+                candidates.push(child_path);
+            }
+        }
+        if guid_has_active {
+            report.skipped += 1;
+            continue;
+        }
+        for cand in candidates {
+            match newest_mtime_no_symlinks(&cand)? {
+                Some(newest) if newest < cutoff => {
+                    if dry_run {
+                        println!("DRY-RUN prune: {}", cand.display());
+                    } else {
+                        fs::remove_dir_all(&cand)
+                            .with_context(|| format!("pruning {}", cand.display()))?;
+                    }
+                    report.pruned.push(cand);
+                }
+                _ => {
+                    report.skipped += 1;
+                }
+            }
+        }
+    }
+    Ok(report)
 }
 
 fn collect_files_no_symlinks(dir: &Path, out: &mut Vec<PathBuf>) -> Result<()> {

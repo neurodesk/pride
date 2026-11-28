@@ -3,9 +3,139 @@
 use std::ffi::OsStr;
 use std::fs::File;
 use std::path::Path;
-use std::process::{Command, Stdio};
+use std::process::{Command, ExitStatus, Stdio};
+use std::thread;
+use std::time::{Duration, Instant};
 
 use crate::{PrideError, Result};
+
+/// Default wall-clock timeout for preflight `self-check` commands (2 minutes).
+pub const DEFAULT_SELF_CHECK_TIMEOUT: Duration = Duration::from_secs(120);
+/// Default wall-clock timeout for `PrideImportExport_win_cs.exe` DICOM export (10 minutes).
+pub const DEFAULT_EXPORT_TIMEOUT: Duration = Duration::from_secs(600);
+/// Default wall-clock timeout for per-tool inference/conversion steps (`dcm2niix`, `qsmxt`, `synthseg`: 30 minutes).
+pub const DEFAULT_ENGINE_TIMEOUT: Duration = Duration::from_secs(1800);
+
+const CHILD_WAIT_POLL_INTERVAL: Duration = Duration::from_millis(50);
+
+#[cfg(windows)]
+mod win_job {
+    use std::ffi::c_void;
+    use std::io;
+    use std::mem::size_of;
+    use std::os::windows::io::AsRawHandle;
+    use std::process::Child;
+    use std::ptr::{null, null_mut};
+
+    const JOB_OBJECT_EXTENDED_LIMIT_INFORMATION_CLASS: u32 = 9;
+    const JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE: u32 = 0x0000_2000;
+
+    #[repr(C)]
+    #[derive(Default)]
+    struct IoCounters {
+        read_operation_count: u64,
+        write_operation_count: u64,
+        other_operation_count: u64,
+        read_transfer_count: u64,
+        write_transfer_count: u64,
+        other_transfer_count: u64,
+    }
+
+    #[repr(C)]
+    #[derive(Default)]
+    struct JobObjectBasicLimitInformation {
+        per_process_user_time_limit: i64,
+        per_job_user_time_limit: i64,
+        limit_flags: u32,
+        minimum_working_set_size: usize,
+        maximum_working_set_size: usize,
+        active_process_limit: u32,
+        affinity: usize,
+        priority_class: u32,
+        scheduling_class: u32,
+    }
+
+    #[repr(C)]
+    #[derive(Default)]
+    pub(super) struct JobObjectExtendedLimitInformation {
+        basic_limit_information: JobObjectBasicLimitInformation,
+        io_info: IoCounters,
+        process_memory_limit: usize,
+        job_memory_limit: usize,
+        peak_process_memory_used: usize,
+        peak_job_memory_used: usize,
+    }
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn CreateJobObjectW(job_attributes: *mut c_void, name: *const u16) -> *mut c_void;
+        fn SetInformationJobObject(
+            job: *mut c_void,
+            info_class: u32,
+            info: *const c_void,
+            info_len: u32,
+        ) -> i32;
+        fn AssignProcessToJobObject(job: *mut c_void, process: *mut c_void) -> i32;
+        fn TerminateJobObject(job: *mut c_void, exit_code: u32) -> i32;
+        fn CloseHandle(handle: *mut c_void) -> i32;
+    }
+
+    /// RAII wrapper around a Windows Job Object configured with `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`
+    /// so every child and grandchild process is terminated if `pride-runner` exits, crashes, or times out.
+    pub(super) struct ChildJobGuard {
+        handle: *mut c_void,
+    }
+
+    impl ChildJobGuard {
+        pub(super) fn create_and_assign(child: &Child) -> io::Result<Self> {
+            // SAFETY: null security attributes and unnamed job object are valid per Win32 API.
+            let handle = unsafe { CreateJobObjectW(null_mut(), null()) };
+            if handle.is_null() {
+                return Err(io::Error::last_os_error());
+            }
+            let guard = Self { handle };
+
+            let mut info = JobObjectExtendedLimitInformation::default();
+            info.basic_limit_information.limit_flags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+            // SAFETY: `info` is a valid, properly sized `JOBOBJECT_EXTENDED_LIMIT_INFORMATION`.
+            let set_ok = unsafe {
+                SetInformationJobObject(
+                    guard.handle,
+                    JOB_OBJECT_EXTENDED_LIMIT_INFORMATION_CLASS,
+                    std::ptr::from_ref(&info).cast::<c_void>(),
+                    size_of::<JobObjectExtendedLimitInformation>() as u32,
+                )
+            };
+            if set_ok == 0 {
+                return Err(io::Error::last_os_error());
+            }
+
+            // SAFETY: `child.as_raw_handle()` is a valid process handle alive during this call.
+            let assign_ok =
+                unsafe { AssignProcessToJobObject(guard.handle, child.as_raw_handle()) };
+            if assign_ok == 0 {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(guard)
+        }
+
+        pub(super) fn terminate(&self) {
+            // SAFETY: `self.handle` is a valid Job Object handle owned by `self`.
+            unsafe {
+                let _ = TerminateJobObject(self.handle, 1);
+            }
+        }
+    }
+
+    impl Drop for ChildJobGuard {
+        fn drop(&mut self) {
+            // SAFETY: `self.handle` is owned exclusively by `self` and closed once on Drop.
+            unsafe {
+                let _ = CloseHandle(self.handle);
+            }
+        }
+    }
+}
 
 #[cfg(windows)]
 mod win_no_reparse {
@@ -587,7 +717,7 @@ fn open_log_no_symlink(log_path: &Path) -> Result<File> {
 
 /// Execute `program` with `args` and optional extra environment variables `envs` using direct
 /// argument-vector spawning (never a shell), redirecting both stdout and stderr into `log_path`,
-/// and returning the child's [`std::process::ExitStatus`].
+/// and returning the child's [`ExitStatus`].
 ///
 /// # Errors
 /// Returns [`PrideError::Io`] if the log file cannot be created (or is a symbolic link), or
@@ -597,7 +727,30 @@ pub fn run_captured_status<P, I, S>(
     args: I,
     envs: &[(&OsStr, &OsStr)],
     log_path: &Path,
-) -> Result<std::process::ExitStatus>
+) -> Result<ExitStatus>
+where
+    P: AsRef<OsStr>,
+    I: IntoIterator<Item = S>,
+    S: AsRef<OsStr>,
+{
+    run_captured_status_with_timeout(program, args, envs, log_path, None)
+}
+
+/// Execute `program` with `args`, optional `envs`, and an optional wall-clock `timeout` using
+/// direct argument-vector spawning (never a shell), redirecting both stdout and stderr into
+/// `log_path`. On Windows, the child is placed inside a Job Object with
+/// `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` so timeouts or runner termination also terminate all
+/// grandchild processes.
+///
+/// # Errors
+/// Returns [`PrideError::Io`], [`PrideError::ProcessStart`], or [`PrideError::ProcessTimedOut`].
+pub fn run_captured_status_with_timeout<P, I, S>(
+    program: P,
+    args: I,
+    envs: &[(&OsStr, &OsStr)],
+    log_path: &Path,
+    timeout: Option<Duration>,
+) -> Result<ExitStatus>
 where
     P: AsRef<OsStr>,
     I: IntoIterator<Item = S>,
@@ -623,10 +776,71 @@ where
         command.env(key, val);
     }
 
-    command.status().map_err(|source| PrideError::ProcessStart {
-        program: program_label,
+    let mut child = command.spawn().map_err(|source| PrideError::ProcessStart {
+        program: program_label.clone(),
         source,
-    })
+    })?;
+
+    #[cfg(windows)]
+    let job_guard = match win_job::ChildJobGuard::create_and_assign(&child) {
+        Ok(guard) => Some(guard),
+        Err(err) => {
+            // If the child already exited before assignment, we can still reap its status cleanly.
+            if let Ok(Some(status)) = child.try_wait() {
+                return Ok(status);
+            }
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(PrideError::ProcessStart {
+                program: program_label,
+                source: err,
+            });
+        }
+    };
+
+    let Some(limit) = timeout else {
+        return child.wait().map_err(|source| PrideError::ProcessStart {
+            program: program_label,
+            source,
+        });
+    };
+
+    let deadline = Instant::now() + limit;
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => return Ok(status),
+            Ok(None) => {
+                let now = Instant::now();
+                if now >= deadline {
+                    #[cfg(windows)]
+                    if let Some(ref guard) = job_guard {
+                        guard.terminate();
+                    }
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(PrideError::ProcessTimedOut {
+                        program: program_label,
+                        timeout_secs: limit.as_secs().max(1),
+                        log_path: log_path.to_path_buf(),
+                    });
+                }
+                let remaining = deadline.saturating_duration_since(now);
+                thread::sleep(remaining.min(CHILD_WAIT_POLL_INTERVAL));
+            }
+            Err(source) => {
+                #[cfg(windows)]
+                if let Some(ref guard) = job_guard {
+                    guard.terminate();
+                }
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(PrideError::ProcessStart {
+                    program: program_label,
+                    source,
+                });
+            }
+        }
+    }
 }
 
 /// Execute `program` with `args` using direct argument-vector spawning (never a shell),
@@ -642,8 +856,28 @@ where
     I: IntoIterator<Item = S>,
     S: AsRef<OsStr>,
 {
+    run_captured_with_timeout(program, args, log_path, None)
+}
+
+/// Execute `program` with `args` and an optional wall-clock `timeout` using direct
+/// argument-vector spawning (never a shell), redirecting both stdout and stderr into `log_path`.
+///
+/// # Errors
+/// Returns [`PrideError::Io`], [`PrideError::ProcessStart`], [`PrideError::ProcessTimedOut`], or
+/// [`PrideError::ProcessFailed`].
+pub fn run_captured_with_timeout<P, I, S>(
+    program: P,
+    args: I,
+    log_path: &Path,
+    timeout: Option<Duration>,
+) -> Result<()>
+where
+    P: AsRef<OsStr>,
+    I: IntoIterator<Item = S>,
+    S: AsRef<OsStr>,
+{
     let program_label = program.as_ref().to_string_lossy().into_owned();
-    let status = run_captured_status(program, args, &[], log_path)?;
+    let status = run_captured_status_with_timeout(program, args, &[], log_path, timeout)?;
     if !status.success() {
         return Err(PrideError::ProcessFailed {
             program: program_label,
@@ -682,13 +916,45 @@ mod tests {
             assert_eq!(fs::read_to_string(&victim).unwrap(), "keep-me-intact");
         }
     }
+
+    #[test]
+    fn run_captured_with_timeout_terminates_hung_child() {
+        let temp = tempfile::tempdir().unwrap();
+        let log = temp.path().join("timeout.log");
+        let err = run_captured_with_timeout(
+            "/bin/sh",
+            ["-c", "sleep 10"],
+            &log,
+            Some(Duration::from_millis(150)),
+        )
+        .unwrap_err();
+        assert!(matches!(err, PrideError::ProcessTimedOut { .. }));
+    }
 }
 
 #[cfg(all(test, windows))]
 mod windows_tests {
     use std::fs;
+    use std::mem::size_of;
 
     use super::*;
+
+    #[test]
+    fn windows_job_object_struct_size_and_timeout_enforcement() {
+        #[cfg(target_pointer_width = "64")]
+        assert_eq!(size_of::<win_job::JobObjectExtendedLimitInformation>(), 144);
+
+        let temp = tempfile::tempdir().unwrap();
+        let log = temp.path().join("timeout.log");
+        let err = run_captured_with_timeout(
+            "cmd.exe",
+            ["/C", "ping -n 10 127.0.0.1 > NUL"],
+            &log,
+            Some(Duration::from_millis(250)),
+        )
+        .unwrap_err();
+        assert!(matches!(err, PrideError::ProcessTimedOut { .. }));
+    }
 
     #[test]
     fn windows_log_opener_creates_log_and_rejects_parent_dir_and_drive_relative_paths() {

@@ -35,13 +35,15 @@ pub fn is_valid_derived_filename(name: &str) -> bool {
 /// Stage and publish all derived DICOM files (`S<nn>_IM_<nnnn>.dcm`) from `derived_dir` into an
 /// empty `output_dir`.
 ///
-/// Every file is first copied, flushed (`sync_all`), and size-verified in a private sibling staging
-/// directory so partial copies are never visible under final names in `output_dir`. Completed files
-/// are then exposed via atomic non-overwriting same-volume hard links (`fs::hard_link`), falling
-/// back to a kernel-enforced atomic no-replace rename (`MoveFileExW(..., 0)` on Windows;
-/// `renameat2(..., RENAME_NOREPLACE)` on Linux) only when the destination filesystem does not
-/// support hard links. Rollback removes only files created by this call and never deletes
-/// pre-existing files belonging to another writer.
+/// Every file is first copied, flushed (`sync_all`), and size-verified in a private staging
+/// directory under `derived_dir`'s parent (inside `<app>-work`, never inside the PRIDE output root)
+/// so partial copies are never visible under final names in `output_dir`. Completed files are then
+/// exposed via atomic non-overwriting same-volume hard links (`fs::hard_link`), falling back to a
+/// kernel-enforced atomic no-replace rename (`MoveFileExW(..., 0)` on Windows;
+/// `renameat2(..., RENAME_NOREPLACE)` on Linux) when the same-volume filesystem does not support
+/// hard links, or to exclusive `create_new` verified copying when `work_dir` and `output_dir` span
+/// different volumes (e.g. offline `replay`). Rollback removes only files created by this call and
+/// never deletes pre-existing files belonging to another writer.
 ///
 /// Originals remain intact inside `derived_dir` for post-job inspection.
 ///
@@ -49,18 +51,22 @@ pub fn is_valid_derived_filename(name: &str) -> bool {
 /// Returns [`PrideError::DirectoryNotClean`], [`PrideError::NoDerivedDicoms`],
 /// [`PrideError::SymlinkRefused`], [`PrideError::PublishSizeMismatch`], or [`PrideError::Io`].
 pub fn publish_derived_dicoms(derived_dir: &Path, output_dir: &Path) -> Result<Vec<PathBuf>> {
-    publish_derived_dicoms_with_validator(derived_dir, output_dir, |_| Ok(()))
+    let staging_parent = derived_dir.parent().unwrap_or(derived_dir);
+    publish_derived_dicoms_with_validator(derived_dir, output_dir, staging_parent, |_| Ok(()))
 }
 
 /// Stage and publish all derived DICOM files (`S<nn>_IM_<nnnn>.dcm`) from `derived_dir` into an
-/// empty `output_dir`, invoking `validate_staged` on the exact private staged copies **after**
-/// copying/flushing and **immediately before** atomic exposure into `output_dir`.
+/// empty `output_dir`, staging private copies under `staging_parent` (typically `workspace.work_dir`,
+/// keeping the PRIDE output root free of staging directories) and invoking `validate_staged` on the
+/// exact private staged copies **after** copying/flushing and **immediately before** atomic exposure
+/// into `output_dir`.
 ///
 /// # Errors
 /// Returns [`PrideError`] if validation, staging, or atomic exposure fails.
 pub fn publish_derived_dicoms_with_validator<F>(
     derived_dir: &Path,
     output_dir: &Path,
+    staging_parent: &Path,
     validate_staged: F,
 ) -> Result<Vec<PathBuf>>
 where
@@ -68,6 +74,7 @@ where
 {
     reject_if_symlink(derived_dir)?;
     reject_if_symlink(output_dir)?;
+    reject_if_symlink(staging_parent)?;
     ensure_empty_dir(output_dir)?;
 
     let mut sources = Vec::new();
@@ -109,18 +116,18 @@ where
         });
     }
 
-    publish_verified_list_with_validator(&sources, output_dir, validate_staged)
+    publish_verified_list_with_validator(&sources, output_dir, staging_parent, validate_staged)
 }
 
 fn publish_verified_list_with_validator<F>(
     sources: &[PathBuf],
     output_dir: &Path,
+    staging_parent: &Path,
     validate_staged: F,
 ) -> Result<Vec<PathBuf>>
 where
     F: FnOnce(&[PathBuf]) -> std::result::Result<(), String>,
 {
-    let staging_parent = output_dir.parent().unwrap_or(output_dir);
     let nonce = STAGING_NONCE.fetch_add(1, Ordering::Relaxed);
     let staging_dir = staging_parent.join(format!(
         ".pride-publish-staging-{}-{nonce}",
@@ -171,21 +178,42 @@ where
     outcome
 }
 
+fn is_cross_device(err: &io::Error) -> bool {
+    if err.kind() == io::ErrorKind::CrossesDevices {
+        return true;
+    }
+    #[cfg(unix)]
+    if let Some(code) = err.raw_os_error() {
+        const EXDEV: i32 = 18;
+        if code == EXDEV {
+            return true;
+        }
+    }
+    #[cfg(windows)]
+    if let Some(code) = err.raw_os_error() {
+        const ERROR_NOT_SAME_DEVICE: i32 = 17;
+        if code == ERROR_NOT_SAME_DEVICE {
+            return true;
+        }
+    }
+    false
+}
+
 fn is_hardlink_unsupported(err: &io::Error) -> bool {
     if err.kind() == io::ErrorKind::Unsupported {
         return true;
     }
     #[cfg(unix)]
     if let Some(code) = err.raw_os_error() {
-        // ENOTSUP/EOPNOTSUPP, ENOSYS, EXDEV, EPERM (e.g. FAT/exFAT/FUSE mounts).
-        if matches!(code, 1 | 18 | 38 | 45 | 95) {
+        // ENOTSUP/EOPNOTSUPP, ENOSYS, EPERM (e.g. FAT/exFAT/FUSE mounts).
+        if matches!(code, 1 | 38 | 45 | 95) {
             return true;
         }
     }
     #[cfg(windows)]
     if let Some(code) = err.raw_os_error() {
-        // ERROR_INVALID_FUNCTION (1), ERROR_NOT_SAME_DEVICE (17), ERROR_NOT_SUPPORTED (50).
-        if matches!(code, 1 | 17 | 50) {
+        // ERROR_INVALID_FUNCTION (1), ERROR_NOT_SUPPORTED (50).
+        if matches!(code, 1 | 50) {
             return true;
         }
     }
@@ -201,6 +229,7 @@ fn expose_staged_file(staged: &Path, destination: &Path) -> Result<()> {
                 path: destination.to_path_buf(),
             })
         }
+        Err(err) if is_cross_device(&err) => copy_exclusive_verified(staged, destination),
         Err(err) if is_hardlink_unsupported(&err) => {
             rename_no_replace_same_volume(staged, destination)
         }
@@ -408,10 +437,12 @@ mod tests {
     use super::*;
 
     #[test]
-    fn publishes_only_valid_derived_filenames_and_preserves_originals() {
+    fn publishes_only_valid_derived_filenames_and_stages_inside_work_dir_not_output_root() {
         let temp = tempfile::tempdir().unwrap();
-        let derived = temp.path().join("derived");
-        let output = temp.path().join("output");
+        let work_dir = temp.path().join("in").join("guid1").join("app-work");
+        let derived = work_dir.join("derived-dicom");
+        let output_root = temp.path().join("out");
+        let output = output_root.join("guid1");
         fs::create_dir_all(&derived).unwrap();
         fs::create_dir_all(&output).unwrap();
 
@@ -422,18 +453,43 @@ mod tests {
         fs::write(&f2, b"dicom-series-2").unwrap();
         fs::write(&stray, b"ignore-me").unwrap();
 
-        let copied = publish_derived_dicoms(&derived, &output).unwrap();
+        let copied =
+            publish_derived_dicoms_with_validator(&derived, &output, &work_dir, |staged| {
+                // Every staged file MUST live under work_dir, NEVER under output_root.
+                for p in staged {
+                    assert!(
+                        p.starts_with(&work_dir),
+                        "expected staged file under {}, got {}",
+                        work_dir.display(),
+                        p.display()
+                    );
+                }
+                let out_root_entries: Vec<_> = fs::read_dir(&output_root)
+                    .unwrap()
+                    .map(|e| e.unwrap().file_name())
+                    .collect();
+                assert_eq!(out_root_entries, vec![std::ffi::OsString::from("guid1")]);
+                Ok(())
+            })
+            .unwrap();
         assert_eq!(copied.len(), 2);
         assert!(f1.is_file());
         assert!(output.join("S01_IM_0001.dcm").is_file());
         assert!(output.join("S02_IM_0001.dcm").is_file());
         assert!(!output.join("stray.dcm").exists());
+        // No staging directory left behind in either work_dir or output_root.
+        let out_root_entries: Vec<_> = fs::read_dir(&output_root)
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        assert_eq!(out_root_entries, vec![std::ffi::OsString::from("guid1")]);
     }
 
     #[test]
     fn rollback_never_deletes_pre_existing_file_owned_by_another_writer() {
         let temp = tempfile::tempdir().unwrap();
-        let derived = temp.path().join("derived");
+        let work_dir = temp.path().join("work");
+        let derived = work_dir.join("derived");
         let output = temp.path().join("output");
         fs::create_dir_all(&derived).unwrap();
         fs::create_dir_all(&output).unwrap();
@@ -447,7 +503,8 @@ mod tests {
         let other_writers_file = output.join(derived_filename(2, 1));
         fs::write(&other_writers_file, b"do-not-delete").unwrap();
 
-        let err = publish_verified_list_with_validator(&[f1, f2], &output, |_| Ok(())).unwrap_err();
+        let err = publish_verified_list_with_validator(&[f1, f2], &output, &work_dir, |_| Ok(()))
+            .unwrap_err();
         assert!(matches!(err, PrideError::DirectoryNotClean { .. }));
         // S01 created by this call was rolled back, while the other writer's S02 remains untouched.
         assert!(!output.join(derived_filename(1, 1)).exists());

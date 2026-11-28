@@ -14,6 +14,7 @@
 //! 7. Fixed-index derived Classic MR series export (`S01` labels, `S02` T1rho, optional `S03` T2,
 //!    `S04` QC report) and atomic PRIDE publication.
 
+use std::collections::BTreeMap;
 use std::ffi::OsStr;
 use std::fs;
 use std::io::{Cursor, Read};
@@ -22,7 +23,8 @@ use std::path::{Path, PathBuf};
 use anyhow::{bail, Context, Result};
 use ndarray::Array3;
 use pride_core::manifest::{sha256_reader, AppManifest, InputRoleSpec, OutputSeriesSpec};
-use pride_core::process::run_captured;
+use pride_core::paths::strip_windows_verbatim;
+use pride_core::process::{run_captured_with_timeout, DEFAULT_ENGINE_TIMEOUT};
 use pride_core::publish::publish_derived_dicoms_with_validator;
 use pride_core::roles::{assign_input_roles, SeriesRoleCandidate};
 use pride_dicom::catalog::DicomCatalog;
@@ -41,7 +43,7 @@ use pride_qiba::fit::{fit_relaxation_volume, RelaxationFitConfig};
 use pride_qiba::onnx::segment_dess_onnx;
 use pride_qiba::report::{render_qc_report_512, QibaMetricsReport, REPORT_HEIGHT, REPORT_WIDTH};
 
-use super::{resolve_bundled_asset, EngineContext};
+use super::{resolve_bundled_asset, EngineContext, EngineOutcome};
 
 const ROLE_DESS: &str = "dess";
 const ROLE_MAPSS_T1RHO: &str = "mapss_t1rho";
@@ -212,19 +214,25 @@ impl CartilageSegmenter for CliCartilageSegmenter {
         )
         .with_context(|| format!("writing DESS RSS NIfTI {}", dess_nifti.display()))?;
 
-        run_captured(
-            &self.cli_exe,
+        let cli_exe = strip_windows_verbatim(&self.cli_exe);
+        let dess_nifti_cli = strip_windows_verbatim(&dess_nifti);
+        let labels_nifti_cli = strip_windows_verbatim(&labels_nifti);
+        let model_path_cli = strip_windows_verbatim(&self.model_path);
+
+        run_captured_with_timeout(
+            &cli_exe,
             [
                 OsStr::new("--input"),
-                dess_nifti.as_os_str(),
+                dess_nifti_cli.as_os_str(),
                 OsStr::new("--output"),
-                labels_nifti.as_os_str(),
+                labels_nifti_cli.as_os_str(),
                 OsStr::new("--model"),
-                self.model_path.as_os_str(),
+                model_path_cli.as_os_str(),
                 OsStr::new("--model-id"),
                 OsStr::new(seg_model),
             ],
             &seg_log,
+            Some(DEFAULT_ENGINE_TIMEOUT),
         )
         .context("running QIBA MSK cartilage segmentation CLI")?;
 
@@ -302,7 +310,7 @@ fn load_validated_cli_labels(
 /// # Errors
 /// Returns an error if bundled assets are missing, inputs fail role/timing/geometry/laterality
 /// validation, segmentation/fitting fails, or DICOM export/publication fails.
-pub fn run(ctx: &EngineContext<'_>) -> Result<Vec<PathBuf>> {
+pub fn run(ctx: &EngineContext<'_>) -> Result<EngineOutcome> {
     if ctx
         .manifest
         .assets
@@ -439,7 +447,7 @@ fn validate_catalog_laterality_consistency(
 pub fn run_with_segmenter(
     ctx: &EngineContext<'_>,
     segmenter: &dyn CartilageSegmenter,
-) -> Result<Vec<PathBuf>> {
+) -> Result<EngineOutcome> {
     let seg_model = ctx
         .resolved_options
         .get("seg_model")
@@ -555,6 +563,20 @@ pub fn run_with_segmenter(
         &t1rho_cfg,
     )
     .context("fitting MAPSS T1rho relaxation map")?;
+    if t1rho_fit.roi_voxels == 0 {
+        bail!(
+            "QIBA MSK cartilage projection yielded 0 ROI voxels on the MAPSS T1rho grid \
+             (likely DESS/MAPSS geometry or motion mismatch); refusing to publish blank maps"
+        );
+    }
+    if t1rho_fit.valid_fit_voxels == 0 {
+        bail!(
+            "QIBA MSK MAPSS T1rho mono-exponential fitting yielded 0 valid fits across {} \
+             projected ROI voxel(s) (all voxels hit bounds, failed R^2, or were non-decaying); \
+             refusing to publish blank maps",
+            t1rho_fit.roi_voxels
+        );
+    }
 
     let label_schema = segmenter.label_schema();
     let t1rho_compartments = compute_compartment_stats(
@@ -574,6 +596,20 @@ pub fn run_with_segmenter(
         let t2_fit =
             fit_relaxation_volume(&mc_t2.times_ms, &mc_t2.volumes, &t2_proj.labels, &t2_cfg)
                 .context("fitting MAPSS T2 relaxation map")?;
+        if t2_fit.roi_voxels == 0 {
+            bail!(
+                "QIBA MSK cartilage projection yielded 0 ROI voxels on the MAPSS T2 grid \
+                 (likely DESS/MAPSS geometry or motion mismatch); refusing to publish blank maps"
+            );
+        }
+        if t2_fit.valid_fit_voxels == 0 {
+            bail!(
+                "QIBA MSK MAPSS T2 mono-exponential fitting yielded 0 valid fits across {} \
+                 projected ROI voxel(s) (all voxels hit bounds, failed R^2, or were non-decaying); \
+                 refusing to publish blank maps",
+                t2_fit.roi_voxels
+            );
+        }
         let t2_stats = compute_compartment_stats(
             &t2_proj.labels,
             &t2_fit.t_map_ms,
@@ -722,6 +758,7 @@ pub fn run_with_segmenter(
     let published = publish_derived_dicoms_with_validator(
         &ctx.workspace.derived_dir,
         &ctx.workspace.output_dir,
+        &ctx.workspace.work_dir,
         |staged| {
             validate_derived_classic_mr_files(staged, &expected_study_uid)
                 .map_err(|err| err.to_string())
@@ -736,7 +773,35 @@ pub fn run_with_segmenter(
         ctx.workspace.output_dir.display(),
         metrics_path.display()
     );
-    Ok(published)
+    let mut metrics = BTreeMap::new();
+    metrics.insert("seg_model".to_string(), serde_json::json!(seg_model));
+    metrics.insert(
+        "registration".to_string(),
+        serde_json::json!(registration_raw),
+    );
+    metrics.insert(
+        "t1rho_roi_voxels".to_string(),
+        serde_json::json!(t1rho_fit.roi_voxels),
+    );
+    metrics.insert(
+        "t1rho_valid_fit_voxels".to_string(),
+        serde_json::json!(t1rho_fit.valid_fit_voxels),
+    );
+    if let Some((_, _, ref t2_fit, _)) = t2_results {
+        metrics.insert(
+            "t2_roi_voxels".to_string(),
+            serde_json::json!(t2_fit.roi_voxels),
+        );
+        metrics.insert(
+            "t2_valid_fit_voxels".to_string(),
+            serde_json::json!(t2_fit.valid_fit_voxels),
+        );
+    }
+    Ok(EngineOutcome {
+        published,
+        published_series_uids: Vec::new(),
+        metrics,
+    })
 }
 
 fn find_role_spec<'a>(roles: &'a [InputRoleSpec], role_id: &str) -> Result<&'a InputRoleSpec> {
@@ -978,6 +1043,16 @@ mod tests {
         {
             for k in 0..6 {
                 let sv = (fp * ss).round() as u16;
+                let mut dess_px = vec![sv; 64];
+                // Bright synthetic cartilage on the region covering MAPSS voxel (col=1, row=1, k=0)
+                // so the in-process synthetic ONNX model detects a real cartilage ROI and fits T1rho.
+                if k < 3 {
+                    for r in 1..4 {
+                        for c in 1..4 {
+                            dess_px[r * 8 + c] = sv.saturating_mul(6);
+                        }
+                    }
+                }
                 write_synth_mr(SynthSlice {
                     path: &export_dir.join(format!("dess_e{ei}_s{k}.dcm")),
                     series_uid: dess_uid,
@@ -992,7 +1067,7 @@ mod tests {
                     trigger_ms: None,
                     echo_ms: *te,
                     philips_scale_slope: *ss,
-                    pixels: vec![sv; 64],
+                    pixels: dess_px,
                 });
             }
         }
@@ -1134,7 +1209,7 @@ mod tests {
             labels: dess_labels,
         };
 
-        let published = run_with_segmenter(&ctx, &seg).unwrap();
+        let published = run_with_segmenter(&ctx, &seg).unwrap().published;
         // S01 (2) + S02 (2) + S03 (2) + S04 (1) = 7 Classic MR derived DICOMs.
         assert_eq!(published.len(), 7);
 
@@ -1261,7 +1336,7 @@ mod tests {
             labels: dess_labels,
         };
 
-        let published = run_with_segmenter(&ctx, &seg).unwrap();
+        let published = run_with_segmenter(&ctx, &seg).unwrap().published;
         // S01 (2) + S02 (2) + S04 (1) = 5 files; S03 must be intentionally absent.
         assert_eq!(published.len(), 5);
         let names: Vec<String> = published
@@ -1497,7 +1572,7 @@ mod tests {
             invocation: &inv_auto,
             resolved_options: &opts_auto,
         };
-        let published = run(&ctx_auto).unwrap();
+        let published = run(&ctx_auto).unwrap().published;
         assert_eq!(published.len(), 5);
 
         // Contradictory DICOM ImageLaterality across series must fail closed even if explicit option is set.
@@ -1534,5 +1609,105 @@ mod tests {
         }
         assert!(validate_catalog_laterality_consistency(&bilateral, "auto").is_err());
         assert!(validate_catalog_laterality_consistency(&bilateral, "left").is_err());
+    }
+
+    #[test]
+    fn qiba_msk_refuses_zero_roi_and_zero_valid_fits_before_publishing() {
+        let manifest = AppManifest::load(Path::new(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../apps/qiba-msk/app.toml"
+        )))
+        .unwrap();
+
+        // Case 1: Empty cartilage segmentation -> 0 projected ROI voxels on MAPSS T1rho grid.
+        let temp1 = tempfile::tempdir().unwrap();
+        let env1 = PrideEnvironment {
+            input_root: temp1.path().join("in"),
+            output_root: temp1.path().join("out"),
+            exporter: temp1.path().join("unused"),
+        };
+        fs::create_dir_all(&env1.input_root).unwrap();
+        fs::create_dir_all(&env1.output_root).unwrap();
+        let ws1 = JobWorkspace::prepare(&env1, "job-qiba-empty-roi", "qiba-msk-work").unwrap();
+        let exp1 = ws1.input_dir.join("DICOM_0001");
+        fs::create_dir_all(&exp1).unwrap();
+        let (labels_shape, uids1) =
+            build_synthetic_qiba_fixture(&exp1, false, "2.25.5555", "2.25.5555", false);
+        let empty_labels = Array3::<u16>::zeros(labels_shape.dim());
+        let (cat1, rep1) = probe_directory(&exp1, false).unwrap();
+        let inv1 = JobInvocation::parse("job-qiba-empty-roi", &uids1, &[]).unwrap();
+        let opts1 = manifest.resolve_options(&inv1).unwrap();
+        let ctx1 = EngineContext {
+            manifest: &manifest,
+            bundle_dir: temp1.path(),
+            workspace: &ws1,
+            export_dir: &exp1,
+            catalog: &cat1,
+            probe_report: &rep1,
+            invocation: &inv1,
+            resolved_options: &opts1,
+        };
+        let err1 = run_with_segmenter(
+            &ctx1,
+            &StaticSegmenter {
+                labels: empty_labels,
+            },
+        )
+        .unwrap_err();
+        assert!(
+            format!("{err1:#}").contains("0 ROI voxels"),
+            "unexpected error for empty ROI: {err1:#}"
+        );
+        assert_eq!(fs::read_dir(&ws1.output_dir).unwrap().count(), 0);
+
+        // Case 2: Non-empty ROI placed only on constant background voxels (zero valid mono-exponential fits).
+        let temp2 = tempfile::tempdir().unwrap();
+        let env2 = PrideEnvironment {
+            input_root: temp2.path().join("in"),
+            output_root: temp2.path().join("out"),
+            exporter: temp2.path().join("unused"),
+        };
+        fs::create_dir_all(&env2.input_root).unwrap();
+        fs::create_dir_all(&env2.output_root).unwrap();
+        let ws2 = JobWorkspace::prepare(&env2, "job-qiba-zero-fits", "qiba-msk-work").unwrap();
+        let exp2 = ws2.input_dir.join("DICOM_0001");
+        fs::create_dir_all(&exp2).unwrap();
+        let (labels_shape2, uids2) =
+            build_synthetic_qiba_fixture(&exp2, false, "2.25.6666", "2.25.6666", false);
+        // Label background corner covering MAPSS voxel (col=0, row=0, k=0) completely, which has
+        // constant signal across all TSLs (non-decaying -> roi_voxels > 0, valid_fit_voxels == 0).
+        let mut bad_fit_labels = Array3::<u16>::zeros(labels_shape2.dim());
+        for k in 0..3 {
+            for r in 0..2 {
+                for c in 0..2 {
+                    bad_fit_labels[[c, r, k]] = 2;
+                }
+            }
+        }
+        let (cat2, rep2) = probe_directory(&exp2, false).unwrap();
+        let inv2 = JobInvocation::parse("job-qiba-zero-fits", &uids2, &[]).unwrap();
+        let opts2 = manifest.resolve_options(&inv2).unwrap();
+        let ctx2 = EngineContext {
+            manifest: &manifest,
+            bundle_dir: temp2.path(),
+            workspace: &ws2,
+            export_dir: &exp2,
+            catalog: &cat2,
+            probe_report: &rep2,
+            invocation: &inv2,
+            resolved_options: &opts2,
+        };
+        let err2 = run_with_segmenter(
+            &ctx2,
+            &StaticSegmenter {
+                labels: bad_fit_labels,
+            },
+        )
+        .unwrap_err();
+        assert!(
+            format!("{err2:#}").contains("0 valid fits"),
+            "unexpected error for zero valid fits: {err2:#}"
+        );
+        assert_eq!(fs::read_dir(&ws2.output_dir).unwrap().count(), 0);
     }
 }

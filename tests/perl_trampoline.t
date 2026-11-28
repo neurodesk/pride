@@ -67,4 +67,27 @@ SKIP: {
     );
 }
 
+# 5. Perl default input root and 64-char GUID cap match Rust pride-core constants.
+{
+    open my $pf, '<', $script or die "Cannot read $script: $!";
+    local $/;
+    my $perl_src = <$pf>;
+    close $pf;
+
+    my $rust_lib = File::Spec->catfile($Bin, '..', 'crates', 'pride-core', 'src', 'lib.rs');
+    open my $rf, '<', $rust_lib or die "Cannot read $rust_lib: $!";
+    my $rust_src = <$rf>;
+    close $rf;
+
+    my ($perl_root) = $perl_src =~ /\$DEFAULT_PRIDE_INPUT_ROOT\s*=\s*'([^']+)'/;
+    my ($rust_root) = $rust_src =~ /DEFAULT_PRIDE_INPUT_ROOT:\s*&str\s*=\s*r"([^"]+)"/;
+    ok(defined $perl_root && defined $rust_root, 'extracted DEFAULT_PRIDE_INPUT_ROOT from Perl and Rust');
+    is(lc($perl_root), lc($rust_root), 'Perl and Rust DEFAULT_PRIDE_INPUT_ROOT match case-insensitively');
+
+    my ($rust_max_guid) = $rust_src =~ /MAX_GUID_LEN:\s*usize\s*=\s*(\d+)/;
+    is($rust_max_guid, 64, 'Rust MAX_GUID_LEN is 64');
+    is(safe_guid_from_args('a' x 64), 'a' x 64, 'Perl accepts 64-char GUID');
+    ok(!defined safe_guid_from_args('a' x 65), 'Perl rejects 65-char GUID');
+}
+
 done_testing();

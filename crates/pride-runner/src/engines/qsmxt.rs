@@ -6,7 +6,8 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use anyhow::{bail, Context, Result};
-use pride_core::process::run_captured_status;
+use pride_core::paths::strip_windows_verbatim;
+use pride_core::process::{run_captured_status_with_timeout, DEFAULT_ENGINE_TIMEOUT};
 use pride_core::publish::publish_derived_dicoms_with_validator;
 use pride_dicom::catalog::{FrameRecord, MrStorageKind};
 use pride_dicom::grid::NiftiVolume;
@@ -18,7 +19,7 @@ use pride_dicom::writer::{
     validate_derived_classic_mr_files, write_nifti_grid_classic_series, DerivedOutputMode,
 };
 
-use super::{resolve_bundled_asset, EngineContext};
+use super::{resolve_bundled_asset, EngineContext, EngineOutcome};
 
 const QSM_IMAGE_TYPE: &str = "DERIVED\\PRIMARY\\OTHER\\QUANTITATIVE";
 const QSM_DERIVATION_DESCRIPTION: &str =
@@ -37,27 +38,39 @@ const QSMXT_PIPELINE_CONFIG_NAME: &str = "pipeline-default.toml";
 /// 3. Select the unique primary `*_Chimap.nii(.gz)` (ignoring `desc-*_Chimap`), verify BIDS
 ///    magnitude/phase provenance and patient binding, convert directly to Classic MR DICOM with
 ///    unsigned 16-bit ppm RWVM + Philips private scaling, and publish atomically to `output_dir`.
-pub fn run(ctx: &EngineContext<'_>) -> Result<Vec<PathBuf>> {
-    let qsmxt_exe = resolve_bundled_asset(ctx.manifest, ctx.bundle_dir, "qsmxt")?;
-    let dcm2niix_exe = resolve_bundled_asset(ctx.manifest, ctx.bundle_dir, "dcm2niix")?;
+pub fn run(ctx: &EngineContext<'_>) -> Result<EngineOutcome> {
+    let qsmxt_exe = strip_windows_verbatim(&resolve_bundled_asset(
+        ctx.manifest,
+        ctx.bundle_dir,
+        "qsmxt",
+    )?);
+    let dcm2niix_exe = strip_windows_verbatim(&resolve_bundled_asset(
+        ctx.manifest,
+        ctx.bundle_dir,
+        "dcm2niix",
+    )?);
 
     let bids_dir = ctx.workspace.work_dir.join("bids");
     let processed_dir = ctx.workspace.work_dir.join("processed");
+    let bids_dir_cli = strip_windows_verbatim(&bids_dir);
+    let processed_dir_cli = strip_windows_verbatim(&processed_dir);
+    let export_dir_cli = strip_windows_verbatim(ctx.export_dir);
     let convert_log = ctx.workspace.work_dir.join("dicom-convert.log");
     let validate_log = ctx.workspace.work_dir.join("qsmxt-validate.log");
     let run_log = ctx.workspace.work_dir.join("qsmxt-run.log");
 
     let envs = [(OsStr::new("QSMXT_DCM2NIIX"), dcm2niix_exe.as_os_str())];
 
-    let convert_status = run_captured_status(
+    let convert_status = run_captured_status_with_timeout(
         &qsmxt_exe,
         [
             OsStr::new("dicom-convert"),
-            ctx.export_dir.as_os_str(),
-            bids_dir.as_os_str(),
+            export_dir_cli.as_os_str(),
+            bids_dir_cli.as_os_str(),
         ],
         &envs,
         &convert_log,
+        Some(DEFAULT_ENGINE_TIMEOUT),
     )
     .context("running qsmxt dicom-convert")?;
 
@@ -70,6 +83,7 @@ pub fn run(ctx: &EngineContext<'_>) -> Result<Vec<PathBuf>> {
             convert_log.display()
         );
     }
+    let mut waived_extra_blocks = 0usize;
     if !convert_status.success() {
         if convert_status.code() != Some(1) || !log_status.is_only_nonimage_extra_failure {
             bail!(
@@ -77,6 +91,7 @@ pub fn run(ctx: &EngineContext<'_>) -> Result<Vec<PathBuf>> {
                 convert_log.display()
             );
         }
+        waived_extra_blocks = log_status.failed_blocks;
         eprintln!(
             "Waiving {} non-image [Extra] dicom-convert failure(s); review {}",
             log_status.failed_blocks,
@@ -84,11 +99,12 @@ pub fn run(ctx: &EngineContext<'_>) -> Result<Vec<PathBuf>> {
         );
     }
 
-    let validate_status = run_captured_status(
+    let validate_status = run_captured_status_with_timeout(
         &qsmxt_exe,
-        [OsStr::new("validate"), bids_dir.as_os_str()],
+        [OsStr::new("validate"), bids_dir_cli.as_os_str()],
         &envs,
         &validate_log,
+        Some(DEFAULT_ENGINE_TIMEOUT),
     )
     .context("running qsmxt validate")?;
     if !validate_status.success() {
@@ -98,18 +114,24 @@ pub fn run(ctx: &EngineContext<'_>) -> Result<Vec<PathBuf>> {
         );
     }
 
+    let config_path = optional_bundled_config(ctx.bundle_dir)?.map(|p| strip_windows_verbatim(&p));
     let mut run_args: Vec<&OsStr> = vec![
         OsStr::new("run"),
-        bids_dir.as_os_str(),
-        processed_dir.as_os_str(),
+        bids_dir_cli.as_os_str(),
+        processed_dir_cli.as_os_str(),
     ];
-    let config_path = optional_bundled_config(ctx.bundle_dir)?;
     if let Some(ref cfg) = config_path {
         run_args.push(OsStr::new("--config"));
         run_args.push(cfg.as_os_str());
     }
-    let run_status =
-        run_captured_status(&qsmxt_exe, run_args, &envs, &run_log).context("running qsmxt run")?;
+    let run_status = run_captured_status_with_timeout(
+        &qsmxt_exe,
+        run_args,
+        &envs,
+        &run_log,
+        Some(DEFAULT_ENGINE_TIMEOUT),
+    )
+    .context("running qsmxt run")?;
     if !run_status.success() {
         bail!(
             "qsmxt run failed with {run_status}; inspect {}",
@@ -194,6 +216,7 @@ pub fn run(ctx: &EngineContext<'_>) -> Result<Vec<PathBuf>> {
     let published = publish_derived_dicoms_with_validator(
         &ctx.workspace.derived_dir,
         &ctx.workspace.output_dir,
+        &ctx.workspace.work_dir,
         |staged| {
             validate_derived_classic_mr_files(staged, &expected_study_uid)
                 .map_err(|err| err.to_string())
@@ -206,7 +229,16 @@ pub fn run(ctx: &EngineContext<'_>) -> Result<Vec<PathBuf>> {
         ctx.workspace.output_dir.display(),
         ctx.workspace.derived_dir.display()
     );
-    Ok(published)
+    let mut metrics = BTreeMap::new();
+    metrics.insert(
+        "waived_nonimage_extra_blocks".to_string(),
+        serde_json::json!(waived_extra_blocks),
+    );
+    Ok(EngineOutcome {
+        published,
+        published_series_uids: Vec::new(),
+        metrics,
+    })
 }
 
 fn optional_bundled_config(bundle_dir: &Path) -> Result<Option<PathBuf>> {
@@ -586,7 +618,7 @@ exit 2
             resolved_options: &opts,
         };
 
-        let published = run(&ctx).unwrap();
+        let published = run(&ctx).unwrap().published;
         assert_eq!(published.len(), 2);
         assert!(workspace.derived_dir.join("S01_IM_0001.dcm").is_file());
         assert!(workspace.output_dir.join("S01_IM_0001.dcm").is_file());
