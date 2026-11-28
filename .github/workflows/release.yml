@@ -10,6 +10,11 @@ on:
         description: 'Release tag to publish (e.g. v0.1.0); leave empty to build and verify without publishing'
         required: false
         default: ''
+      upload_artifacts:
+        description: 'Upload verified dry-run ZIPs as workflow artifacts (ignored when publishing a tag, which always uploads)'
+        type: boolean
+        required: false
+        default: false
 
 permissions:
   contents: read
@@ -205,13 +210,14 @@ jobs:
               }
           }
 
-      - name: Upload verified release bundles (available for dry-run acceptance and publish job)
+      - name: Upload verified release bundles (for publish job or explicit dry-run upload)
+        if: needs.resolve-target.outputs.publish_tag != '' || inputs.upload_artifacts == true
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: release-bundles
           path: dist/release/*
           if-no-files-found: error
-          retention-days: 7
+          retention-days: 1
 
   publish-release:
     needs: [resolve-target, build-and-verify]
