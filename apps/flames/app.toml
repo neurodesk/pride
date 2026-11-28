@@ -16,7 +16,8 @@ allow_enhanced_mr = false
 [[inputs.roles]]
 id = "flair"
 required = true
-description_hints = ["flair"]
+description_hints = ["flair", "dark_fluid", "dark-fluid", "darkfluid"]
+exclude_hints = ["t1", "t1w", "t1_flair", "t1flair"]
 min_contrasts = 1
 
 [self_check]
@@ -30,6 +31,13 @@ default = "1"
 allowed_values = ["1", "5"]
 expose_in_xml = false
 description = "FLAMeS ensemble fold count (1 for fast single-fold inference, 5 for full ensemble)"
+
+[[options]]
+name = "allow_any_series"
+default = "false"
+allowed_values = ["false", "true"]
+expose_in_xml = false
+description = "Set allow_any_series=true in PRIDE command arguments to bypass FLAIR SeriesDescription/ProtocolName hint matching for non-standard site protocol names (override is recorded in DICOM DerivationDescription and job-summary.json)"
 
 [[outputs]]
 id = "lesions"
@@ -47,6 +55,7 @@ derivation_description = "Derived from FLAMeS white-matter lesion segmentation; 
 min_in_bounds_percent = 50
 require_nonzero_voxels = false
 timeout_secs = 3600
+role_override_option = "allow_any_series"
 
 [webapp.output]
 kind = "directory-stem-suffix"

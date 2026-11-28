@@ -44,6 +44,10 @@ pub enum DerivedOutputMode {
         series_description: String,
         image_type: String,
         derivation_description: String,
+        /// When `true`, overwrite `ImageComments (0020,4000)` on every derived slice with a
+        /// pure-ASCII series-wide non-zero label voxel count summary (used when all-zero masks are
+        /// clinically valid, e.g. FLAMeS white-matter lesion segmentation).
+        emit_voxel_count_comment: bool,
     },
     /// Continuous quantitative map (`trilinear` LPS sampling, RWVM + UCUM + Philips scaling,
     /// `PixelPaddingValue = 0` reserved for missing/outside-ROI pixels).
@@ -76,6 +80,16 @@ pub enum DerivedOutputMode {
         image_type: String,
         derivation_description: String,
     },
+}
+
+/// Format the pure-ASCII series-wide `ImageComments (0020,4000)` summary written onto `LabelMap`
+/// slices when `emit_voxel_count_comment` is enabled.
+pub fn format_label_map_voxel_count_comment(nonzero_voxels: usize) -> String {
+    if nonzero_voxels == 0 {
+        "Series-wide: 0 nonzero label voxels in derived mask (all-zero mask)".to_string()
+    } else {
+        format!("Series-wide: {nonzero_voxels} nonzero label voxels in derived mask")
+    }
 }
 
 /// Compute a legal DICOM display window `(WindowCenter, WindowWidth)` from finite rescaled
@@ -136,6 +150,7 @@ struct ValidatedSourceSlice {
 const STALE_STANDARD_TAGS: &[Tag] = &[
     tags::ECHO_TIME,
     tags::ECHO_NUMBERS,
+    tags::IMAGE_COMMENTS,
     tags::PIXEL_PADDING_VALUE,
     tags::PIXEL_PADDING_RANGE_LIMIT,
     tags::PLANAR_CONFIGURATION,
@@ -458,13 +473,21 @@ pub fn write_derived_classic_series_with_report(
             strip_stale_source_tags(&mut object);
 
             let new_sop_uid = new_uid();
-            let (series_description, image_type, derivation_description) = match mode {
+            let (series_description, image_type, derivation_description, label_comment) = match mode
+            {
                 DerivedOutputMode::LabelMap {
                     series_description,
                     image_type,
                     derivation_description,
-                }
-                | DerivedOutputMode::IntensityImage {
+                    emit_voxel_count_comment,
+                } => (
+                    series_description,
+                    image_type,
+                    derivation_description,
+                    emit_voxel_count_comment
+                        .then(|| format_label_map_voxel_count_comment(nonzero_voxels)),
+                ),
+                DerivedOutputMode::IntensityImage {
                     series_description,
                     image_type,
                     derivation_description,
@@ -479,7 +502,7 @@ pub fn write_derived_classic_series_with_report(
                     series_description,
                     image_type,
                     derivation_description,
-                } => (series_description, image_type, derivation_description),
+                } => (series_description, image_type, derivation_description, None),
             };
 
             put_str(
@@ -508,6 +531,9 @@ pub fn write_derived_classic_series_with_report(
                 VR::ST,
                 derivation_description,
             );
+            if let Some(comment) = label_comment {
+                put_str(&mut object, tags::IMAGE_COMMENTS, VR::LT, comment);
+            }
             put_str(
                 &mut object,
                 tags::INSTANCE_NUMBER,
@@ -1048,13 +1074,21 @@ pub fn write_nifti_grid_classic_series_aligned(
             strip_stale_source_tags(&mut object);
 
             let new_sop_uid = new_uid();
-            let (series_description, image_type, derivation_description) = match mode {
+            let (series_description, image_type, derivation_description, label_comment) = match mode
+            {
                 DerivedOutputMode::LabelMap {
                     series_description,
                     image_type,
                     derivation_description,
-                }
-                | DerivedOutputMode::IntensityImage {
+                    emit_voxel_count_comment,
+                } => (
+                    series_description,
+                    image_type,
+                    derivation_description,
+                    emit_voxel_count_comment
+                        .then(|| format_label_map_voxel_count_comment(nonzero_voxels)),
+                ),
+                DerivedOutputMode::IntensityImage {
                     series_description,
                     image_type,
                     derivation_description,
@@ -1069,7 +1103,7 @@ pub fn write_nifti_grid_classic_series_aligned(
                     series_description,
                     image_type,
                     derivation_description,
-                } => (series_description, image_type, derivation_description),
+                } => (series_description, image_type, derivation_description, None),
             };
 
             let ipp = [
@@ -1127,6 +1161,9 @@ pub fn write_nifti_grid_classic_series_aligned(
                 VR::ST,
                 derivation_description,
             );
+            if let Some(comment) = label_comment {
+                put_str(&mut object, tags::IMAGE_COMMENTS, VR::LT, comment);
+            }
             put_str(
                 &mut object,
                 tags::INSTANCE_NUMBER,
@@ -1381,6 +1418,7 @@ pub fn write_cell_exact_classic_series(
         });
     }
 
+    let mut nonzero_voxels = 0usize;
     let (pixel_slices, slope, intercept, rescale_type, rwvm, window, has_padding) = match mode {
         DerivedOutputMode::LabelMap { .. } => {
             let mut max_label = 0_u16;
@@ -1395,6 +1433,9 @@ pub fn write_cell_exact_classic_series(
                         } else {
                             0
                         };
+                        if code > 0 {
+                            nonzero_voxels += 1;
+                        }
                         max_label = max_label.max(code);
                         buf.push(code);
                     }
@@ -1505,13 +1546,21 @@ pub fn write_cell_exact_classic_series(
             strip_stale_source_tags(&mut object);
 
             let new_sop_uid = new_uid();
-            let (series_description, image_type, derivation_description) = match mode {
+            let (series_description, image_type, derivation_description, label_comment) = match mode
+            {
                 DerivedOutputMode::LabelMap {
                     series_description,
                     image_type,
                     derivation_description,
-                }
-                | DerivedOutputMode::IntensityImage {
+                    emit_voxel_count_comment,
+                } => (
+                    series_description,
+                    image_type,
+                    derivation_description,
+                    emit_voxel_count_comment
+                        .then(|| format_label_map_voxel_count_comment(nonzero_voxels)),
+                ),
+                DerivedOutputMode::IntensityImage {
                     series_description,
                     image_type,
                     derivation_description,
@@ -1526,7 +1575,7 @@ pub fn write_cell_exact_classic_series(
                     series_description,
                     image_type,
                     derivation_description,
-                } => (series_description, image_type, derivation_description),
+                } => (series_description, image_type, derivation_description, None),
             };
 
             put_str(
@@ -1555,6 +1604,9 @@ pub fn write_cell_exact_classic_series(
                 VR::ST,
                 derivation_description,
             );
+            if let Some(comment) = label_comment {
+                put_str(&mut object, tags::IMAGE_COMMENTS, VR::LT, comment);
+            }
             put_str(
                 &mut object,
                 tags::INSTANCE_NUMBER,
@@ -2530,6 +2582,8 @@ pub fn validate_derived_classic_mr_files_for_mode(
     mode: &DerivedOutputMode,
 ) -> Result<()> {
     validate_derived_classic_mr_files(files, expected_study_uid)?;
+    let mut recounted_label_nonzero: usize = 0;
+    let mut observed_label_comments: Vec<(PathBuf, String)> = Vec::new();
     for path in files {
         let obj = open_file(path).map_err(|source| DicomError::DicomRead {
             path: path.clone(),
@@ -2575,7 +2629,10 @@ pub fn validate_derived_classic_mr_files_for_mode(
                     }
                 }
             }
-            DerivedOutputMode::LabelMap { .. } => {
+            DerivedOutputMode::LabelMap {
+                emit_voxel_count_comment,
+                ..
+            } => {
                 let rs: Option<f64> =
                     read_trimmed_str(&obj, tags::RESCALE_SLOPE).and_then(|s| s.parse().ok());
                 let ri: Option<f64> =
@@ -2608,6 +2665,58 @@ pub fn validate_derived_classic_mr_files_for_mode(
                         detail: "LabelMap output requires WindowCenter and WindowWidth".to_string(),
                     });
                 }
+                if *emit_voxel_count_comment {
+                    let comment =
+                        read_trimmed_str(&obj, tags::IMAGE_COMMENTS).ok_or_else(|| {
+                            DicomError::InvalidAttribute {
+                                path: path.clone(),
+                                attribute: "ImageComments",
+                                detail: "missing required series-wide voxel count ImageComments"
+                                    .to_string(),
+                            }
+                        })?;
+                    if !comment.is_ascii() {
+                        return Err(DicomError::InvalidAttribute {
+                            path: path.clone(),
+                            attribute: "ImageComments",
+                            detail: "LabelMap ImageComments must be pure ASCII".to_string(),
+                        });
+                    }
+                    let pixel_elem = obj.element(tags::PIXEL_DATA).map_err(|err| {
+                        DicomError::InvalidAttribute {
+                            path: path.clone(),
+                            attribute: "PixelData",
+                            detail: format!("missing PixelData for voxel recount: {err}"),
+                        }
+                    })?;
+                    let pixel_bytes =
+                        pixel_elem
+                            .to_bytes()
+                            .map_err(|err| DicomError::InvalidAttribute {
+                                path: path.clone(),
+                                attribute: "PixelData",
+                                detail: format!(
+                                    "failed reading PixelData for voxel recount: {err}"
+                                ),
+                            })?;
+                    let (chunks, remainder) = pixel_bytes.as_chunks::<2>();
+                    if !remainder.is_empty() {
+                        return Err(DicomError::InvalidAttribute {
+                            path: path.clone(),
+                            attribute: "PixelData",
+                            detail: format!(
+                                "odd PixelData byte length {} cannot hold 16-bit labels",
+                                pixel_bytes.len()
+                            ),
+                        });
+                    }
+                    for &[lo, hi] in chunks {
+                        if u16::from_le_bytes([lo, hi]) > 0 {
+                            recounted_label_nonzero += 1;
+                        }
+                    }
+                    observed_label_comments.push((path.clone(), comment));
+                }
             }
             DerivedOutputMode::QuantitativeMap { .. } => {
                 if obj
@@ -2623,6 +2732,26 @@ pub fn validate_derived_classic_mr_files_for_mode(
                 }
             }
             DerivedOutputMode::BurnedInReport { .. } => {}
+        }
+    }
+    if matches!(
+        mode,
+        DerivedOutputMode::LabelMap {
+            emit_voxel_count_comment: true,
+            ..
+        }
+    ) {
+        let expected_comment = format_label_map_voxel_count_comment(recounted_label_nonzero);
+        for (path, comment) in observed_label_comments {
+            if comment != expected_comment {
+                return Err(DicomError::InvalidAttribute {
+                    path,
+                    attribute: "ImageComments",
+                    detail: format!(
+                        "ImageComments '{comment}' disagrees with recounted series-wide summary '{expected_comment}'"
+                    ),
+                });
+            }
         }
     }
     Ok(())
@@ -4329,6 +4458,7 @@ mod tests {
             series_description: "Labels".to_string(),
             image_type: "DERIVED\\PRIMARY\\OTHER\\SEGMENTATION".to_string(),
             derivation_description: "test".to_string(),
+            emit_voxel_count_comment: false,
         };
 
         assert!(write_derived_classic_series(
@@ -4442,6 +4572,7 @@ mod tests {
             series_description: "Labels".to_string(),
             image_type: "DERIVED\\PRIMARY\\OTHER\\SEGMENTATION".to_string(),
             derivation_description: "test".to_string(),
+            emit_voxel_count_comment: false,
         };
 
         // Mixed PatientID within the same Study/Series/FrameOfReference must fail before writing.
@@ -4833,6 +4964,7 @@ mod tests {
             series_description: "Labels".to_string(),
             image_type: "DERIVED\\PRIMARY\\LABEL".to_string(),
             derivation_description: "test".to_string(),
+            emit_voxel_count_comment: false,
         };
 
         let sop_a = new_uid();
@@ -5409,6 +5541,7 @@ mod tests {
             series_description: "Test Labels".to_string(),
             image_type: "DERIVED\\PRIMARY\\OTHER\\SEGMENTATION".to_string(),
             derivation_description: "Test".to_string(),
+            emit_voxel_count_comment: false,
         };
         let written =
             write_cell_exact_classic_series(&arr, &[src_path], &out_dir, 1, &mode).unwrap();
@@ -5734,6 +5867,7 @@ mod tests {
             series_description: "Labels".to_string(),
             image_type: "DERIVED\\PRIMARY\\OTHER\\SEGMENTATION".to_string(),
             derivation_description: "Test".to_string(),
+            emit_voxel_count_comment: false,
         };
         let rep_bad = write_derived_classic_series_with_report(
             &vol_bad_lbl,
@@ -5747,5 +5881,210 @@ mod tests {
         assert_eq!(rep_bad.invalid_in_bounds_voxels, 3);
         assert_eq!(rep_bad.valid_voxels, 5);
         assert_eq!(rep_bad.nonzero_voxels, 0);
+    }
+
+    #[test]
+    fn label_map_voxel_count_image_comments_overwrite_source_and_validate_against_pixel_recount() {
+        let dir = tempfile::tempdir().unwrap();
+        let study_uid = "2.25.99990001";
+        let series_uid = "2.25.99990002";
+        let frame_uid = "2.25.99990003";
+
+        let write_src_with_comment = |name: &str, sop: &str, z: f64| -> PathBuf {
+            let p = dir.path().join(name);
+            let mut obj = InMemDicomObject::new_empty();
+            put_str(
+                &mut obj,
+                tags::SOP_CLASS_UID,
+                VR::UI,
+                CLASSIC_MR_IMAGE_STORAGE,
+            );
+            put_str(&mut obj, tags::SOP_INSTANCE_UID, VR::UI, sop);
+            put_str(&mut obj, tags::STUDY_INSTANCE_UID, VR::UI, study_uid);
+            put_str(&mut obj, tags::SERIES_INSTANCE_UID, VR::UI, series_uid);
+            put_str(&mut obj, tags::FRAME_OF_REFERENCE_UID, VR::UI, frame_uid);
+            put_str(&mut obj, tags::MODALITY, VR::CS, "MR");
+            put_str(&mut obj, tags::PATIENT_ID, VR::LO, "CMT_PAT");
+            put_str(&mut obj, tags::PATIENT_NAME, VR::PN, "CMT^TEST");
+            put_str(&mut obj, tags::IMAGE_TYPE, VR::CS, "ORIGINAL\\PRIMARY");
+            put_str(&mut obj, tags::SERIES_DESCRIPTION, VR::LO, "3D_FLAIR");
+            put_str(
+                &mut obj,
+                tags::IMAGE_COMMENTS,
+                VR::LT,
+                "INHERITED SOURCE COMMENT",
+            );
+            put_str(&mut obj, tags::INSTANCE_NUMBER, VR::IS, "1");
+            put_str(
+                &mut obj,
+                tags::IMAGE_POSITION_PATIENT,
+                VR::DS,
+                format!("0\\0\\{z}"),
+            );
+            put_str(
+                &mut obj,
+                tags::IMAGE_ORIENTATION_PATIENT,
+                VR::DS,
+                "1\\0\\0\\0\\1\\0",
+            );
+            put_str(&mut obj, tags::PIXEL_SPACING, VR::DS, "1\\1");
+            put_str(&mut obj, tags::SLICE_THICKNESS, VR::DS, "1");
+            put_str(
+                &mut obj,
+                tags::PHOTOMETRIC_INTERPRETATION,
+                VR::CS,
+                "MONOCHROME2",
+            );
+            put_u16(&mut obj, tags::ROWS, 2);
+            put_u16(&mut obj, tags::COLUMNS, 2);
+            put_u16(&mut obj, tags::SAMPLES_PER_PIXEL, 1);
+            put_u16(&mut obj, tags::BITS_ALLOCATED, 16);
+            put_u16(&mut obj, tags::BITS_STORED, 16);
+            put_u16(&mut obj, tags::HIGH_BIT, 15);
+            put_u16(&mut obj, tags::PIXEL_REPRESENTATION, 0);
+            obj.put_element(DataElement::new(
+                tags::PIXEL_DATA,
+                VR::OW,
+                PrimitiveValue::U16(vec![100; 4].into()),
+            ));
+            obj.with_meta(
+                FileMetaTableBuilder::new()
+                    .transfer_syntax(uids::EXPLICIT_VR_LITTLE_ENDIAN)
+                    .media_storage_sop_class_uid(CLASSIC_MR_IMAGE_STORAGE)
+                    .media_storage_sop_instance_uid(sop),
+            )
+            .unwrap()
+            .write_to_file(&p)
+            .unwrap();
+            p
+        };
+
+        let src0 = write_src_with_comment("s0.dcm", "2.25.99990010", 0.0);
+        let src1 = write_src_with_comment("s1.dcm", "2.25.99990011", 1.0);
+
+        let mut hdr = nifti::NiftiHeader {
+            dim: [3, 2, 2, 2, 1, 1, 1, 1],
+            datatype: 16,
+            bitpix: 32,
+            pixdim: [1.0, 1.0, 1.0, 1.0, 0.0, 0.0, 0.0, 0.0],
+            sform_code: 1,
+            srow_x: [-1.0, 0.0, 0.0, 0.0],
+            srow_y: [0.0, -1.0, 0.0, 0.0],
+            srow_z: [0.0, 0.0, 1.0, 0.0],
+            ..nifti::NiftiHeader::default()
+        };
+        hdr.scl_slope = 1.0;
+
+        let mode = DerivedOutputMode::LabelMap {
+            series_description: "FLAMeS WM lesion mask".to_string(),
+            image_type: "DERIVED\\PRIMARY\\OTHER\\SEGMENTATION".to_string(),
+            derivation_description: "FLAMeS".to_string(),
+            emit_voxel_count_comment: true,
+        };
+
+        // 1. All-zero mask: every slice overwrites inherited comment with explicit 0-voxel summary.
+        let nii_zero = dir.path().join("zero.nii");
+        let arr_zero = ndarray::Array3::<f32>::zeros((2, 2, 2));
+        nifti::writer::WriterOptions::new(&nii_zero)
+            .reference_header(&hdr)
+            .write_nifti(&arr_zero)
+            .unwrap();
+        let vol_zero = NiftiVolume::read(&nii_zero).unwrap();
+        let rep_zero = write_derived_classic_series_with_report(
+            &vol_zero,
+            &[src0.clone(), src1.clone()],
+            &dir.path().join("out_zero"),
+            1,
+            &mode,
+        )
+        .unwrap();
+        validate_derived_classic_mr_files_for_mode(&rep_zero.files, study_uid, &mode).unwrap();
+        for f in &rep_zero.files {
+            let obj = open_file(f).unwrap();
+            assert_eq!(
+                read_trimmed_str(&obj, tags::IMAGE_COMMENTS).as_deref(),
+                Some("Series-wide: 0 nonzero label voxels in derived mask (all-zero mask)")
+            );
+        }
+
+        // 2. Positive mask (3 nonzero voxels across 2 slices): every slice reports series total 3.
+        let nii_pos = dir.path().join("pos.nii");
+        let mut arr_pos = ndarray::Array3::<f32>::zeros((2, 2, 2));
+        arr_pos[[0, 0, 0]] = 1.0;
+        arr_pos[[1, 0, 1]] = 1.0;
+        arr_pos[[1, 1, 1]] = 2.0;
+        nifti::writer::WriterOptions::new(&nii_pos)
+            .reference_header(&hdr)
+            .write_nifti(&arr_pos)
+            .unwrap();
+        let vol_pos = NiftiVolume::read(&nii_pos).unwrap();
+        let rep_pos = write_derived_classic_series_with_report(
+            &vol_pos,
+            &[src0.clone(), src1.clone()],
+            &dir.path().join("out_pos"),
+            1,
+            &mode,
+        )
+        .unwrap();
+        validate_derived_classic_mr_files_for_mode(&rep_pos.files, study_uid, &mode).unwrap();
+        for f in &rep_pos.files {
+            let obj = open_file(f).unwrap();
+            assert_eq!(
+                read_trimmed_str(&obj, tags::IMAGE_COMMENTS).as_deref(),
+                Some("Series-wide: 3 nonzero label voxels in derived mask")
+            );
+        }
+
+        // 3. Cell-exact path honors emit_voxel_count_comment identically.
+        let ce_files = write_cell_exact_classic_series(
+            &arr_pos,
+            &[src0.clone(), src1.clone()],
+            &dir.path().join("out_ce"),
+            1,
+            &mode,
+        )
+        .unwrap();
+        validate_derived_classic_mr_files_for_mode(&ce_files, study_uid, &mode).unwrap();
+
+        // 3b. When emit_voxel_count_comment is false, stale source ImageComments must be stripped.
+        let no_comment_mode = DerivedOutputMode::LabelMap {
+            series_description: "Labels".to_string(),
+            image_type: "DERIVED\\PRIMARY\\OTHER\\SEGMENTATION".to_string(),
+            derivation_description: "Labels".to_string(),
+            emit_voxel_count_comment: false,
+        };
+        let rep_nc = write_derived_classic_series_with_report(
+            &vol_pos,
+            &[src0, src1],
+            &dir.path().join("out_no_comment"),
+            1,
+            &no_comment_mode,
+        )
+        .unwrap();
+        for f in &rep_nc.files {
+            let obj = open_file(f).unwrap();
+            assert!(
+                obj.element(tags::IMAGE_COMMENTS).is_err(),
+                "stale source ImageComments must be stripped when emit_voxel_count_comment is false"
+            );
+        }
+
+        // 4. Tampering ImageComments on one slice so it disagrees with PixelData must fail validation.
+        let mut tampered = open_file(&rep_pos.files[0]).unwrap();
+        put_str(
+            &mut tampered,
+            tags::IMAGE_COMMENTS,
+            VR::LT,
+            "Series-wide: 999 nonzero label voxels in derived mask",
+        );
+        let tampered_path = dir.path().join("tampered_s0.dcm");
+        tampered.write_to_file(&tampered_path).unwrap();
+        let err = validate_derived_classic_mr_files_for_mode(
+            &[tampered_path, rep_pos.files[1].clone()],
+            study_uid,
+            &mode,
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("ImageComments"), "got {err}");
     }
 }

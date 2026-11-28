@@ -607,6 +607,7 @@ exit 2
         ];
 
         let opts = BTreeMap::new();
+        let role_override_applied = std::sync::atomic::AtomicBool::new(false);
         let ctx = EngineContext {
             manifest: &manifest,
             bundle_dir: &bundle,
@@ -616,6 +617,7 @@ exit 2
             probe_report: &probe_report,
             invocation: &invocation,
             resolved_options: &opts,
+            role_override_applied: &role_override_applied,
         };
 
         let published = run(&ctx).unwrap().published;

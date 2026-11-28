@@ -8,88 +8,36 @@ Philips PRIDE scanner host with no VC++ runtime or with Visual C++ 2015-2019 14.
   1. Negative control: copies the bundled webapp tree, removes the 8 app-local VC++ 14.40+ DLLs
      next to `onnxruntime_binding.node`, and asserts `<app>.exe self-check` fails with
      `ERR_DLOPEN_FAILED`.
-  2. Positive bundle check: runs `pride-runner.exe self-check --manifest app.toml`, verifies
-     bundled `dcm2niix.exe -v`, and executes real inference on a synthetic 32x32x32 NIfTI-1 phantom.
+  2. Positive bundle check: runs `pride-runner.exe self-check`, verifies bundled `dcm2niix.exe -v`,
+     validates the mounted asymmetric Classic MR DICOM phantom with `pride-runner.exe check-source`,
+     and executes full `pride-runner.exe replay` (DICOM -> dcm2niix -> webapp CLI -> Classic MR
+     DICOM publication + `job-summary.json` assertions) in a fresh container-local workspace.
 - For `-App synthsr`:
-  1. Negative control: copies the bundled `synthsr\` tree, removes the 8 app-local VC++ 14.40+ DLLs,
-     and asserts `synthsr.exe --self-check` fails due to missing VC++ runtime DLLs / entry points.
-  2. Positive bundle check: runs `pride-runner.exe self-check --manifest app.toml`, verifies
-     bundled `dcm2niix.exe -v`, and executes real CPU inference on a synthetic 32x32x32 NIfTI-1 phantom.
-- For `-App n4`:
-  Runs `pride-runner.exe self-check --manifest app.toml`, verifies bundled `dcm2niix.exe -v`, and
-  executes real N4 bias correction on a synthetic 32x32x32 NIfTI-1 phantom (`input_desc-n4.nii.gz`).
+  1. Negative control: verifies `dxgi.dll`, removes the 8 app-local VC++ 14.40+ DLLs, and asserts
+     `synthsr.exe --self-check` fails due to missing VC++ runtime DLLs / entry points.
+  2. Positive bundle check: `self-check`, `dcm2niix.exe -v`, `check-source`, and full
+     `pride-runner.exe replay` (`nifti-grid` 1 mm isotropic derived Classic MR DICOM).
+- For `-App n4` and `-App brainchop`:
+  Pure-WASM zero-DLL bundles: runs `self-check`, `dcm2niix.exe -v`, `check-source`, and full
+  `pride-runner.exe replay` (`model=mindmap-fast` for `brainchop`, plus physical LPS centroid
+  preservation check on `n4` output via `make_phantom.exe --verify-centroid`).
 - For `-App qsmxt`:
   Runs the DLL-removal negative control (on `none`), `pride-runner.exe self-check --manifest app.toml`,
   `dcm2niix.exe -v`, and `qsmxt.exe` subcommand CLI contract checks.
 #>
 param(
-    [ValidateSet('synthseg', 'qsmxt', 'synthsr', 'flames', 'n4')]
+    [ValidateSet('synthseg', 'qsmxt', 'synthsr', 'flames', 'n4', 'brainchop')]
     [string]$App = 'synthseg',
     [ValidateSet('none', 'vc2019')]
     [string]$SystemRuntime = 'none',
     [string]$Bundle = 'C:\e2e\bundle',
+    [string]$PhantomDir = '',
+    [string]$VerifierExe = 'C:\e2e\tools\make_phantom.exe',
     [switch]$SkipRamCheck
 )
 
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
-
-function Write-SyntheticNifti32Gz([string]$DestinationPath) {
-    # Build a valid gzipped 32x32x32 float32 NIfTI-1 volume (`input.nii.gz`, matching production
-    # `dcm2niix -z i -f input`) with 1 mm RAS sform so real webapp CLIs execute end-to-end.
-    $N = 32
-    $Header = New-Object byte[] 352
-    [Array]::Copy([BitConverter]::GetBytes([int]348), 0, $Header, 0, 4)          # sizeof_hdr
-    [Array]::Copy([BitConverter]::GetBytes([int16]3), 0, $Header, 40, 2)         # dim[0]=3
-    [Array]::Copy([BitConverter]::GetBytes([int16]$N), 0, $Header, 42, 2)        # dim[1]=32
-    [Array]::Copy([BitConverter]::GetBytes([int16]$N), 0, $Header, 44, 2)        # dim[2]=32
-    [Array]::Copy([BitConverter]::GetBytes([int16]$N), 0, $Header, 46, 2)        # dim[3]=32
-    [Array]::Copy([BitConverter]::GetBytes([int16]16), 0, $Header, 70, 2)        # datatype=FLOAT32
-    [Array]::Copy([BitConverter]::GetBytes([int16]32), 0, $Header, 72, 2)        # bitpix=32
-    [Array]::Copy([BitConverter]::GetBytes([single]1.0), 0, $Header, 76, 4)      # pixdim[0]=1
-    [Array]::Copy([BitConverter]::GetBytes([single]1.0), 0, $Header, 80, 4)      # pixdim[1]=1 mm
-    [Array]::Copy([BitConverter]::GetBytes([single]1.0), 0, $Header, 84, 4)      # pixdim[2]=1 mm
-    [Array]::Copy([BitConverter]::GetBytes([single]1.0), 0, $Header, 88, 4)      # pixdim[3]=1 mm
-    [Array]::Copy([BitConverter]::GetBytes([single]352.0), 0, $Header, 108, 4)   # vox_offset=352
-    [Array]::Copy([BitConverter]::GetBytes([single]1.0), 0, $Header, 112, 4)     # scl_slope=1
-    $Header[123] = 2                                                             # xyzt_units=mm
-    [Array]::Copy([BitConverter]::GetBytes([int16]1), 0, $Header, 254, 2)        # sform_code=1
-    [Array]::Copy([BitConverter]::GetBytes([single]1.0), 0, $Header, 280, 4)     # srow_x[0]=1
-    [Array]::Copy([BitConverter]::GetBytes([single]1.0), 0, $Header, 300, 4)     # srow_y[1]=1
-    [Array]::Copy([BitConverter]::GetBytes([single]1.0), 0, $Header, 320, 4)     # srow_z[2]=1
-    [Array]::Copy([Text.Encoding]::ASCII.GetBytes("n+1`0"), 0, $Header, 344, 4)  # magic="n+1\0"
-
-    $VoxelCount = $N * $N * $N
-    $VoxelBytes = New-Object byte[] ($VoxelCount * 4)
-    $Idx = 0
-    for ($z = 0; $z -lt $N; $z++) {
-        $dz = $z - 15.5
-        for ($y = 0; $y -lt $N; $y++) {
-            $dy = $y - 15.5
-            for ($x = 0; $x -lt $N; $x++) {
-                $dx = $x - 15.5
-                $r2 = $dx * $dx + $dy * $dy + $dz * $dz
-                $val = if ($r2 -lt 100.0) { [single]500.0 } elseif ($r2 -lt 196.0) { [single]250.0 } else { [single]0.0 }
-                [Array]::Copy([BitConverter]::GetBytes($val), 0, $VoxelBytes, $Idx, 4)
-                $Idx += 4
-            }
-        }
-    }
-    $FileStream = [IO.File]::Create($DestinationPath)
-    try {
-        $GzipStream = New-Object System.IO.Compression.GZipStream($FileStream, [System.IO.Compression.CompressionLevel]::Optimal)
-        try {
-            $GzipStream.Write($Header, 0, $Header.Length)
-            $GzipStream.Write($VoxelBytes, 0, $VoxelBytes.Length)
-        }
-        finally {
-            $GzipStream.Dispose()
-        }
-    }
-    finally {
-        $FileStream.Dispose()
-    }
-}
 
 function Remove-VcRuntimeDlls([string]$DirectoryPath) {
     Get-ChildItem -LiteralPath $DirectoryPath -File |
@@ -116,13 +64,16 @@ if (Test-Path -LiteralPath $SystemMsvcp) {
 "Windows: $([Environment]::OSVersion.VersionString)"
 
 $PackageDirMap = @{
-    'synthseg' = 'inlineSynthSegPride'
-    'synthsr'  = 'inlineSynthSRPride'
-    'flames'   = 'inlineFLAMeSPride'
-    'n4'       = 'inlineN4Pride'
-    'qsmxt'    = 'inlineQSMxTPride'
+    'synthseg'  = 'inlineSynthSegPride'
+    'synthsr'   = 'inlineSynthSRPride'
+    'flames'    = 'inlineFLAMeSPride'
+    'n4'        = 'inlineN4Pride'
+    'brainchop' = 'inlineBrainchopPride'
+    'qsmxt'     = 'inlineQSMxTPride'
 }
 $PackageDir = Join-Path $Bundle $PackageDirMap[$App]
+$RunnerExe = Join-Path $PackageDir 'pride-runner.exe'
+$ManifestPath = Join-Path $PackageDir 'app.toml'
 $OrtBindingRel = 'app\node_modules\onnxruntime-node\bin\napi-v6\win32\x64'
 
 if ($App -eq 'synthseg' -or $App -eq 'flames') {
@@ -176,10 +127,11 @@ elseif ($App -eq 'synthsr') {
     }
     "Negative control failed as expected without app-local VC++ DLLs (exit $NegExit)"
 }
-elseif ($App -eq 'n4') {
-    # n4.exe, runtime/node.exe, and dcm2niix.exe (v1.0.20261029) are statically linked with zero
-    # VC++ runtime imports; positive execution in a clean Server Core container proves zero CRT dependency.
-    '--- Static/WASM bundle (n4): no VC++ DLL dependency expected; verifying directly on container'
+elseif ($App -in @('n4', 'brainchop')) {
+    # n4.exe, brainchop.exe, runtime/node.exe, and dcm2niix.exe (v1.0.20261029) are statically
+    # linked with zero VC++ runtime imports; positive execution in a clean Server Core container
+    # proves zero CRT dependency.
+    "--- Static/WASM bundle ($App): no VC++ DLL dependency expected; verifying directly on container"
 }
 elseif ($App -eq 'qsmxt') {
     if ($SystemRuntime -eq 'none') {
@@ -203,11 +155,11 @@ elseif ($App -eq 'qsmxt') {
 }
 
 '--- Positive check: pride-runner.exe self-check on unmodified bundle'
-$SelfCheckArgs = @('self-check', '--manifest', (Join-Path $PackageDir 'app.toml'))
+$SelfCheckArgs = @('self-check', '--manifest', $ManifestPath)
 if ($SkipRamCheck) {
     $SelfCheckArgs += '--skip-ram-check'
 }
-& (Join-Path $PackageDir 'pride-runner.exe') @SelfCheckArgs
+& $RunnerExe @SelfCheckArgs
 if ($LASTEXITCODE -ne 0) {
     throw "Bundled pride-runner.exe self-check failed with exit code $LASTEXITCODE"
 }
@@ -225,44 +177,117 @@ if ($D2nExit -ne 3 -or $D2nOut -notmatch 'dcm2niiX') {
 if ($App -ne 'qsmxt' -and $D2nOut -notmatch 'v1\.0\.20261029') {
     throw "Unexpected dcm2niix.exe version for $App bundle: $D2nOut"
 }
-"Bundled dcm2niix.exe smoke check passed (exit 3)."
+'Bundled dcm2niix.exe smoke check passed (exit 3).'
 
-if ($App -in @('synthseg', 'synthsr', 'flames', 'n4')) {
-    "--- Positive check: real $App execution on synthetic 32x32x32 NIfTI-1 phantom"
-    $SmokeRoot = "C:\e2e\smoke-$App"
-    if (Test-Path -LiteralPath $SmokeRoot) {
-        Remove-Item -LiteralPath $SmokeRoot -Recurse -Force
+if ($App -in @('synthseg', 'synthsr', 'flames', 'n4', 'brainchop')) {
+    $DefaultPhantomMap = @{
+        'synthseg'  = 'C:\e2e\phantoms\brain-160mm'
+        'n4'        = 'C:\e2e\phantoms\brain-160mm'
+        'brainchop' = 'C:\e2e\phantoms\brain-160mm'
+        'flames'    = 'C:\e2e\phantoms\flair-160mm'
+        'synthsr'   = 'C:\e2e\phantoms\t1w-32mm'
     }
-    $SmokeOutDir = Join-Path $SmokeRoot 'out'
-    New-Item -ItemType Directory -Force $SmokeOutDir | Out-Null
-    $SmokeNii = Join-Path $SmokeRoot 'input.nii.gz'
-    Write-SyntheticNifti32Gz $SmokeNii
+    $EffectivePhantomDir = if ([string]::IsNullOrWhiteSpace($PhantomDir)) { $DefaultPhantomMap[$App] } else { $PhantomDir }
+    if (-not (Test-Path -LiteralPath $EffectivePhantomDir -PathType Container)) {
+        throw "Asymmetric Classic MR phantom directory not found for ${App}: $EffectivePhantomDir"
+    }
 
-    switch ($App) {
-        'synthseg' {
-            $ExpectedOut = Join-Path $SmokeOutDir 'input_synthseg.nii.gz'
-            & (Join-Path $PackageDir 'synthseg\synthseg.exe') $SmokeNii $SmokeOutDir --no-ct --offline --mode fast
-        }
-        'synthsr' {
-            $ExpectedOut = Join-Path $SmokeOutDir 'input_synthsr.nii.gz'
-            & (Join-Path $PackageDir 'synthsr\synthsr.exe') $SmokeNii $ExpectedOut --device cpu
-        }
-        'flames' {
-            $ExpectedOut = Join-Path $SmokeOutDir 'input_lesions.nii'
-            & (Join-Path $PackageDir 'flames\flames.exe') $SmokeNii $SmokeOutDir --offline --folds 1
-        }
-        'n4' {
-            $ExpectedOut = Join-Path $SmokeOutDir 'input_desc-n4.nii.gz'
-            & (Join-Path $PackageDir 'n4\n4.exe') $SmokeNii $SmokeOutDir
-        }
-    }
+    "--- Positive check: pride-runner.exe check-source on $EffectivePhantomDir"
+    & $RunnerExe check-source $EffectivePhantomDir
     if ($LASTEXITCODE -ne 0) {
-        throw "Real $App smoke execution failed with exit code $LASTEXITCODE"
+        throw "pride-runner.exe check-source failed for $EffectivePhantomDir (exit $LASTEXITCODE)"
     }
-    if (-not (Test-Path -LiteralPath $ExpectedOut -PathType Leaf) -or (Get-Item -LiteralPath $ExpectedOut).Length -eq 0) {
-        throw "Real $App did not emit expected output file $ExpectedOut"
+
+    # Use a fresh container-local workspace so sequential `none` and `vc2019` runs never collide
+    # on the shared host-mounted C:\e2e bind directory.
+    $ReplayBase = "C:\replay\$App-$SystemRuntime"
+    if (Test-Path -LiteralPath $ReplayBase) {
+        Remove-Item -LiteralPath $ReplayBase -Recurse -Force
     }
-    "Real $App smoke execution produced $ExpectedOut ($((Get-Item -LiteralPath $ExpectedOut).Length) bytes)."
+    New-Item -ItemType Directory -Force $ReplayBase | Out-Null
+    $ReplayOut = Join-Path $ReplayBase 'out'
+    $ReplayWork = "$ReplayOut.work"
+
+    $ReplayArgs = @(
+        'replay',
+        '--manifest', $ManifestPath,
+        '--input-dir', $EffectivePhantomDir,
+        '--output-dir', $ReplayOut
+    )
+    if ($SkipRamCheck) {
+        $ReplayArgs += '--skip-ram-check'
+    }
+    if ($App -eq 'brainchop') {
+        # Trailing positional options MUST follow all flags (clap trailing_var_arg).
+        $ReplayArgs += 'model=mindmap-fast'
+    }
+
+    "--- Positive check: full pride-runner.exe replay for $App ($SystemRuntime)"
+    $Sw = [Diagnostics.Stopwatch]::StartNew()
+    & $RunnerExe @ReplayArgs
+    $ReplayExit = $LASTEXITCODE
+    $Sw.Stop()
+    if ($ReplayExit -ne 0) {
+        $SummaryOnFail = Join-Path $ReplayWork 'job-summary.json'
+        if (Test-Path -LiteralPath $SummaryOnFail -PathType Leaf) {
+            Write-Host '--- Failure job-summary.json ---'
+            Get-Content -LiteralPath $SummaryOnFail
+        }
+        throw "pride-runner.exe replay failed for $App ($SystemRuntime) with exit code $ReplayExit after $([math]::Round($Sw.Elapsed.TotalSeconds, 1))s"
+    }
+
+    $PublishedAll = @(Get-ChildItem -LiteralPath $ReplayOut -Force)
+    $PublishedDicoms = @($PublishedAll | Where-Object { -not $_.PSIsContainer -and $_.Name -match '^S01_IM_\d{4}\.dcm$' })
+    if ($PublishedAll.Count -eq 0 -or $PublishedDicoms.Count -ne $PublishedAll.Count) {
+        throw "Published directory $ReplayOut must contain only S01_IM_XXXX.dcm files (found $($PublishedAll.Count) items, $($PublishedDicoms.Count) matching)"
+    }
+    if ($App -eq 'synthsr') {
+        if ($PublishedDicoms.Count -lt 32) {
+            throw "Expected at least 32 derived Classic MR DICOM slices for $App nifti-grid output, found $($PublishedDicoms.Count)"
+        }
+    }
+    elseif ($PublishedDicoms.Count -ne 32) {
+        throw "Expected 32 derived Classic MR DICOM slices for $App, found $($PublishedDicoms.Count)"
+    }
+
+    $SummaryPath = Join-Path $ReplayWork 'job-summary.json'
+    if (-not (Test-Path -LiteralPath $SummaryPath -PathType Leaf)) {
+        throw "Expected job-summary.json at $SummaryPath"
+    }
+    $Summary = Get-Content -LiteralPath $SummaryPath -Raw -Encoding UTF8 | ConvertFrom-Json
+    if ($Summary.status -ne 'succeeded') {
+        throw "Unexpected job-summary status for ${App}: $($Summary.status)"
+    }
+    if ($Summary.app_id -ne $App) {
+        throw "Unexpected job-summary app_id: expected '$App', got '$($Summary.app_id)'"
+    }
+    if ([int]$Summary.published_file_count -ne $PublishedDicoms.Count) {
+        throw "job-summary published_file_count ($($Summary.published_file_count)) disagrees with disk count ($($PublishedDicoms.Count))"
+    }
+    $InBounds = [double]$Summary.metrics.in_bounds_fraction
+    if ($InBounds -lt 0.5) {
+        throw "job-summary metrics.in_bounds_fraction ($InBounds) is below 0.5 for $App"
+    }
+    $NonzeroVoxels = [int]$Summary.metrics.nonzero_voxels
+    if ($App -ne 'flames' -and $NonzeroVoxels -le 0) {
+        throw "Expected nonzero_voxels > 0 for $App replay, got $NonzeroVoxels"
+    }
+    if ($App -eq 'brainchop' -and $Summary.metrics.option_model -ne 'mindmap-fast') {
+        throw "Expected brainchop job-summary metrics.option_model = 'mindmap-fast', got '$($Summary.metrics.option_model)'"
+    }
+
+    if ($App -eq 'n4') {
+        if (-not (Test-Path -LiteralPath $VerifierExe -PathType Leaf)) {
+            throw "Required geometry verifier executable not found for n4 check: $VerifierExe"
+        }
+        "--- Geometry check: verifying physical LPS centroid and bright-landmark preservation for n4 output"
+        & $VerifierExe --verify-centroid $EffectivePhantomDir $ReplayOut 4.0
+        if ($LASTEXITCODE -ne 0) {
+            throw "Physical LPS centroid/landmark verification failed for n4 replay output (exit $LASTEXITCODE)"
+        }
+    }
+
+    "Real $App replay ($SystemRuntime) succeeded in $([math]::Round($Sw.Elapsed.TotalSeconds, 1))s: $($PublishedDicoms.Count) DICOMs, in_bounds_fraction=$([math]::Round($InBounds, 4)), nonzero_voxels=$NonzeroVoxels."
 }
 else {
     '--- Positive check: real qsmxt.exe subcommand CLI contract smoke checks'

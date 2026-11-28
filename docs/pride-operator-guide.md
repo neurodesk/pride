@@ -13,7 +13,7 @@ Philips PRIDE scanner hosts are offline Windows systems with a fixed folder cont
 | Path on Philips Host | Purpose |
 | :--- | :--- |
 | `E:\Research\PRIDE` (mapped to `G:\Patch` / `G:\Pride`) | Root deployment directory for PRIDE packages and `packageconfiguration\` XML files. |
-| `G:\Pride\<install_dir>\` | Per-app installation folder (`inlineNeurodeskProbe`, `inlineSynthSegPride`, `inlineSynthSRPride`, `inlineFLAMeSPride`, `inlineN4Pride`, `inlineQSMxTPride`, `inlineQibaMskPride`). |
+| `G:\Pride\<install_dir>\` | Per-app installation folder (`inlineNeurodeskProbe`, `inlineSynthSegPride`, `inlineSynthSRPride`, `inlineFLAMeSPride`, `inlineN4Pride`, `inlineBrainchopPride`, `inlineQSMxTPride`, `inlineQibaMskPride`). |
 | `G:\Pride\packageconfiguration\<App>.xml` | PRIDE XML package registration file (generated from `app.toml`). |
 | `C:\Program Files (x86)\PMS\Mipnet91x64\PrideImportExport_win_cs.exe` | Philips PRIDE DICOM import/export utility (installed by Philips PRIDE). |
 | `G:\Pride\PrideInternalInputseries\<guid>\` | Per-job input workspace: contains `pride-launch.log`, `DICOM_<id>\`, and `<app>-work\`. |
@@ -28,7 +28,8 @@ Philips PRIDE scanner hosts are offline Windows systems with a fixed folder cont
 | **SynthSeg 2.0** (`synthseg`) | `inlineSynthSegPride` | 8 GiB | App-local pinned VC++ 14.44.35211.0 DLLs bundled in `inlineSynthSegPride\` and `synthseg\app\node_modules\onnxruntime-node\bin\napi-v6\win32\x64\` | 1–4 min (`fast`) |
 | **SynthSR** (`synthsr`) | `inlineSynthSRPride` | 12 GiB | App-local pinned VC++ 14.44.35211.0 DLLs bundled in `inlineSynthSRPride\` and `synthsr\` (note: `synthsr.exe` also links Windows `dxgi.dll` at load time, present on Desktop Windows scanner consoles) | 2–6 min (CPU) |
 | **FLAMeS** (`flames`) | `inlineFLAMeSPride` | 8 GiB | App-local pinned VC++ 14.44.35211.0 DLLs bundled in `inlineFLAMeSPride\` and `flames\app\node_modules\onnxruntime-node\bin\napi-v6\win32\x64\` | 1–5 min (`folds=1`) / 5–20 min (`folds=5`) |
-| **N4 Bias Correction** (`n4`) | `inlineN4Pride` | 4 GiB | None (pure WASM + static Node launcher + static `dcm2niix.exe`) | 1–3 min |
+| **N4 Bias Correction** (`n4`) | `inlineN4Pride` | 4 GiB | None (pure WASM + static Node launcher + static `dcm2niix.exe`; zero `.dll`/`.node` files) | 1–3 min |
+| **Brainchop** (`brainchop`) | `inlineBrainchopPride` | 6 GiB | None (pure WASM + static Node launcher + static `dcm2niix.exe`; zero `.dll`/`.node` files) | 1–5 min |
 | **QIBA MSK** (`qiba-msk`) | `inlineQibaMskPride` | 4 GiB | None (pure-Rust `tract-onnx`, `+crt-static`) | 1–3 min |
 
 ---
@@ -107,13 +108,20 @@ Select the required input series in the PRIDE browser and launch the correspondi
 - **Clinical / Research Warning:** SynthSR generates synthetic anatomy and **may alter or fill focal lesions**. Never use synthetic images for diagnostic interpretation; always retain and review the original acquired scan.
 
 ### `Inline FLAMeS Pride` (`FLAMeS.xml`)
-- **Select:** **Exactly 1** Classic MR FLAIR brain series.
-- **Options:** `folds=1` (default, fast single-fold) or `folds=5` (full 5-fold ensemble; wall-clock timeout extended to 3600 s).
-- **Output:** `S01_IM_0001.dcm` .. — derived Classic MR white-matter lesion mask (`FLAMeS WM lesion mask`) resampled onto the source FLAIR slices. Healthy brains with 0 detected lesions legitimately publish an all-zero label mask, whereas `NaN`, non-integer, or physically shifted outputs are rejected before publication.
+- **Select:** **Exactly 1** Classic MR T2-FLAIR brain series (`SeriesDescription` or `ProtocolName` matching `flair`, `dark_fluid`, `dark-fluid`, or `darkfluid`, and excluding T1-FLAIR series such as `T1W_FLAIR`).
+- **Options:**
+  - `folds=1` (default, fast single-fold) or `folds=5` (full 5-fold ensemble; wall-clock timeout extended to 3600 s).
+  - `allow_any_series=true` (default `false`, hidden from XML by default): if a valid T2-FLAIR acquisition uses a non-standard site protocol name that does not match the built-in hints, type `allow_any_series=true` in the PRIDE command arguments field before launching. This bypasses **both positive and negative** `SeriesDescription`/`ProtocolName` hint matching (including the T1-FLAIR exclusion), while preserving single-series, Classic MR, structural role (`min_contrasts`), geometry, and integrity gates, and permanently records the override in both DICOM `DerivationDescription (0008,2111)` (`[role check overridden: allow_any_series=true]`) and `<work_dir>\job-summary.json` (`metrics.role_override_requested` and `metrics.role_check_overridden`, recorded on both success and failure without overstating pre-role failures).
+- **Output:** `S01_IM_0001.dcm` .. — derived Classic MR white-matter lesion mask (`FLAMeS WM lesion mask`) resampled onto the source FLAIR slices. Healthy brains with 0 detected lesions legitimately publish an all-zero label mask, whereas `NaN`, non-integer, or physically shifted outputs are rejected before publication. Every derived slice overwrites `ImageComments (0020,4000)` with a pure-ASCII series-wide voxel count summary (`Series-wide: 0 nonzero label voxels in derived mask (all-zero mask)` or `Series-wide: <N> nonzero label voxels in derived mask`) cross-checked against staged pixel data before publishing; note that `ImageComments` is optional DICOM metadata whose on-screen visibility varies by Philips console/PACS viewer, so always treat `job-summary.json` (`metrics.nonzero_voxels`) as the authoritative audit record.
 
 ### `Inline N4 Bias Correction Pride` (`N4.xml`)
 - **Select:** **Exactly 1** Classic MR 3D volume.
 - **Output:** `S01_IM_0001.dcm` .. — derived N4ITK bias-field-corrected Classic MR intensity series (`N4 bias-corrected`) resampled onto the source slice stack with `PixelPaddingValue = 0`, percentile display window (`WindowWidth >= 1`), and consistent Philips private scaling.
+
+### `Inline Brainchop Pride` (`Brainchop.xml`)
+- **Select:** **Exactly 1** Classic MR 3D T1-weighted brain series.
+- **Options:** `model=mindmap` (default, 18-class tissue + subcortical parcellation), `model=mindmap-fast` (lighter 18-class model), or `model=mindsnap` (104-region parcellation).
+- **Output:** `S01_IM_0001.dcm` .. — derived Classic MR brain parcellation label map (`Brainchop parcellation labels`) resampled onto the source T1w stack with the resolved model name preserved in `DerivationDescription (0008,2111)` (e.g. `Derived from Brainchop (model=mindmap); unsigned 16-bit label map`) so downstream viewers can distinguish 18-class MindMap from 104-region MindSnap outputs.
 
 ### `Inline QSMxT Pride` (`QSMxT.xml`)
 - **Select:** 1 to 8 Classic MR multi-echo GRE series containing **magnitude and phase** images (the provenance gate requires Classic MR magnitude + phase candidates).

@@ -7,6 +7,7 @@ pub mod webapp_nifti;
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::AtomicBool;
 
 use anyhow::{bail, Context, Result};
 use pride_core::args::JobInvocation;
@@ -30,6 +31,9 @@ pub struct EngineContext<'a> {
     pub probe_report: &'a ProbeReport,
     pub invocation: &'a JobInvocation,
     pub resolved_options: &'a BTreeMap<String, String>,
+    /// Set to `true` by the engine only when a declarative `role_override_option` actually
+    /// bypassed description-hint matching at runtime (so pre-role failures never overstate it).
+    pub role_override_applied: &'a AtomicBool,
 }
 
 /// Structured result returned by each app execution engine for `job-summary.json`.

@@ -1,25 +1,29 @@
 //! Generic declarative single-series NIfTI webapp engine (`dcm2niix` -> bundled CLI -> `pride-dicom`).
 //!
-//! Powers `apps/synthseg`, `apps/synthsr`, `apps/flames`, `apps/n4`, and any future single-series
-//! `neurodesk/webapps` manifest declaring a `[webapp]` pipeline section in `app.toml`.
+//! Powers `apps/synthseg`, `apps/synthsr`, `apps/flames`, `apps/n4`, `apps/brainchop`, and any
+//! future single-series `neurodesk/webapps` manifest declaring a `[webapp]` pipeline section in
+//! `app.toml`.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::{OsStr, OsString};
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use anyhow::{bail, Context, Result};
 use pride_core::manifest::{
-    strip_nifti_extension_ci, OutputEncodingKind, WebappGridCheck, WebappGridMode,
-    WebappOutputSpec, WebappPipelineSpec,
+    expand_derivation_description, is_safe_nifti_filename, strip_nifti_extension_ci,
+    OutputEncodingKind, WebappGridCheck, WebappGridMode, WebappOutputSpec, WebappPipelineSpec,
 };
 use pride_core::paths::strip_windows_verbatim;
 use pride_core::process::{
     run_captured_status_with_env_and_timeout, CHILD_ENV_SCRUB_LIST, DEFAULT_ENGINE_TIMEOUT,
 };
 use pride_core::publish::publish_derived_dicoms_with_validator;
-use pride_core::roles::{assign_input_roles, SeriesRoleCandidate};
+use pride_core::roles::{
+    assign_input_roles, assign_input_roles_ignoring_description_hints, SeriesRoleCandidate,
+};
 use pride_dicom::catalog::MrStorageKind;
 use pride_dicom::grid::{norm, NiftiVolume};
 use pride_dicom::writer::{
@@ -76,6 +80,11 @@ pub fn run(ctx: &EngineContext<'_>) -> Result<EngineOutcome> {
             ctx.manifest.id
         );
     };
+    let role_override_active = webapp.role_override_option.as_deref().filter(|opt_name| {
+        ctx.resolved_options
+            .get(*opt_name)
+            .is_some_and(|v| v == "true")
+    });
     if !ctx.manifest.inputs.roles.is_empty() {
         let first = frames.first();
         let candidate = SeriesRoleCandidate {
@@ -84,12 +93,30 @@ pub fn run(ctx: &EngineContext<'_>) -> Result<EngineOutcome> {
             protocol_name: first.and_then(|f| f.protocol_name.clone()),
             contrast_count: 1,
         };
-        assign_input_roles(&ctx.manifest.inputs.roles, &[candidate]).with_context(|| {
-            format!(
-                "matching exported series '{}' against declared [[inputs.roles]] for app '{}'",
-                series_uid, ctx.manifest.id
+        if let Some(opt_name) = role_override_active {
+            assign_input_roles_ignoring_description_hints(
+                &ctx.manifest.inputs.roles,
+                &[candidate],
             )
-        })?;
+            .with_context(|| {
+                format!(
+                    "matching structural [[inputs.roles]] requirements for series '{}' in app '{}' (with {}=true)",
+                    series_uid, ctx.manifest.id, opt_name
+                )
+            })?;
+            ctx.role_override_applied.store(true, Ordering::Relaxed);
+            eprintln!(
+                "WARNING: app '{}' bypassed [[inputs.roles]] description/protocol hint matching for series '{}' because {}=true was explicitly set",
+                ctx.manifest.id, series_uid, opt_name
+            );
+        } else {
+            assign_input_roles(&ctx.manifest.inputs.roles, &[candidate]).with_context(|| {
+                format!(
+                    "matching exported series '{}' against declared [[inputs.roles]] for app '{}'",
+                    series_uid, ctx.manifest.id
+                )
+            })?;
+        }
     }
     let mut reference_slices = Vec::with_capacity(frames.len());
     let mut seen_paths = BTreeSet::new();
@@ -224,7 +251,12 @@ pub fn run(ctx: &EngineContext<'_>) -> Result<EngineOutcome> {
         );
     }
 
-    let output_nifti = resolve_webapp_output_nifti(&input_nifti, &webapp_out_dir, &webapp.output)?;
+    let output_nifti = resolve_webapp_output_nifti(
+        &input_nifti,
+        &webapp_out_dir,
+        &webapp.output,
+        ctx.resolved_options,
+    )?;
     let output_volume = NiftiVolume::read_confined_single_file(&webapp_out_dir, &output_nifti)
         .with_context(|| {
             format!(
@@ -235,16 +267,32 @@ pub fn run(ctx: &EngineContext<'_>) -> Result<EngineOutcome> {
         })?;
     verify_output_grid_against_input(&input_volume, &output_volume, webapp, &ctx.manifest.id)?;
 
+    let mut derivation_description = expand_derivation_description(
+        &webapp.derivation_description,
+        ctx.resolved_options,
+        &ctx.bundle_dir.join("app.toml"),
+    )
+    .with_context(|| {
+        format!(
+            "expanding derivation_description for app '{}'",
+            ctx.manifest.id
+        )
+    })?;
+    if let Some(opt_name) = role_override_active {
+        derivation_description.push_str(&format!(" [role check overridden: {opt_name}=true]"));
+    }
+
     let mode = match output_spec.encoding {
         OutputEncodingKind::LabelMap => DerivedOutputMode::LabelMap {
             series_description: output_spec.series_description.clone(),
             image_type: webapp.image_type.clone(),
-            derivation_description: webapp.derivation_description.clone(),
+            derivation_description,
+            emit_voxel_count_comment: !webapp.require_nonzero_voxels,
         },
         OutputEncodingKind::IntensityImage => DerivedOutputMode::IntensityImage {
             series_description: output_spec.series_description.clone(),
             image_type: webapp.image_type.clone(),
-            derivation_description: webapp.derivation_description.clone(),
+            derivation_description,
         },
         other => bail!(
             "webapp '{}' declared unsupported output encoding {:?}",
@@ -378,6 +426,16 @@ pub fn run(ctx: &EngineContext<'_>) -> Result<EngineOutcome> {
         "nonzero_voxels".to_string(),
         serde_json::json!(report.nonzero_voxels),
     );
+    if webapp.role_override_option.is_some() {
+        metrics.insert(
+            "role_override_requested".to_string(),
+            serde_json::json!(role_override_active.is_some()),
+        );
+        metrics.insert(
+            "role_check_overridden".to_string(),
+            serde_json::json!(ctx.role_override_applied.load(Ordering::Relaxed)),
+        );
+    }
     for (k, v) in ctx.resolved_options {
         metrics.insert(format!("option_{k}"), serde_json::json!(v));
     }
@@ -691,6 +749,7 @@ fn resolve_webapp_output_nifti(
     input_nifti: &Path,
     output_dir: &Path,
     spec: &WebappOutputSpec,
+    resolved_options: &BTreeMap<String, String>,
 ) -> Result<PathBuf> {
     let input_name = input_nifti
         .file_name()
@@ -705,10 +764,24 @@ fn resolve_webapp_output_nifti(
         WebappOutputSpec::DirectoryStemSuffix { suffix } => {
             format!("{}{suffix}", strip_nifti_extension(input_name))
         }
+        WebappOutputSpec::DirectoryStemOptionSuffix { option, extension } => {
+            let opt_val = resolved_options.get(option).ok_or_else(|| {
+                anyhow::anyhow!(
+                    "resolved options missing '{option}' required to locate webapp output NIfTI"
+                )
+            })?;
+            format!("{}_{opt_val}{extension}", strip_nifti_extension(input_name))
+        }
         WebappOutputSpec::DirectoryBidsDerivative { desc } => {
             bids_derivative_nifti_filename(input_name, desc)
         }
     };
+    if !is_safe_nifti_filename(&expected_name) {
+        bail!(
+            "refusing unsafe resolved webapp output filename '{expected_name}' (from input '{}')",
+            input_name
+        );
+    }
 
     let candidate = output_dir.join(&expected_name);
     let meta = fs::symlink_metadata(&candidate).with_context(|| {
@@ -997,6 +1070,7 @@ mod tests {
             JobInvocation::parse("job-ss-1", "2.25.8002", &["mode=default".to_string()]).unwrap();
         let manifest = load_test_manifest("synthseg", "synthseg-cli", "synthseg/synthseg.exe");
         let opts = manifest.resolve_options(&invocation).unwrap();
+        let role_override_applied = std::sync::atomic::AtomicBool::new(false);
         let ctx = EngineContext {
             manifest: &manifest,
             bundle_dir: &bundle,
@@ -1006,6 +1080,7 @@ mod tests {
             probe_report: &probe_report,
             invocation: &invocation,
             resolved_options: &opts,
+            role_override_applied: &role_override_applied,
         };
 
         let outcome = run(&ctx).unwrap();
@@ -1191,6 +1266,7 @@ mod tests {
             let inv = JobInvocation::parse(case, "2.25.8202", &[]).unwrap();
             let manifest = load_test_manifest("synthsr", "synthsr-cli", "synthsr/synthsr.exe");
             let opts = manifest.resolve_options(&inv).unwrap();
+            let role_override_applied = std::sync::atomic::AtomicBool::new(false);
             let ctx = EngineContext {
                 manifest: &manifest,
                 bundle_dir: &bundle,
@@ -1200,6 +1276,7 @@ mod tests {
                 probe_report: &rep,
                 invocation: &inv,
                 resolved_options: &opts,
+                role_override_applied: &role_override_applied,
             };
             let res = run(&ctx);
             if should_pass {
@@ -1330,6 +1407,7 @@ mod tests {
             let inv = JobInvocation::parse(case, "2.25.8302", &[]).unwrap();
             let manifest = load_test_manifest("flames", "flames-cli", "flames/flames.exe");
             let opts = manifest.resolve_options(&inv).unwrap();
+            let role_override_applied = std::sync::atomic::AtomicBool::new(false);
             let ctx = EngineContext {
                 manifest: &manifest,
                 bundle_dir: &bundle,
@@ -1339,6 +1417,7 @@ mod tests {
                 probe_report: &rep,
                 invocation: &inv,
                 resolved_options: &opts,
+                role_override_applied: &role_override_applied,
             };
             let res = run(&ctx);
             if should_pass {
@@ -1418,6 +1497,7 @@ mod tests {
             let inv = JobInvocation::parse(case, "2.25.8402", &[]).unwrap();
             let manifest = load_test_manifest("n4", "n4-cli", "n4/n4.exe");
             let opts = manifest.resolve_options(&inv).unwrap();
+            let role_override_applied = std::sync::atomic::AtomicBool::new(false);
             let ctx = EngineContext {
                 manifest: &manifest,
                 bundle_dir: &bundle,
@@ -1427,6 +1507,7 @@ mod tests {
                 probe_report: &rep,
                 invocation: &inv,
                 resolved_options: &opts,
+                role_override_applied: &role_override_applied,
             };
             let res = run(&ctx);
             if should_pass {
@@ -1453,5 +1534,256 @@ mod tests {
         fs::write(&fake_hdr, &hdr_bytes).unwrap();
         fs::write(det_dir.path().join("detached.img"), vec![0_u8; 32]).unwrap();
         assert!(NiftiVolume::read_confined_single_file(det_dir.path(), &fake_hdr).is_err());
+    }
+
+    #[test]
+    fn flames_narrows_flair_hints_audits_role_override_and_emits_voxel_count_comments() {
+        let cases = [
+            (
+                "flames-reject-stir",
+                "fluid_sensitive_STIR",
+                false,
+                0.0_f32,
+                false,
+            ),
+            (
+                "flames-reject-t1flair",
+                "T1W_FLAIR_AX",
+                false,
+                0.0_f32,
+                false,
+            ),
+            (
+                "flames-accept-darkfluid",
+                "AX_DARK_FLUID",
+                false,
+                0.0_f32,
+                true,
+            ),
+            ("flames-override-zero", "AX_3D_BRAIN", true, 0.0_f32, true),
+            ("flames-override-pos", "AX_3D_BRAIN", true, 1.0_f32, true),
+        ];
+
+        for (case, desc, allow_any, label_val, should_pass) in cases {
+            let temp = tempfile::tempdir().unwrap();
+            let bundle = temp.path().join("bundle");
+            let input_root = temp.path().join("in");
+            let output_root = temp.path().join("out");
+            fs::create_dir_all(bundle.join("flames")).unwrap();
+            fs::create_dir_all(&input_root).unwrap();
+            fs::create_dir_all(&output_root).unwrap();
+
+            let src_nii = bundle.join("src.nii.gz");
+            write_nifti(&src_nii, (2, 2, 2), 2.0, 0.0, 100.0);
+            let out_nii = bundle.join("lesions.nii");
+            write_nifti(&out_nii, (2, 2, 2), 2.0, 0.0, label_val);
+
+            let dcm2niix = bundle.join("dcm2niix");
+            write_mock_dcm2niix(&dcm2niix, &src_nii, "y");
+
+            let flames_exe = bundle.join("flames").join("flames");
+            fs::write(
+                &flames_exe,
+                format!(
+                    "#!/bin/sh\nset -eu\ncp \"{}\" \"$2/input_lesions.nii\"\n",
+                    out_nii.display()
+                ),
+            )
+            .unwrap();
+            fs::set_permissions(&flames_exe, fs::Permissions::from_mode(0o755)).unwrap();
+
+            let env = PrideEnvironment {
+                input_root,
+                output_root,
+                exporter: dcm2niix,
+            };
+            let ws = pride_core::paths::JobWorkspace::prepare(&env, case, "flames-work").unwrap();
+            let exp = ws.input_dir.join("DICOM_0001");
+            fs::create_dir_all(&exp).unwrap();
+            write_mr_slice(
+                &exp.join("f0.dcm"),
+                "2.25.8601",
+                "2.25.8602",
+                "2.25.8603",
+                "2.25.8610",
+                0.0,
+                desc,
+            );
+            write_mr_slice(
+                &exp.join("f1.dcm"),
+                "2.25.8601",
+                "2.25.8602",
+                "2.25.8603",
+                "2.25.8611",
+                2.0,
+                desc,
+            );
+
+            let (cat, rep) = probe_directory(&exp, false).unwrap();
+            let raw_opts: Vec<String> = if allow_any {
+                vec!["allow_any_series=true".to_string()]
+            } else {
+                Vec::new()
+            };
+            let inv = JobInvocation::parse(case, "2.25.8602", &raw_opts).unwrap();
+            let manifest = load_test_manifest("flames", "flames-cli", "flames/flames.exe");
+            let opts = manifest.resolve_options(&inv).unwrap();
+            let role_override_applied = std::sync::atomic::AtomicBool::new(false);
+            let ctx = EngineContext {
+                manifest: &manifest,
+                bundle_dir: &bundle,
+                workspace: &ws,
+                export_dir: &exp,
+                catalog: &cat,
+                probe_report: &rep,
+                invocation: &inv,
+                resolved_options: &opts,
+                role_override_applied: &role_override_applied,
+            };
+            let res = run(&ctx);
+            if should_pass {
+                let outcome = res.unwrap();
+                assert_eq!(outcome.published.len(), 2);
+                assert_eq!(
+                    outcome.metrics.get("role_check_overridden"),
+                    Some(&serde_json::json!(allow_any))
+                );
+                let expected_comment = if label_val == 0.0 {
+                    "Series-wide: 0 nonzero label voxels in derived mask (all-zero mask)"
+                } else {
+                    "Series-wide: 8 nonzero label voxels in derived mask"
+                };
+                for path in &outcome.published {
+                    let obj = open_file(path).unwrap();
+                    let comment = obj
+                        .element(tags::IMAGE_COMMENTS)
+                        .unwrap()
+                        .to_str()
+                        .unwrap()
+                        .trim()
+                        .to_string();
+                    assert_eq!(comment, expected_comment, "case={case}");
+                    let deriv = obj
+                        .element(tags::DERIVATION_DESCRIPTION)
+                        .unwrap()
+                        .to_str()
+                        .unwrap()
+                        .trim()
+                        .to_string();
+                    if allow_any {
+                        assert!(
+                            deriv.contains("[role check overridden: allow_any_series=true]"),
+                            "missing override marker in DerivationDescription: {deriv}"
+                        );
+                    } else {
+                        assert!(
+                            !deriv.contains("role check overridden"),
+                            "unexpected override marker in DerivationDescription: {deriv}"
+                        );
+                    }
+                }
+            } else {
+                assert!(res.is_err(), "expected case '{case}' to fail");
+                assert_eq!(fs::read_dir(&ws.output_dir).unwrap().count(), 0);
+            }
+        }
+    }
+
+    #[test]
+    fn brainchop_resolves_option_suffix_and_records_model_in_derivation_description() {
+        for model in ["mindmap", "mindmap-fast", "mindsnap"] {
+            let temp = tempfile::tempdir().unwrap();
+            let bundle = temp.path().join("bundle");
+            let input_root = temp.path().join("in");
+            let output_root = temp.path().join("out");
+            fs::create_dir_all(bundle.join("brainchop")).unwrap();
+            fs::create_dir_all(&input_root).unwrap();
+            fs::create_dir_all(&output_root).unwrap();
+
+            let src_nii = bundle.join("src.nii.gz");
+            write_nifti(&src_nii, (2, 2, 2), 2.0, 0.0, 100.0);
+            let lbl_nii = bundle.join("labels.nii");
+            write_nifti(&lbl_nii, (2, 2, 2), 2.0, 0.0, 7.0);
+
+            let dcm2niix = bundle.join("dcm2niix");
+            write_mock_dcm2niix(&dcm2niix, &src_nii, "y");
+
+            let bc_exe = bundle.join("brainchop").join("brainchop");
+            fs::write(
+                &bc_exe,
+                format!(
+                    "#!/bin/sh\nset -eu\n[ \"$3\" = \"--model\" ]\nMODEL=\"$4\"\n[ \"$5\" = \"--offline\" ]\ncp \"{}\" \"$2/input_${{MODEL}}.nii\"\n",
+                    lbl_nii.display()
+                ),
+            )
+            .unwrap();
+            fs::set_permissions(&bc_exe, fs::Permissions::from_mode(0o755)).unwrap();
+
+            let env = PrideEnvironment {
+                input_root,
+                output_root,
+                exporter: dcm2niix,
+            };
+            let guid = format!("bc-{model}");
+            let ws =
+                pride_core::paths::JobWorkspace::prepare(&env, &guid, "brainchop-work").unwrap();
+            let exp = ws.input_dir.join("DICOM_0001");
+            fs::create_dir_all(&exp).unwrap();
+            write_t1w_slice(
+                &exp.join("b0.dcm"),
+                "2.25.8701",
+                "2.25.8702",
+                "2.25.8703",
+                "2.25.8710",
+                0.0,
+            );
+            write_t1w_slice(
+                &exp.join("b1.dcm"),
+                "2.25.8701",
+                "2.25.8702",
+                "2.25.8703",
+                "2.25.8711",
+                2.0,
+            );
+
+            let (cat, rep) = probe_directory(&exp, false).unwrap();
+            let inv =
+                JobInvocation::parse(&guid, "2.25.8702", &[format!("model={model}")]).unwrap();
+            let manifest =
+                load_test_manifest("brainchop", "brainchop-cli", "brainchop/brainchop.exe");
+            let opts = manifest.resolve_options(&inv).unwrap();
+            let role_override_applied = std::sync::atomic::AtomicBool::new(false);
+            let ctx = EngineContext {
+                manifest: &manifest,
+                bundle_dir: &bundle,
+                workspace: &ws,
+                export_dir: &exp,
+                catalog: &cat,
+                probe_report: &rep,
+                invocation: &inv,
+                resolved_options: &opts,
+                role_override_applied: &role_override_applied,
+            };
+            let outcome = run(&ctx).unwrap();
+            assert_eq!(outcome.published.len(), 2);
+            assert_eq!(
+                outcome.metrics.get("option_model"),
+                Some(&serde_json::json!(model))
+            );
+            for path in &outcome.published {
+                let obj = open_file(path).unwrap();
+                let deriv = obj
+                    .element(tags::DERIVATION_DESCRIPTION)
+                    .unwrap()
+                    .to_str()
+                    .unwrap()
+                    .trim()
+                    .to_string();
+                assert!(
+                    deriv.contains(&format!("(model={model})")),
+                    "DerivationDescription must preserve Brainchop model provenance: {deriv}"
+                );
+            }
+        }
     }
 }

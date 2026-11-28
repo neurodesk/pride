@@ -294,3 +294,476 @@ fn run_e2e_preflights_before_workspace_strips_verbatim_path_writes_summary_and_g
     assert!(gc_dry.status.success());
     assert!(work_dir.is_dir(), "recent work_dir must not be pruned");
 }
+
+#[cfg(unix)]
+#[test]
+fn replay_e2e_verifies_preflight_flames_override_and_brainchop_option_suffix() {
+    use std::os::unix::fs::PermissionsExt;
+
+    use dicom::object::open_file;
+    use pride_core::manifest::AppManifest;
+
+    fn write_slice_with_desc(
+        path: &Path,
+        study_uid: &str,
+        series_uid: &str,
+        sop_uid: &str,
+        z_mm: f64,
+        series_desc: &str,
+    ) {
+        let mut obj = InMemDicomObject::new_empty();
+        let put = |o: &mut InMemDicomObject, tag, vr, val: &str| {
+            o.put_element(DataElement::new(tag, vr, PrimitiveValue::from(val)));
+        };
+        put(
+            &mut obj,
+            tags::SOP_CLASS_UID,
+            VR::UI,
+            CLASSIC_MR_IMAGE_STORAGE,
+        );
+        put(&mut obj, tags::SOP_INSTANCE_UID, VR::UI, sop_uid);
+        put(&mut obj, tags::STUDY_INSTANCE_UID, VR::UI, study_uid);
+        put(&mut obj, tags::SERIES_INSTANCE_UID, VR::UI, series_uid);
+        put(&mut obj, tags::FRAME_OF_REFERENCE_UID, VR::UI, "2.25.99991");
+        put(&mut obj, tags::MODALITY, VR::CS, "MR");
+        put(&mut obj, tags::PATIENT_ID, VR::LO, "REPLAY_PAT");
+        put(&mut obj, tags::PATIENT_NAME, VR::PN, "REPLAY^TEST");
+        put(
+            &mut obj,
+            tags::IMAGE_TYPE,
+            VR::CS,
+            "ORIGINAL\\PRIMARY\\M_FFE\\M\\FFE",
+        );
+        put(&mut obj, tags::SERIES_DESCRIPTION, VR::LO, series_desc);
+        put(&mut obj, tags::INSTANCE_NUMBER, VR::IS, "1");
+        put(
+            &mut obj,
+            tags::IMAGE_POSITION_PATIENT,
+            VR::DS,
+            &format!("0\\0\\{z_mm}"),
+        );
+        put(
+            &mut obj,
+            tags::IMAGE_ORIENTATION_PATIENT,
+            VR::DS,
+            "1\\0\\0\\0\\1\\0",
+        );
+        put(&mut obj, tags::PIXEL_SPACING, VR::DS, "2.0\\2.0");
+        put(&mut obj, tags::SLICE_THICKNESS, VR::DS, "2.0");
+        put(
+            &mut obj,
+            tags::PHOTOMETRIC_INTERPRETATION,
+            VR::CS,
+            "MONOCHROME2",
+        );
+        obj.put_element(DataElement::new(
+            tags::ROWS,
+            VR::US,
+            PrimitiveValue::from(2_u16),
+        ));
+        obj.put_element(DataElement::new(
+            tags::COLUMNS,
+            VR::US,
+            PrimitiveValue::from(2_u16),
+        ));
+        obj.put_element(DataElement::new(
+            tags::SAMPLES_PER_PIXEL,
+            VR::US,
+            PrimitiveValue::from(1_u16),
+        ));
+        obj.put_element(DataElement::new(
+            tags::BITS_ALLOCATED,
+            VR::US,
+            PrimitiveValue::from(16_u16),
+        ));
+        obj.put_element(DataElement::new(
+            tags::BITS_STORED,
+            VR::US,
+            PrimitiveValue::from(16_u16),
+        ));
+        obj.put_element(DataElement::new(
+            tags::HIGH_BIT,
+            VR::US,
+            PrimitiveValue::from(15_u16),
+        ));
+        obj.put_element(DataElement::new(
+            tags::PIXEL_REPRESENTATION,
+            VR::US,
+            PrimitiveValue::from(0_u16),
+        ));
+        obj.put_element(DataElement::new(
+            tags::PIXEL_DATA,
+            VR::OW,
+            PrimitiveValue::U16(vec![100, 120, 140, 160].into()),
+        ));
+        obj.with_meta(
+            FileMetaTableBuilder::new()
+                .transfer_syntax(uids::EXPLICIT_VR_LITTLE_ENDIAN)
+                .media_storage_sop_class_uid(CLASSIC_MR_IMAGE_STORAGE)
+                .media_storage_sop_instance_uid(sop_uid),
+        )
+        .unwrap()
+        .write_to_file(path)
+        .unwrap();
+    }
+
+    fn write_test_nifti(path: &Path, fill: f32) {
+        let mut hdr = nifti::NiftiHeader {
+            dim: [3, 2, 2, 2, 1, 1, 1, 1],
+            datatype: 16,
+            bitpix: 32,
+            pixdim: [1.0, 2.0, 2.0, 2.0, 0.0, 0.0, 0.0, 0.0],
+            sform_code: 1,
+            srow_x: [-2.0, 0.0, 0.0, 0.0],
+            srow_y: [0.0, -2.0, 0.0, 0.0],
+            srow_z: [0.0, 0.0, 2.0, 0.0],
+            ..nifti::NiftiHeader::default()
+        };
+        hdr.scl_slope = 1.0;
+        let arr = ndarray::Array3::<f32>::from_elem((2, 2, 2), fill);
+        nifti::writer::WriterOptions::new(path)
+            .reference_header(&hdr)
+            .write_nifti(&arr)
+            .unwrap();
+    }
+
+    fn write_package_manifest(bundle_dir: &Path, rel_files: &[&str]) -> String {
+        let mut lines = vec![
+            "Neurodesk PRIDE package: test".to_string(),
+            String::new(),
+            "SHA-256  path".to_string(),
+        ];
+        for rel in rel_files {
+            let hash = sha256_file(&bundle_dir.join(rel)).unwrap();
+            lines.push(format!("{hash}  {rel}"));
+        }
+        let body = format!("{}\n", lines.join("\n"));
+        fs::write(bundle_dir.join("PACKAGE-MANIFEST.txt"), &body).unwrap();
+        body
+    }
+
+    let runner = env!("CARGO_BIN_EXE_pride-runner");
+    let repo_root = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .unwrap()
+        .parent()
+        .unwrap();
+
+    // --- 1. FLAMeS binary replay E2E: preflight corruption rejection, role override (both fail &
+    //        succeed summaries), and 0-lesion ImageComments ---
+    let temp = tempfile::tempdir().unwrap();
+    let src_nii = temp.path().join("src.nii.gz");
+    let zero_nii = temp.path().join("zero.nii");
+    let nonzero_nii = temp.path().join("nonzero.nii");
+    write_test_nifti(&src_nii, 250.0);
+    write_test_nifti(&zero_nii, 0.0);
+    write_test_nifti(&nonzero_nii, 5.0);
+
+    let flames_bundle = temp.path().join("flames-bundle");
+    fs::create_dir_all(flames_bundle.join("flames")).unwrap();
+    let dcm2niix_exe = flames_bundle.join("dcm2niix.exe");
+    fs::write(
+        &dcm2niix_exe,
+        format!(
+            "#!/bin/sh\nset -eu\nwhile [ \"$#\" -gt 0 ]; do\n  if [ \"$1\" = \"-o\" ]; then OUT=\"$2\"; shift 2; continue; fi\n  shift\ndone\ncp \"{}\" \"$OUT/input.nii.gz\"\n",
+            src_nii.display()
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&dcm2niix_exe, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let flames_exe = flames_bundle.join("flames").join("flames.exe");
+    let fail_sentinel = temp.path().join("force-flames-fail");
+    fs::write(
+        &flames_exe,
+        format!(
+            "#!/bin/sh\nset -eu\nif [ \"$1\" = \"self-check\" ]; then exit 0; fi\nif [ -f \"{}\" ]; then echo forced-failure >&2; exit 2; fi\ncp \"{}\" \"$2/input_lesions.nii\"\n",
+            fail_sentinel.display(),
+            zero_nii.display()
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&flames_exe, fs::Permissions::from_mode(0o755)).unwrap();
+
+    fn write_patched_manifest(src_toml: &Path, bundle_dir: &Path, dst_toml: &Path) {
+        let loaded = AppManifest::load(src_toml).unwrap();
+        let mut raw = fs::read_to_string(src_toml).unwrap();
+        for asset in &loaded.assets {
+            if let Some(ref old_sha) = asset.file_sha256 {
+                let new_sha = sha256_file(&bundle_dir.join(&asset.relative_path)).unwrap();
+                raw = raw.replace(old_sha, &new_sha);
+            }
+        }
+        fs::write(dst_toml, raw).unwrap();
+        // Confirm patched manifest loads and validates cleanly.
+        AppManifest::load(dst_toml).unwrap();
+    }
+
+    let flames_toml_path = flames_bundle.join("app.toml");
+    write_patched_manifest(
+        &repo_root.join("apps").join("flames").join("app.toml"),
+        &flames_bundle,
+        &flames_toml_path,
+    );
+    let valid_flames_pkg = write_package_manifest(
+        &flames_bundle,
+        &["app.toml", "dcm2niix.exe", "flames/flames.exe"],
+    );
+
+    let input_dir = temp.path().join("non-flair-input");
+    fs::create_dir_all(&input_dir).unwrap();
+    write_slice_with_desc(
+        &input_dir.join("s0.dcm"),
+        "2.25.9100",
+        "2.25.9101",
+        "2.25.9110",
+        0.0,
+        "AX_3D_BRAIN",
+    );
+    write_slice_with_desc(
+        &input_dir.join("s1.dcm"),
+        "2.25.9100",
+        "2.25.9101",
+        "2.25.9111",
+        2.0,
+        "AX_3D_BRAIN",
+    );
+
+    // 1a. Corrupting PACKAGE-MANIFEST.txt must fail preflight BEFORE creating output or .work.
+    let bad_out = temp.path().join("flames-corrupt-out");
+    let bad_work = temp.path().join("flames-corrupt-out.work");
+    fs::write(
+        flames_bundle.join("PACKAGE-MANIFEST.txt"),
+        valid_flames_pkg.replace("app.toml", "app.toml\n0000000000000000000000000000000000000000000000000000000000000000  missing.bin"),
+    )
+    .unwrap();
+    let corrupt_res = Command::new(runner)
+        .args([
+            "replay",
+            "--manifest",
+            flames_toml_path.to_str().unwrap(),
+            "--input-dir",
+            input_dir.to_str().unwrap(),
+            "--output-dir",
+            bad_out.to_str().unwrap(),
+            "--skip-ram-check",
+        ])
+        .output()
+        .unwrap();
+    assert!(!corrupt_res.status.success());
+    assert!(
+        !bad_out.exists(),
+        "corrupt preflight must not create output_dir"
+    );
+    assert!(
+        !bad_work.exists(),
+        "corrupt preflight must not create .work"
+    );
+
+    // Restore valid PACKAGE-MANIFEST.txt.
+    fs::write(
+        flames_bundle.join("PACKAGE-MANIFEST.txt"),
+        &valid_flames_pkg,
+    )
+    .unwrap();
+
+    // 1a-bis. Pre-role probe failure (empty input dir) with allow_any_series=true must record
+    //         role_override_requested=true and role_check_overridden=false (never overstate).
+    let empty_input = temp.path().join("empty-input");
+    fs::create_dir_all(&empty_input).unwrap();
+    let probe_fail_out = temp.path().join("flames-probe-fail-out");
+    let probe_fail_res = Command::new(runner)
+        .args([
+            "replay",
+            "--manifest",
+            flames_toml_path.to_str().unwrap(),
+            "--input-dir",
+            empty_input.to_str().unwrap(),
+            "--output-dir",
+            probe_fail_out.to_str().unwrap(),
+            "--skip-ram-check",
+            "allow_any_series=true",
+        ])
+        .output()
+        .unwrap();
+    assert!(!probe_fail_res.status.success());
+    let probe_fail_summary: serde_json::Value = serde_json::from_str(
+        &fs::read_to_string(
+            temp.path()
+                .join("flames-probe-fail-out.work")
+                .join("job-summary.json"),
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(probe_fail_summary["status"], "failed");
+    assert_eq!(
+        probe_fail_summary["metrics"]["role_override_requested"],
+        true
+    );
+    assert_eq!(
+        probe_fail_summary["metrics"]["role_check_overridden"],
+        false
+    );
+
+    // 1b. With allow_any_series=true and a post-override CLI failure, job-summary.json must STILL
+    //     record metrics.role_override_requested == true and metrics.role_check_overridden == true!
+    fs::write(&fail_sentinel, "1").unwrap();
+    let fail_out = temp.path().join("flames-fail-out");
+    let fail_res = Command::new(runner)
+        .args([
+            "replay",
+            "--manifest",
+            flames_toml_path.to_str().unwrap(),
+            "--input-dir",
+            input_dir.to_str().unwrap(),
+            "--output-dir",
+            fail_out.to_str().unwrap(),
+            "--skip-ram-check",
+            "allow_any_series=true",
+        ])
+        .output()
+        .unwrap();
+    assert!(!fail_res.status.success());
+    let fail_summary: serde_json::Value = serde_json::from_str(
+        &fs::read_to_string(
+            temp.path()
+                .join("flames-fail-out.work")
+                .join("job-summary.json"),
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(fail_summary["status"], "failed");
+    assert_eq!(fail_summary["metrics"]["role_override_requested"], true);
+    assert_eq!(fail_summary["metrics"]["role_check_overridden"], true);
+    assert_eq!(fail_summary["metrics"]["option_allow_any_series"], "true");
+    fs::remove_file(&fail_sentinel).unwrap();
+
+    // 1c. With allow_any_series=true and 0-lesion output: replay succeeds, records override in both
+    //     job-summary.json and DICOM DerivationDescription, and writes series-wide ImageComments.
+    let ok_out = temp.path().join("flames-ok-out");
+    let ok_res = Command::new(runner)
+        .args([
+            "replay",
+            "--manifest",
+            flames_toml_path.to_str().unwrap(),
+            "--input-dir",
+            input_dir.to_str().unwrap(),
+            "--output-dir",
+            ok_out.to_str().unwrap(),
+            "--skip-ram-check",
+            "allow_any_series=true",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        ok_res.status.success(),
+        "expected FLAMeS replay to succeed:\nstdout={}\nstderr={}",
+        String::from_utf8_lossy(&ok_res.stdout),
+        String::from_utf8_lossy(&ok_res.stderr)
+    );
+    let ok_summary: serde_json::Value = serde_json::from_str(
+        &fs::read_to_string(
+            temp.path()
+                .join("flames-ok-out.work")
+                .join("job-summary.json"),
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(ok_summary["status"], "succeeded");
+    assert_eq!(ok_summary["published_file_count"], 2);
+    assert_eq!(ok_summary["metrics"]["nonzero_voxels"], 0);
+    assert_eq!(ok_summary["metrics"]["role_check_overridden"], true);
+    assert_eq!(ok_summary["metrics"]["in_bounds_fraction"], 1.0);
+    let published_dcm = ok_out.join("S01_IM_0001.dcm");
+    assert!(published_dcm.is_file());
+    let obj = open_file(&published_dcm).unwrap();
+    assert_eq!(
+        obj.element(tags::IMAGE_COMMENTS)
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .trim(),
+        "Series-wide: 0 nonzero label voxels in derived mask (all-zero mask)"
+    );
+    assert!(obj
+        .element(tags::DERIVATION_DESCRIPTION)
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .contains("[role check overridden: allow_any_series=true]"));
+
+    // --- 2. Brainchop binary replay E2E: trailing option `model=mindmap-fast`, option-suffix
+    //        output resolution, model provenance in DerivationDescription, and job-summary.json ---
+    let bc_bundle = temp.path().join("brainchop-bundle");
+    fs::create_dir_all(bc_bundle.join("brainchop")).unwrap();
+    let bc_dcm2niix = bc_bundle.join("dcm2niix.exe");
+    fs::copy(&dcm2niix_exe, &bc_dcm2niix).unwrap();
+    fs::set_permissions(&bc_dcm2niix, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let bc_exe = bc_bundle.join("brainchop").join("brainchop.exe");
+    fs::write(
+        &bc_exe,
+        format!(
+            "#!/bin/sh\nset -eu\nif [ \"$1\" = \"self-check\" ]; then exit 0; fi\n[ \"$3\" = \"--model\" ]\nMODEL=\"$4\"\n[ \"$5\" = \"--offline\" ]\ncp \"{}\" \"$2/input_${{MODEL}}.nii\"\n",
+            nonzero_nii.display()
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&bc_exe, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let bc_toml_path = bc_bundle.join("app.toml");
+    write_patched_manifest(
+        &repo_root.join("apps").join("brainchop").join("app.toml"),
+        &bc_bundle,
+        &bc_toml_path,
+    );
+    write_package_manifest(
+        &bc_bundle,
+        &["app.toml", "dcm2niix.exe", "brainchop/brainchop.exe"],
+    );
+
+    let bc_out = temp.path().join("brainchop-out");
+    let bc_res = Command::new(runner)
+        .args([
+            "replay",
+            "--manifest",
+            bc_toml_path.to_str().unwrap(),
+            "--input-dir",
+            input_dir.to_str().unwrap(),
+            "--output-dir",
+            bc_out.to_str().unwrap(),
+            "--skip-ram-check",
+            "model=mindmap-fast",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        bc_res.status.success(),
+        "expected Brainchop replay to succeed:\nstdout={}\nstderr={}",
+        String::from_utf8_lossy(&bc_res.stdout),
+        String::from_utf8_lossy(&bc_res.stderr)
+    );
+    let bc_summary: serde_json::Value = serde_json::from_str(
+        &fs::read_to_string(
+            temp.path()
+                .join("brainchop-out.work")
+                .join("job-summary.json"),
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(bc_summary["status"], "succeeded");
+    assert_eq!(bc_summary["published_file_count"], 2);
+    assert_eq!(bc_summary["metrics"]["in_bounds_fraction"], 1.0);
+    assert_eq!(bc_summary["metrics"]["option_model"], "mindmap-fast");
+    let bc_dcm = open_file(bc_out.join("S01_IM_0001.dcm")).unwrap();
+    assert!(bc_dcm
+        .element(tags::DERIVATION_DESCRIPTION)
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .contains("(model=mindmap-fast)"));
+}

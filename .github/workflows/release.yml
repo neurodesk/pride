@@ -111,7 +111,7 @@ jobs:
         shell: pwsh
         run: ./scripts/export-vc-runtime.ps1 -FromPinnedRedist -OutDir dist\vc-runtime -Force
 
-      - name: Assemble and verify offline Windows bundles (probe, qsmxt, synthseg, synthsr, flames, n4)
+      - name: Assemble and verify offline Windows bundles (probe, qsmxt, synthseg, synthsr, flames, n4, brainchop)
         shell: pwsh
         env:
           BUNDLE_TAG: ${{ needs.resolve-target.outputs.bundle_tag }}
@@ -145,10 +145,10 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw 'Extracted qsmxt self-check failed' }
 
           # 3. Declarative neurodesk/webapps bundles (synthseg, synthsr, flames with strictly
-          #    pinned app-local VC++ 14.44.35211.0 DLLs; n4 is statically linked pure WASM and
-          #    needs no VC++ DLLs). Standard 8 GiB windows-2022 runners have <8192-12288 MiB
-          #    free RAM, so CI passes -SkipRamCheck while scanner installs enforce each app's
-          #    manifest min_free_ram_mib by default.
+          #    pinned app-local VC++ 14.44.35211.0 DLLs; n4 and brainchop are pure-WASM zero-DLL
+          #    bundles with no VC++ CRT dependency). Standard 8 GiB windows-2022 runners have
+          #    <6144-12288 MiB free RAM, so CI passes -SkipRamCheck while scanner installs enforce
+          #    each app's manifest min_free_ram_mib by default.
           foreach ($WebappApp in @('synthseg', 'synthsr', 'flames')) {
               $AppZip = "dist\release\neurodesk-pride-$WebappApp-$Tag-windows-x64.zip"
               ./scripts/build-bundle.ps1 -App $WebappApp -OutDir "dist\$WebappApp" `
@@ -159,11 +159,13 @@ jobs:
               Expand-Archive -LiteralPath $AppZip -DestinationPath "C:\e2e\$WebappApp-bundle" -Force
               ./scripts/verify-bundle.ps1 -Bundle "C:\e2e\$WebappApp-bundle"
           }
-          $N4Zip = "dist\release\neurodesk-pride-n4-$Tag-windows-x64.zip"
-          ./scripts/build-bundle.ps1 -App n4 -OutDir dist\n4 -SkipRamCheck -Zip $N4Zip -Force
-          ./scripts/verify-bundle.ps1 -Bundle dist\n4
-          Expand-Archive -LiteralPath $N4Zip -DestinationPath C:\e2e\n4-bundle -Force
-          ./scripts/verify-bundle.ps1 -Bundle C:\e2e\n4-bundle
+          foreach ($WasmApp in @('n4', 'brainchop')) {
+              $WasmZip = "dist\release\neurodesk-pride-$WasmApp-$Tag-windows-x64.zip"
+              ./scripts/build-bundle.ps1 -App $WasmApp -OutDir "dist\$WasmApp" -SkipRamCheck -Zip $WasmZip -Force
+              ./scripts/verify-bundle.ps1 -Bundle "dist\$WasmApp"
+              Expand-Archive -LiteralPath $WasmZip -DestinationPath "C:\e2e\$WasmApp-bundle" -Force
+              ./scripts/verify-bundle.ps1 -Bundle "C:\e2e\$WasmApp-bundle"
+          }
 
           # Emit SHA-256 sidecar checksum files for every release ZIP and record built commit metadata.
           Get-ChildItem -LiteralPath dist\release -Filter '*.zip' | ForEach-Object {
@@ -176,6 +178,35 @@ jobs:
               "bundle_tag=$Tag"
               "commit_sha=$BuiltCommit"
           ) -Encoding ASCII
+
+      - name: Generate asymmetric Classic MR phantoms for container replay E2E
+        shell: pwsh
+        run: |
+          cargo build --release --locked -p pride-dicom --example make_phantom
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          New-Item -ItemType Directory -Force C:\e2e\tools | Out-Null
+          Copy-Item -LiteralPath target\release\examples\make_phantom.exe -Destination C:\e2e\tools\make_phantom.exe -Force
+
+          # 160 mm asymmetric multi-compartment brain phantom (32x32x32 @ 5 mm) for synthseg, n4, brainchop.
+          & C:\e2e\tools\make_phantom.exe `
+              --output-dir C:\e2e\phantoms\brain-160mm `
+              --series-description T1W_3D_PHANTOM `
+              --dims 32x32x32 --spacing 5.0x5.0x5.0 --origin -80.0,-80.0,-80.0
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+          # Matching 160 mm FLAIR-labeled phantom for FLAMeS role matching + replay.
+          & C:\e2e\tools\make_phantom.exe `
+              --output-dir C:\e2e\phantoms\flair-160mm `
+              --series-description 3D_Brain_VIEW_FLAIR `
+              --dims 32x32x32 --spacing 5.0x5.0x5.0 --origin -80.0,-80.0,-80.0
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+          # Compact 32 mm 1 mm isotropic asymmetric phantom for fast SynthSR 1 mm replay.
+          & C:\e2e\tools\make_phantom.exe `
+              --output-dir C:\e2e\phantoms\t1w-32mm `
+              --series-description T1W_3D_PHANTOM `
+              --dims 32x32x32 --spacing 1.0x1.0x1.0 --origin -16.0,-16.0,-16.0
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Verify offline bundles in clean Windows Server Core containers
         shell: pwsh
@@ -196,11 +227,12 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw "docker pull failed with exit code $LASTEXITCODE" }
 
           $ContainerChecks = @(
-              @{ App = 'qsmxt';    Runtimes = @('none') }
-              @{ App = 'n4';       Runtimes = @('none', 'vc2019') }
-              @{ App = 'synthseg'; Runtimes = @('none', 'vc2019') }
-              @{ App = 'flames';   Runtimes = @('none', 'vc2019') }
-              @{ App = 'synthsr';  Runtimes = @('none', 'vc2019') }
+              @{ App = 'qsmxt';     Runtimes = @('none') }
+              @{ App = 'n4';        Runtimes = @('none', 'vc2019') }
+              @{ App = 'brainchop'; Runtimes = @('none', 'vc2019') }
+              @{ App = 'synthseg';  Runtimes = @('none', 'vc2019') }
+              @{ App = 'flames';    Runtimes = @('none', 'vc2019') }
+              @{ App = 'synthsr';   Runtimes = @('none', 'vc2019') }
           )
           foreach ($Check in $ContainerChecks) {
               foreach ($Runtime in $Check.Runtimes) {

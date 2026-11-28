@@ -1,6 +1,6 @@
 ﻿param(
     [Parameter(Mandatory = $true)]
-    [ValidateSet('probe', 'qsmxt', 'synthseg', 'synthsr', 'flames', 'n4', 'qiba-msk')]
+    [ValidateSet('probe', 'qsmxt', 'synthseg', 'synthsr', 'flames', 'n4', 'brainchop', 'qiba-msk')]
     [string]$App,
     [string]$OutDir = "dist\neurodesk-pride-$App",
     [string]$RunnerExe = "target\release\pride-runner.exe",
@@ -249,6 +249,16 @@ $WebappBundles = @{
         RequiresVcRuntime = $false
         ExtraVcRelDir     = $null
     }
+    'brainchop' = @{
+        ZipUrl            = 'https://github.com/neurodesk/webapps/releases/download/brainchop-v0.1.20261124/brainchop-0.1.20261124-windows-x64.zip'
+        ZipSha256         = 'CE1157A4FC7CBD2657AAD4773AA359E5B12FF3215D95A1717EF002809F009795'
+        CacheFileName     = 'brainchop-0.1.20261124-windows-x64.zip'
+        Layout            = 'single-top-dir'
+        SubDir            = 'brainchop'
+        EntryExe          = 'brainchop.exe'
+        RequiresVcRuntime = $false
+        ExtraVcRelDir     = $null
+    }
 }
 
 # Resolve every path once against PowerShell's current filesystem location (never process CWD).
@@ -346,6 +356,9 @@ if ($VcRuntimeChecksumsFull -and [string]::IsNullOrWhiteSpace($VcRuntimeDirFull)
 $AppRequiresVcRuntime = ($App -eq 'qsmxt') -or ($WebappBundles.ContainsKey($App) -and $WebappBundles[$App].RequiresVcRuntime)
 if ($AppRequiresVcRuntime -and [string]::IsNullOrWhiteSpace($VcRuntimeDirFull)) {
     throw "-App $App requires pinned Visual C++ 14.40+ runtime DLLs: pass -VcRuntimeDir and -VcRuntimeChecksums (stage via ./scripts/export-vc-runtime.ps1 -FromPinnedRedist)"
+}
+if (($App -in @('n4', 'brainchop')) -and -not [string]::IsNullOrWhiteSpace($VcRuntimeDirFull)) {
+    throw "-App $App is a zero-DLL WASM bundle and must not be built with -VcRuntimeDir"
 }
 
 if ($VcRuntimeDirFull) {

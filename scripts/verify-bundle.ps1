@@ -217,20 +217,26 @@ if ([string]::IsNullOrWhiteSpace($BundleAppId)) {
 $OrtBindingSubPath = Join-Path 'app' (Join-Path 'node_modules' (Join-Path 'onnxruntime-node' (Join-Path 'bin' (Join-Path 'napi-v6' (Join-Path 'win32' 'x64')))))
 $AllowedDllSubtree = $null
 $AllowedVcDirs = New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::Ordinal)
-[void]$AllowedVcDirs.Add($PackageDir)
 $RequiredVcDirs = New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::Ordinal)
 $RequiredExtraNotices = @()
+$DisallowAllNativeLibraries = $false
 
 switch ($BundleAppId) {
-    'probe' { }
-    'qiba-msk' { }
+    'probe' {
+        [void]$AllowedVcDirs.Add($PackageDir)
+    }
+    'qiba-msk' {
+        [void]$AllowedVcDirs.Add($PackageDir)
+    }
     'qsmxt' {
+        [void]$AllowedVcDirs.Add($PackageDir)
         [void]$RequiredVcDirs.Add($PackageDir)
         $RequiredExtraNotices = @('qsmxt.LICENSE', 'dcm2niix.LICENSE')
     }
     'synthseg' {
         $AllowedDllSubtree = (Join-Path $PackageDir 'synthseg') + [IO.Path]::DirectorySeparatorChar
         $BindingDir = Join-Path $PackageDir (Join-Path 'synthseg' $OrtBindingSubPath)
+        [void]$AllowedVcDirs.Add($PackageDir)
         [void]$AllowedVcDirs.Add($BindingDir)
         [void]$RequiredVcDirs.Add($BindingDir)
         [void]$RequiredVcDirs.Add($PackageDir)
@@ -239,6 +245,7 @@ switch ($BundleAppId) {
     'synthsr' {
         $SynthSrDir = Join-Path $PackageDir 'synthsr'
         $AllowedDllSubtree = $SynthSrDir + [IO.Path]::DirectorySeparatorChar
+        [void]$AllowedVcDirs.Add($PackageDir)
         [void]$AllowedVcDirs.Add($SynthSrDir)
         [void]$RequiredVcDirs.Add($SynthSrDir)
         [void]$RequiredVcDirs.Add($PackageDir)
@@ -247,6 +254,7 @@ switch ($BundleAppId) {
     'flames' {
         $AllowedDllSubtree = (Join-Path $PackageDir 'flames') + [IO.Path]::DirectorySeparatorChar
         $BindingDir = Join-Path $PackageDir (Join-Path 'flames' $OrtBindingSubPath)
+        [void]$AllowedVcDirs.Add($PackageDir)
         [void]$AllowedVcDirs.Add($BindingDir)
         [void]$RequiredVcDirs.Add($BindingDir)
         [void]$RequiredVcDirs.Add($PackageDir)
@@ -254,8 +262,21 @@ switch ($BundleAppId) {
     }
     'n4' {
         # n4 (pure WASM + static Node launcher) and dcm2niix.exe v1.0.20261029 are statically
-        # linked with zero VC++ CRT imports; no third-party DLLs belong inside n4/.
+        # linked with zero VC++ CRT imports; neither .dll nor .node binaries belong in this bundle.
+        $DisallowAllNativeLibraries = $true
         $RequiredExtraNotices = @('dcm2niix.LICENSE', (Join-Path 'n4' 'LICENSE'), (Join-Path 'n4' 'NOTICE'))
+    }
+    'brainchop' {
+        # brainchop (pure WASM + static Node launcher) and dcm2niix.exe v1.0.20261029 are statically
+        # linked with zero VC++ CRT imports; neither .dll nor .node binaries belong in this bundle.
+        $DisallowAllNativeLibraries = $true
+        $RequiredExtraNotices = @(
+            'dcm2niix.LICENSE',
+            (Join-Path 'brainchop' 'LICENSE'),
+            (Join-Path 'brainchop' 'NOTICE'),
+            (Join-Path 'brainchop' (Join-Path 'app' (Join-Path 'node_modules' (Join-Path '@brainchop' (Join-Path 'core' 'THIRD_PARTY_NOTICES.md'))))),
+            (Join-Path 'brainchop' (Join-Path 'licenses' (Join-Path 'node' 'LICENSE')))
+        )
     }
     default {
         throw "Unrecognized app id '$BundleAppId' in $AppManifestPath"
@@ -273,17 +294,25 @@ foreach ($ExtraNoticeRel in $RequiredExtraNotices) {
     }
 }
 
-# Any DLL outside the app's own pinned upstream release subtree must be one of the 8 recognized VC++
-# runtime DLLs. DLLs inside the declared app subtree are still covered by BUNDLE-MANIFEST.txt and
-# PACKAGE-MANIFEST.txt SHA-256 checks.
-$BundledDllFiles = @($ActualFiles | Where-Object {
-    $_.Name.EndsWith('.dll', [StringComparison]::OrdinalIgnoreCase)
+# Reject unexpected native libraries (.dll and Node native addons .node).
+# Zero-DLL WASM bundles (`n4`, `brainchop`) reject ALL .dll and .node files outright.
+# Other bundles allow .dll/.node only inside their declared upstream subtree, plus the 8 recognized
+# VC++ runtime DLLs in $AllowedVcDirs (still covered by BUNDLE-MANIFEST.txt and PACKAGE-MANIFEST.txt).
+$BundledNativeFiles = @($ActualFiles | Where-Object {
+    $_.Name.EndsWith('.dll', [StringComparison]::OrdinalIgnoreCase) `
+        -or $_.Name.EndsWith('.node', [StringComparison]::OrdinalIgnoreCase)
 })
-foreach ($DllFile in $BundledDllFiles) {
+foreach ($NativeFile in $BundledNativeFiles) {
+    $RelNative = $NativeFile.FullName.Substring($RootWithSep.Length)
+    if ($DisallowAllNativeLibraries) {
+        throw "Zero-DLL bundle '$BundleAppId' must not contain native library: $RelNative"
+    }
     $InsideAllowedSubtree = (-not [string]::IsNullOrEmpty($AllowedDllSubtree)) `
-        -and $DllFile.FullName.StartsWith($AllowedDllSubtree, [StringComparison]::OrdinalIgnoreCase)
-    if (-not $InsideAllowedSubtree -and -not $VcDllSet.Contains($DllFile.Name)) {
-        throw "Unexpected or unrecognized DLL in '$BundleAppId' bundle: $($DllFile.FullName.Substring($RootWithSep.Length))"
+        -and $NativeFile.FullName.StartsWith($AllowedDllSubtree, [StringComparison]::OrdinalIgnoreCase)
+    $IsRecognizedVcDll = $NativeFile.Name.EndsWith('.dll', [StringComparison]::OrdinalIgnoreCase) `
+        -and $VcDllSet.Contains($NativeFile.Name)
+    if (-not $InsideAllowedSubtree -and -not $IsRecognizedVcDll) {
+        throw "Unexpected or unrecognized DLL/native addon in '$BundleAppId' bundle: $RelNative"
     }
 }
 

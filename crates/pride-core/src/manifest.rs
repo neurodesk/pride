@@ -80,6 +80,14 @@ pub enum WebappOutputSpec {
         /// Suffix appended to the input NIfTI stem (including `.nii` or `.nii.gz`).
         suffix: String,
     },
+    /// CLI writes into an empty output directory at `<input_stem>_<resolved_option><extension>`
+    /// (e.g. Brainchop `<stem>_mindmap.nii`).
+    DirectoryStemOptionSuffix {
+        /// Declared `[[options]]` name whose resolved value is appended after `_`.
+        option: String,
+        /// NIfTI file extension (strictly `".nii"` or `".nii.gz"`).
+        extension: String,
+    },
     /// CLI writes into an empty output directory using BIDS derivative naming (`<stem>_desc-<desc>[_<suffix>].nii.gz`, matching `@neurodesk/webapp-components`).
     DirectoryBidsDerivative {
         /// BIDS `desc-<desc>` entity label (e.g. `"n4"`).
@@ -127,6 +135,12 @@ pub struct WebappPipelineSpec {
     /// Optional per-app wall-clock timeout in seconds (`1..=86400`; defaults to `DEFAULT_ENGINE_TIMEOUT`).
     #[serde(default)]
     pub timeout_secs: Option<u64>,
+    /// Optional declared boolean `[[options]]` entry (`default = "false"`,
+    /// `allowed_values = ["false", "true"]`, not interpolated in `args`) that permits an operator
+    /// to explicitly bypass `[[inputs.roles]]` description-hint matching for non-standard site
+    /// protocol names while recording the override in DICOM metadata and `job-summary.json`.
+    #[serde(default)]
+    pub role_override_option: Option<String>,
 }
 
 fn default_dcm2niix_asset_id() -> String {
@@ -212,6 +226,10 @@ pub struct InputRoleSpec {
     /// Optional case-insensitive substrings matched against `SeriesDescription` / `ProtocolName`.
     #[serde(default)]
     pub description_hints: Vec<String>,
+    /// Optional case-insensitive substrings that disqualify a candidate series from this role
+    /// (e.g. `["t1", "t1w"]` on a T2-FLAIR role so `T1W_FLAIR` is rejected).
+    #[serde(default)]
+    pub exclude_hints: Vec<String>,
     /// Minimum distinct echo/contrast groups required for this role.
     #[serde(default = "default_one")]
     pub min_contrasts: usize,
@@ -626,6 +644,43 @@ impl AppManifest {
                 }
                 false
             }
+            WebappOutputSpec::DirectoryStemOptionSuffix { option, extension } => {
+                if extension != ".nii" && extension != ".nii.gz" {
+                    return Err(fail(format!(
+                        "invalid webapp directory-stem-option-suffix extension '{extension}': expected '.nii' or '.nii.gz'"
+                    )));
+                }
+                let Some(opt) = self.options.iter().find(|o| o.name == *option) else {
+                    return Err(fail(format!(
+                        "webapp output option '{option}' does not match any declared [[options]] entry"
+                    )));
+                };
+                if opt.allowed_values.is_empty() {
+                    return Err(fail(format!(
+                        "webapp output option '{option}' must define a non-empty allowed_values whitelist"
+                    )));
+                }
+                for val in &opt.allowed_values {
+                    if !is_valid_option_token(val) || val.starts_with('-') {
+                        return Err(fail(format!(
+                            "webapp output option '{option}' allowed value '{val}' must be ASCII [A-Za-z0-9_-]+ and not start with '-'"
+                        )));
+                    }
+                    let expanded = format!("input_{val}{extension}");
+                    if !is_safe_nifti_filename(&expanded) {
+                        return Err(fail(format!(
+                            "webapp output option '{option}' produces unsafe NIfTI filename '{expanded}'"
+                        )));
+                    }
+                }
+                let expected_arg = format!("{{opt:{option}}}");
+                if !webapp.args.iter().any(|arg| arg == &expected_arg) {
+                    return Err(fail(format!(
+                        "webapp output option '{option}' must also be interpolated in webapp.args as '{expected_arg}' so output naming cannot drift from CLI arguments"
+                    )));
+                }
+                false
+            }
             WebappOutputSpec::DirectoryBidsDerivative { desc } => {
                 if desc.is_empty() || !desc.bytes().all(|b| b.is_ascii_alphanumeric()) {
                     return Err(fail(format!(
@@ -698,6 +753,45 @@ impl AppManifest {
                     .to_string(),
             ));
         }
+
+        if let Some(ref override_opt) = webapp.role_override_option {
+            if self.inputs.roles.is_empty() {
+                return Err(fail(format!(
+                    "webapp.role_override_option '{override_opt}' requires at least one declared [[inputs.roles]] entry"
+                )));
+            }
+            let Some(opt) = self.options.iter().find(|o| o.name == *override_opt) else {
+                return Err(fail(format!(
+                    "webapp.role_override_option '{override_opt}' does not match any declared [[options]] entry"
+                )));
+            };
+            if opt.default != "false" {
+                return Err(fail(format!(
+                    "webapp.role_override_option '{override_opt}' must have default = \"false\", got '{}'",
+                    opt.default
+                )));
+            }
+            let allowed_set: BTreeSet<&str> =
+                opt.allowed_values.iter().map(String::as_str).collect();
+            let expected_bool: BTreeSet<&str> = ["false", "true"].into_iter().collect();
+            if opt.allowed_values.len() != 2 || allowed_set != expected_bool {
+                return Err(fail(format!(
+                    "webapp.role_override_option '{override_opt}' must define allowed_values = [\"false\", \"true\"]"
+                )));
+            }
+            let forbidden_arg = format!("{{opt:{override_opt}}}");
+            if webapp.args.iter().any(|arg| arg == &forbidden_arg) {
+                return Err(fail(format!(
+                    "webapp.role_override_option '{override_opt}' must not be interpolated into webapp.args"
+                )));
+            }
+        }
+
+        validate_derivation_description_template(
+            &webapp.derivation_description,
+            &self.options,
+            path,
+        )?;
 
         Ok(())
     }
@@ -1071,7 +1165,9 @@ fn has_windows_unsafe_filename_chars(raw: &str) -> bool {
         })
 }
 
-fn is_safe_nifti_filename(raw: &str) -> bool {
+/// Return `true` when `raw` is a single Windows-safe `.nii` or `.nii.gz` filename with no path
+/// separators, traversal segments, wildcards, ADS colons, or reserved DOS device stems.
+pub fn is_safe_nifti_filename(raw: &str) -> bool {
     if raw.is_empty()
         || raw.starts_with('.')
         || has_windows_unsafe_filename_chars(raw)
@@ -1080,6 +1176,113 @@ fn is_safe_nifti_filename(raw: &str) -> bool {
         return false;
     }
     matches!(strip_nifti_extension_ci(raw), Some(stem) if !stem.is_empty())
+}
+
+fn validate_derivation_description_template(
+    template: &str,
+    options: &[OptionSpec],
+    path: &Path,
+) -> Result<()> {
+    let fail = |reason: String| PrideError::InvalidManifest {
+        path: path.to_path_buf(),
+        reason,
+    };
+    let mut rest = template;
+    while let Some(open_idx) = rest.find('{') {
+        if rest[..open_idx].contains('}') {
+            return Err(fail(format!(
+                "unmatched '}}' in webapp.derivation_description '{template}'"
+            )));
+        }
+        let after_open = &rest[open_idx + 1..];
+        let Some(close_idx) = after_open.find('}') else {
+            return Err(fail(format!(
+                "unclosed '{{' in webapp.derivation_description '{template}'"
+            )));
+        };
+        let placeholder = &after_open[..close_idx];
+        let Some(opt_name) = placeholder.strip_prefix("opt:") else {
+            return Err(fail(format!(
+                "unsupported placeholder '{{{placeholder}}}' in webapp.derivation_description (only {{opt:<name>}} is supported)"
+            )));
+        };
+        let Some(opt) = options.iter().find(|o| o.name == opt_name) else {
+            return Err(fail(format!(
+                "webapp.derivation_description references undeclared option '{opt_name}'"
+            )));
+        };
+        if opt.allowed_values.is_empty() {
+            return Err(fail(format!(
+                "option '{opt_name}' interpolated in webapp.derivation_description must define non-empty allowed_values"
+            )));
+        }
+        for val in &opt.allowed_values {
+            if !val.is_ascii() || val.chars().any(char::is_control) {
+                return Err(fail(format!(
+                    "option '{opt_name}' interpolated in webapp.derivation_description must allow only printable ASCII values"
+                )));
+            }
+        }
+        rest = &after_open[close_idx + 1..];
+    }
+    if rest.contains('}') {
+        return Err(fail(format!(
+            "unmatched '}}' in webapp.derivation_description '{template}'"
+        )));
+    }
+    Ok(())
+}
+
+/// Expand any `{opt:<name>}` placeholders inside `template` using `resolved_options`.
+///
+/// # Errors
+/// Returns [`PrideError::InvalidManifest`] if a placeholder is malformed or references an option
+/// absent from `resolved_options`.
+pub fn expand_derivation_description(
+    template: &str,
+    resolved_options: &BTreeMap<String, String>,
+    path: &Path,
+) -> Result<String> {
+    let fail = |reason: String| PrideError::InvalidManifest {
+        path: path.to_path_buf(),
+        reason,
+    };
+    let mut out = String::with_capacity(template.len());
+    let mut rest = template;
+    while let Some(open_idx) = rest.find('{') {
+        if rest[..open_idx].contains('}') {
+            return Err(fail(format!(
+                "unmatched '}}' in webapp.derivation_description '{template}'"
+            )));
+        }
+        out.push_str(&rest[..open_idx]);
+        let after_open = &rest[open_idx + 1..];
+        let Some(close_idx) = after_open.find('}') else {
+            return Err(fail(format!(
+                "unclosed '{{' in webapp.derivation_description '{template}'"
+            )));
+        };
+        let placeholder = &after_open[..close_idx];
+        let Some(opt_name) = placeholder.strip_prefix("opt:") else {
+            return Err(fail(format!(
+                "unsupported placeholder '{{{placeholder}}}' in webapp.derivation_description"
+            )));
+        };
+        let Some(value) = resolved_options.get(opt_name) else {
+            return Err(fail(format!(
+                "resolved options missing '{opt_name}' required by webapp.derivation_description"
+            )));
+        };
+        out.push_str(value);
+        rest = &after_open[close_idx + 1..];
+    }
+    if rest.contains('}') {
+        return Err(fail(format!(
+            "unmatched '}}' in webapp.derivation_description '{template}'"
+        )));
+    }
+    out.push_str(rest);
+    Ok(out)
 }
 
 fn is_safe_nifti_suffix(raw: &str) -> bool {
@@ -1296,5 +1499,134 @@ suffix = "_demo.nii.gz"
         assert!(is_safe_nifti_filename("input_synthsr.nii.gz"));
         assert!(is_safe_nifti_filename("defaced.nii"));
         assert!(is_safe_nifti_filename("CASE.NII.GZ"));
+    }
+
+    #[test]
+    fn validates_option_suffix_role_override_and_derivation_description_templates() {
+        let brainchop_like = r#"
+id = "demo-brainchop"
+version = "0.1.0"
+runtime_tier = "portable-onnx"
+
+[pride]
+package_name = "Demo Brainchop"
+install_dir = "inlineDemoBrainchopPride"
+work_dir_name = "demo-brainchop-work"
+
+[inputs]
+min_series = 1
+max_series = 1
+allow_enhanced_mr = false
+
+[[inputs.roles]]
+id = "flair"
+required = true
+description_hints = ["flair"]
+
+[[options]]
+name = "model"
+default = "mindmap"
+allowed_values = ["mindmap", "mindmap-fast", "mindsnap"]
+expose_in_xml = true
+
+[[options]]
+name = "allow_any_series"
+default = "false"
+allowed_values = ["false", "true"]
+expose_in_xml = false
+
+[[outputs]]
+id = "labels"
+series_description = "Demo Brainchop labels"
+encoding = "label-map"
+
+[[assets]]
+id = "bc-cli"
+relative_path = "brainchop/brainchop.exe"
+
+[[assets]]
+id = "dcm2niix"
+relative_path = "dcm2niix.exe"
+
+[webapp]
+cli_asset_id = "bc-cli"
+args = ["{input}", "{output_dir}", "--model", "{opt:model}", "--offline"]
+grid_mode = "source-slices"
+grid_check = "exact-input"
+image_type = "DERIVED\\PRIMARY\\OTHER\\SEGMENTATION"
+derivation_description = "Derived from Demo Brainchop (model={opt:model}); unsigned 16-bit label map"
+role_override_option = "allow_any_series"
+
+[webapp.output]
+kind = "directory-stem-option-suffix"
+option = "model"
+extension = ".nii"
+"#;
+        let parsed: AppManifest = toml::from_str(brainchop_like).unwrap();
+        parsed.validate(Path::new("app.toml")).unwrap();
+
+        let mut opts = BTreeMap::new();
+        opts.insert("model".to_string(), "mindmap-fast".to_string());
+        let expanded = expand_derivation_description(
+            &parsed.webapp.as_ref().unwrap().derivation_description,
+            &opts,
+            Path::new("app.toml"),
+        )
+        .unwrap();
+        assert_eq!(
+            expanded,
+            "Derived from Demo Brainchop (model=mindmap-fast); unsigned 16-bit label map"
+        );
+
+        // Reject unsupported extension on DirectoryStemOptionSuffix.
+        let mut bad_ext = parsed.clone();
+        bad_ext.webapp.as_mut().unwrap().output = WebappOutputSpec::DirectoryStemOptionSuffix {
+            option: "model".to_string(),
+            extension: ".mgz".to_string(),
+        };
+        assert!(bad_ext.validate(Path::new("app.toml")).is_err());
+
+        // Reject DirectoryStemOptionSuffix when webapp.args does not interpolate {opt:<option>}.
+        let mut drifted_args = parsed.clone();
+        drifted_args.webapp.as_mut().unwrap().args =
+            vec!["{input}".to_string(), "{output_dir}".to_string()];
+        assert!(drifted_args.validate(Path::new("app.toml")).is_err());
+
+        // Reject role_override_option when default is "true".
+        let mut bad_override_default = parsed.clone();
+        bad_override_default.options[1].default = "true".to_string();
+        assert!(bad_override_default
+            .validate(Path::new("app.toml"))
+            .is_err());
+
+        // Reject role_override_option when interpolated into webapp.args.
+        let mut override_in_args = parsed.clone();
+        override_in_args
+            .webapp
+            .as_mut()
+            .unwrap()
+            .args
+            .push("{opt:allow_any_series}".to_string());
+        assert!(override_in_args.validate(Path::new("app.toml")).is_err());
+
+        // Reject role_override_option when no [[inputs.roles]] are declared.
+        let mut override_no_roles = parsed.clone();
+        override_no_roles.inputs.roles.clear();
+        assert!(override_no_roles.validate(Path::new("app.toml")).is_err());
+
+        // Reject malformed or undeclared placeholder in derivation_description.
+        for bad_desc in [
+            "Derived from {opt:nonexistent}",
+            "Derived from {input}",
+            "Derived from {opt:model",
+            "Derived from model}",
+        ] {
+            let mut bad = parsed.clone();
+            bad.webapp.as_mut().unwrap().derivation_description = bad_desc.to_string();
+            assert!(
+                bad.validate(Path::new("app.toml")).is_err(),
+                "should reject derivation_description '{bad_desc}'"
+            );
+        }
     }
 }

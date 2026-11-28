@@ -21,6 +21,29 @@ pub struct SeriesRoleCandidate {
     pub contrast_count: usize,
 }
 
+/// Assign exported `candidates` one-to-one to declared `roles` while ignoring `description_hints`
+/// and `exclude_hints`, preserving all structural role checks (required roles, cardinality, and
+/// `min_contrasts`).
+///
+/// # Errors
+/// Returns [`PrideError::RoleAssignment`] if structural role constraints cannot be satisfied
+/// uniquely.
+pub fn assign_input_roles_ignoring_description_hints(
+    roles: &[InputRoleSpec],
+    candidates: &[SeriesRoleCandidate],
+) -> Result<BTreeMap<String, String>> {
+    let structural_roles: Vec<InputRoleSpec> = roles
+        .iter()
+        .cloned()
+        .map(|mut role| {
+            role.description_hints.clear();
+            role.exclude_hints.clear();
+            role
+        })
+        .collect();
+    assign_input_roles(&structural_roles, candidates)
+}
+
 /// Assign exported `candidates` one-to-one to declared `roles` using hint specificity and
 /// `min_contrasts`, returning a map from `role.id` to `candidate.series_uid`.
 ///
@@ -185,14 +208,28 @@ fn score_candidate_for_role(role: &InputRoleSpec, candidate: &SeriesRoleCandidat
     if candidate.contrast_count < role.min_contrasts {
         return 0;
     }
-    if role.description_hints.is_empty() {
-        return 1;
-    }
 
     let haystacks = [
         candidate.series_description.as_deref(),
         candidate.protocol_name.as_deref(),
     ];
+
+    for excl in &role.exclude_hints {
+        let needle = excl.trim().to_ascii_lowercase();
+        if needle.is_empty() {
+            continue;
+        }
+        for hay_raw in haystacks.into_iter().flatten() {
+            let hay = hay_raw.to_ascii_lowercase();
+            if match_hint_score(&hay, &needle) > 0 {
+                return 0;
+            }
+        }
+    }
+
+    if role.description_hints.is_empty() {
+        return 1;
+    }
 
     let mut best = 0usize;
     for hint in &role.description_hints {
@@ -261,6 +298,7 @@ mod tests {
                 id: "dess".to_string(),
                 required: true,
                 description_hints: vec!["dess".to_string(), "qdess".to_string()],
+                exclude_hints: Vec::new(),
                 min_contrasts: 1,
                 timing_source: None,
             },
@@ -268,6 +306,7 @@ mod tests {
                 id: "mapss_t1rho".to_string(),
                 required: true,
                 description_hints: vec!["t1rho".to_string(), "t1_rho".to_string()],
+                exclude_hints: Vec::new(),
                 min_contrasts: 3,
                 timing_source: Some(TimingSource::TriggerTime),
             },
@@ -275,6 +314,7 @@ mod tests {
                 id: "mapss_t2".to_string(),
                 required: false,
                 description_hints: vec!["t2".to_string()],
+                exclude_hints: Vec::new(),
                 min_contrasts: 3,
                 timing_source: Some(TimingSource::EchoTime),
             },
@@ -421,6 +461,7 @@ mod tests {
             id: "echo_role".to_string(),
             required: true,
             description_hints: vec!["écho".to_string()],
+            exclude_hints: Vec::new(),
             min_contrasts: 1,
             timing_source: None,
         }];
@@ -442,6 +483,7 @@ mod tests {
                 id: "role_a".to_string(),
                 required: true,
                 description_hints: vec!["mapss".to_string()],
+                exclude_hints: Vec::new(),
                 min_contrasts: 1,
                 timing_source: None,
             },
@@ -449,6 +491,7 @@ mod tests {
                 id: "role_b".to_string(),
                 required: true,
                 description_hints: vec!["mapss".to_string()],
+                exclude_hints: Vec::new(),
                 min_contrasts: 1,
                 timing_source: None,
             },
@@ -469,5 +512,108 @@ mod tests {
         ];
         let err = assign_input_roles(&tied_roles, &tied_cands).unwrap_err();
         assert!(err.to_string().contains("ambiguous"), "got {err}");
+    }
+
+    #[test]
+    fn flair_role_hints_accept_dark_fluid_and_reject_stir_and_t1_flair() {
+        let flair_roles = vec![InputRoleSpec {
+            id: "flair".to_string(),
+            required: true,
+            description_hints: vec![
+                "flair".to_string(),
+                "dark_fluid".to_string(),
+                "darkfluid".to_string(),
+            ],
+            exclude_hints: vec![
+                "t1".to_string(),
+                "t1w".to_string(),
+                "t1_flair".to_string(),
+                "t1flair".to_string(),
+            ],
+            min_contrasts: 1,
+            timing_source: None,
+        }];
+
+        for accepted in ["3D_Brain_VIEW_FLAIR", "AX_DARK_FLUID", "SAG_DarkFluid_T2"] {
+            let cand = vec![SeriesRoleCandidate {
+                series_uid: "1.2.3.20".to_string(),
+                series_description: Some(accepted.to_string()),
+                protocol_name: None,
+                contrast_count: 1,
+            }];
+            assert!(
+                assign_input_roles(&flair_roles, &cand).is_ok(),
+                "expected '{accepted}' to match FLAIR role"
+            );
+        }
+
+        for rejected in [
+            "fluid_sensitive_STIR",
+            "T1W_FLAIR_AX",
+            "AX_T1_FLAIR",
+            "SAG_T1FLAIR",
+            "3D_T1W_MPRAGE",
+        ] {
+            let cand = vec![SeriesRoleCandidate {
+                series_uid: "1.2.3.21".to_string(),
+                series_description: Some(rejected.to_string()),
+                protocol_name: None,
+                contrast_count: 1,
+            }];
+            assert!(
+                assign_input_roles(&flair_roles, &cand).is_err(),
+                "expected '{rejected}' to be rejected by FLAIR role"
+            );
+        }
+
+        // Ignoring description hints admits non-matching series descriptions, but still enforces
+        // structural role constraints (`min_contrasts` and multi-role cardinality).
+        let single_non_flair = vec![SeriesRoleCandidate {
+            series_uid: "1.2.3.22".to_string(),
+            series_description: Some("AX_3D_BRAIN".to_string()),
+            protocol_name: None,
+            contrast_count: 1,
+        }];
+        assert!(
+            assign_input_roles_ignoring_description_hints(&flair_roles, &single_non_flair).is_ok()
+        );
+
+        let multi_contrast_roles = vec![InputRoleSpec {
+            id: "multi_echo".to_string(),
+            required: true,
+            description_hints: vec!["flair".to_string()],
+            exclude_hints: Vec::new(),
+            min_contrasts: 2,
+            timing_source: None,
+        }];
+        assert!(
+            assign_input_roles_ignoring_description_hints(&multi_contrast_roles, &single_non_flair)
+                .is_err(),
+            "min_contrasts must still be enforced when description hints are bypassed"
+        );
+
+        let two_required_roles = vec![
+            InputRoleSpec {
+                id: "role_one".to_string(),
+                required: true,
+                description_hints: vec!["flair".to_string()],
+                exclude_hints: Vec::new(),
+                min_contrasts: 1,
+                timing_source: None,
+            },
+            InputRoleSpec {
+                id: "role_two".to_string(),
+                required: true,
+                description_hints: vec!["t2".to_string()],
+                exclude_hints: Vec::new(),
+                min_contrasts: 1,
+                timing_source: None,
+            },
+        ];
+        assert!(
+            assign_input_roles_ignoring_description_hints(&two_required_roles, &single_non_flair)
+                .is_err(),
+            "multiple required roles must still fail when only one candidate is present"
+        );
     }
 }

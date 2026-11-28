@@ -21,3 +21,7 @@ libc = "0.2"
 
 [dev-dependencies]
 tempfile = { workspace = true }
+
+[[example]]
+name = "make_phantom"
+test = true

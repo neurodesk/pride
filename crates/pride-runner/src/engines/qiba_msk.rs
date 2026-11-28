@@ -668,6 +668,7 @@ pub fn run_with_segmenter(
             .unwrap_or_else(|| "QIBA MSK Cartilage Labels".to_string()),
         image_type: LABELS_IMAGE_TYPE.to_string(),
         derivation_description: LABELS_DERIVATION.to_string(),
+        emit_voxel_count_comment: false,
     };
     write_cell_exact_classic_series(
         &labels_f32,
@@ -1195,6 +1196,7 @@ mod tests {
         let manifest = load_qiba_manifest();
         let opts = manifest.resolve_options(&invocation).unwrap();
 
+        let role_override_applied = std::sync::atomic::AtomicBool::new(false);
         let ctx = EngineContext {
             manifest: &manifest,
             bundle_dir: temp.path(),
@@ -1204,6 +1206,7 @@ mod tests {
             probe_report: &probe_report,
             invocation: &invocation,
             resolved_options: &opts,
+            role_override_applied: &role_override_applied,
         };
         let seg = StaticSegmenter {
             labels: dess_labels,
@@ -1322,6 +1325,7 @@ mod tests {
         let manifest = load_qiba_manifest();
         let opts = manifest.resolve_options(&invocation).unwrap();
 
+        let role_override_applied = std::sync::atomic::AtomicBool::new(false);
         let ctx = EngineContext {
             manifest: &manifest,
             bundle_dir: temp.path(),
@@ -1331,6 +1335,7 @@ mod tests {
             probe_report: &probe_report,
             invocation: &invocation,
             resolved_options: &opts,
+            role_override_applied: &role_override_applied,
         };
         let seg = StaticSegmenter {
             labels: dess_labels,
@@ -1370,6 +1375,7 @@ mod tests {
         let (cat1, rep1) = probe_directory(&exp1, false).unwrap();
         let inv1 = JobInvocation::parse("job-qiba-badfor", &uids1, &[]).unwrap();
         let opts1 = manifest.resolve_options(&inv1).unwrap();
+        let role_override_applied1 = std::sync::atomic::AtomicBool::new(false);
         let ctx1 = EngineContext {
             manifest: &manifest,
             bundle_dir: temp1.path(),
@@ -1379,6 +1385,7 @@ mod tests {
             probe_report: &rep1,
             invocation: &inv1,
             resolved_options: &opts1,
+            role_override_applied: &role_override_applied1,
         };
         assert!(run_with_segmenter(&ctx1, &StaticSegmenter { labels: labels1 }).is_err());
 
@@ -1399,6 +1406,7 @@ mod tests {
         let (cat2, rep2) = probe_directory(&exp2, false).unwrap();
         let inv2 = JobInvocation::parse("job-qiba-nott", &uids2, &[]).unwrap();
         let opts2 = manifest.resolve_options(&inv2).unwrap();
+        let role_override_applied2 = std::sync::atomic::AtomicBool::new(false);
         let ctx2 = EngineContext {
             manifest: &manifest,
             bundle_dir: temp2.path(),
@@ -1408,6 +1416,7 @@ mod tests {
             probe_report: &rep2,
             invocation: &inv2,
             resolved_options: &opts2,
+            role_override_applied: &role_override_applied2,
         };
         assert!(run_with_segmenter(&ctx2, &StaticSegmenter { labels: labels2 }).is_err());
     }
@@ -1562,6 +1571,7 @@ mod tests {
         // medial/lateral tibial cartilage natively without centroid splitting).
         let inv_auto = JobInvocation::parse("job-qiba-onnx", &uid_list, &[]).unwrap();
         let opts_auto = manifest.resolve_options(&inv_auto).unwrap();
+        let role_override_applied = std::sync::atomic::AtomicBool::new(false);
         let ctx_auto = EngineContext {
             manifest: &manifest,
             bundle_dir: &bundle,
@@ -1571,6 +1581,7 @@ mod tests {
             probe_report: &probe_report,
             invocation: &inv_auto,
             resolved_options: &opts_auto,
+            role_override_applied: &role_override_applied,
         };
         let published = run(&ctx_auto).unwrap().published;
         assert_eq!(published.len(), 5);
@@ -1637,6 +1648,7 @@ mod tests {
         let (cat1, rep1) = probe_directory(&exp1, false).unwrap();
         let inv1 = JobInvocation::parse("job-qiba-empty-roi", &uids1, &[]).unwrap();
         let opts1 = manifest.resolve_options(&inv1).unwrap();
+        let role_override_applied1 = std::sync::atomic::AtomicBool::new(false);
         let ctx1 = EngineContext {
             manifest: &manifest,
             bundle_dir: temp1.path(),
@@ -1646,6 +1658,7 @@ mod tests {
             probe_report: &rep1,
             invocation: &inv1,
             resolved_options: &opts1,
+            role_override_applied: &role_override_applied1,
         };
         let err1 = run_with_segmenter(
             &ctx1,
@@ -1687,6 +1700,7 @@ mod tests {
         let (cat2, rep2) = probe_directory(&exp2, false).unwrap();
         let inv2 = JobInvocation::parse("job-qiba-zero-fits", &uids2, &[]).unwrap();
         let opts2 = manifest.resolve_options(&inv2).unwrap();
+        let role_override_applied2 = std::sync::atomic::AtomicBool::new(false);
         let ctx2 = EngineContext {
             manifest: &manifest,
             bundle_dir: temp2.path(),
@@ -1696,6 +1710,7 @@ mod tests {
             probe_report: &rep2,
             invocation: &inv2,
             resolved_options: &opts2,
+            role_override_applied: &role_override_applied2,
         };
         let err2 = run_with_segmenter(
             &ctx2,

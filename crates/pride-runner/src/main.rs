@@ -7,6 +7,7 @@ use std::ffi::OsStr;
 use std::fs::{self, OpenOptions};
 use std::io::Read;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant, SystemTime};
 
 use anyhow::{bail, Context, Result};
@@ -361,6 +362,7 @@ fn main() -> Result<()> {
                 let _ = fs::copy(&temp_sc_log, workspace.work_dir.join("self-check.log"));
             }
 
+            let role_override_applied = AtomicBool::new(false);
             let job_result: Result<crate::engines::EngineOutcome> = (|| {
                 let t_exp = Instant::now();
                 let export_log = workspace.work_dir.join("pride-export.log");
@@ -397,6 +399,7 @@ fn main() -> Result<()> {
                     probe_report: &probe_report,
                     invocation: &invocation,
                     resolved_options: &resolved_options,
+                    role_override_applied: &role_override_applied,
                 };
                 let outcome = execute_engine(&ctx)?;
                 stage_timings_ms.insert("engine".to_string(), elapsed_ms(t_eng));
@@ -411,6 +414,9 @@ fn main() -> Result<()> {
                 invocation.series_uids.len(),
                 pkg_manifest_sha,
                 stage_timings_ms,
+                Some(&resolved_options),
+                &[],
+                role_override_applied.load(Ordering::Relaxed),
                 &job_result,
             );
             let outcome = job_result?;
@@ -479,6 +485,8 @@ fn main() -> Result<()> {
             let _active_guard = ActiveJobGuard::create(&workspace.work_dir)?;
 
             let mut series_count = 0usize;
+            let mut resolved_options_for_summary: Option<BTreeMap<String, String>> = None;
+            let role_override_applied = AtomicBool::new(false);
             let job_result: Result<crate::engines::EngineOutcome> = (|| {
                 let t_probe = Instant::now();
                 let (initial_catalog, _) = probe_directory(&workspace.input_dir, false)?;
@@ -503,6 +511,7 @@ fn main() -> Result<()> {
                 let invocation = JobInvocation::parse("replay_job", &raw_series_uids, &options)?;
                 series_count = invocation.series_uids.len();
                 let resolved_options = loaded.resolve_options(&invocation)?;
+                resolved_options_for_summary = Some(resolved_options.clone());
 
                 let effective_export_dir = materialize_replay_input_if_subset(
                     &workspace.input_dir,
@@ -524,6 +533,7 @@ fn main() -> Result<()> {
                     probe_report: &probe_report,
                     invocation: &invocation,
                     resolved_options: &resolved_options,
+                    role_override_applied: &role_override_applied,
                 };
                 let outcome = execute_engine(&ctx)?;
                 stage_timings_ms.insert("engine".to_string(), elapsed_ms(t_eng));
@@ -538,6 +548,9 @@ fn main() -> Result<()> {
                 series_count,
                 pkg_manifest_sha,
                 stage_timings_ms,
+                resolved_options_for_summary.as_ref(),
+                &options,
+                role_override_applied.load(Ordering::Relaxed),
                 &job_result,
             );
             let outcome = job_result?;
@@ -1605,6 +1618,23 @@ fn classify_failure_code(err: &anyhow::Error) -> &'static str {
     }
 }
 
+fn detect_role_override_requested(
+    manifest: &AppManifest,
+    resolved_options: Option<&BTreeMap<String, String>>,
+    raw_options: &[String],
+) -> Option<bool> {
+    let override_opt = manifest
+        .webapp
+        .as_ref()
+        .and_then(|w| w.role_override_option.as_deref())?;
+    if let Some(opts) = resolved_options {
+        return Some(opts.get(override_opt).is_some_and(|v| v == "true"));
+    }
+    let expected_pair = format!("{override_opt}=true");
+    Some(raw_options.iter().any(|raw| raw == &expected_pair))
+}
+
+#[allow(clippy::too_many_arguments)]
 fn write_job_summary(
     work_dir: &Path,
     mode: &str,
@@ -1612,6 +1642,9 @@ fn write_job_summary(
     input_series_count: usize,
     package_manifest_sha256: Option<String>,
     stage_timings_ms: BTreeMap<String, u64>,
+    resolved_options: Option<&BTreeMap<String, String>>,
+    raw_options: &[String],
+    role_override_applied: bool,
     outcome: &Result<crate::engines::EngineOutcome>,
 ) {
     let summary = match outcome {
@@ -1630,24 +1663,58 @@ fn write_job_summary(
             "published_series_uids": ok.published_series_uids,
             "metrics": ok.metrics,
         }),
-        Err(err) => serde_json::json!({
-            "schema_version": JOB_SUMMARY_SCHEMA_VERSION,
-            "mode": mode,
-            "app_id": manifest.id,
-            "app_version": manifest.version,
-            "status": "failed",
-            "failure_code": classify_failure_code(err),
-            "error_message": format!("{err:#}"),
-            "input_series_count": input_series_count,
-            "package_manifest_sha256": package_manifest_sha256,
-            "stage_timings_ms": stage_timings_ms,
-            "published_file_count": 0,
-            "published_series_uids": Vec::<String>::new(),
-            "metrics": BTreeMap::<String, serde_json::Value>::new(),
-        }),
+        Err(err) => {
+            let mut failure_metrics = BTreeMap::<String, serde_json::Value>::new();
+            if let Some(requested) =
+                detect_role_override_requested(manifest, resolved_options, raw_options)
+            {
+                failure_metrics.insert(
+                    "role_override_requested".to_string(),
+                    serde_json::json!(requested),
+                );
+                failure_metrics.insert(
+                    "role_check_overridden".to_string(),
+                    serde_json::json!(role_override_applied),
+                );
+            }
+            if let Some(opts) = resolved_options {
+                for (k, v) in opts {
+                    failure_metrics.insert(format!("option_{k}"), serde_json::json!(v));
+                }
+            }
+            serde_json::json!({
+                "schema_version": JOB_SUMMARY_SCHEMA_VERSION,
+                "mode": mode,
+                "app_id": manifest.id,
+                "app_version": manifest.version,
+                "status": "failed",
+                "failure_code": classify_failure_code(err),
+                "error_message": format!("{err:#}"),
+                "input_series_count": input_series_count,
+                "package_manifest_sha256": package_manifest_sha256,
+                "stage_timings_ms": stage_timings_ms,
+                "published_file_count": 0,
+                "published_series_uids": Vec::<String>::new(),
+                "metrics": failure_metrics,
+            })
+        }
     };
-    if let Ok(json) = serde_json::to_string_pretty(&summary) {
-        let _ = fs::write(work_dir.join(JOB_SUMMARY_FILENAME), format!("{json}\n"));
+    let summary_path = work_dir.join(JOB_SUMMARY_FILENAME);
+    match serde_json::to_string_pretty(&summary) {
+        Ok(json) => {
+            if let Err(err) = fs::write(&summary_path, format!("{json}\n")) {
+                eprintln!(
+                    "WARNING: failed to write job summary {}: {err}",
+                    summary_path.display()
+                );
+            }
+        }
+        Err(err) => {
+            eprintln!(
+                "WARNING: failed to serialize job summary {}: {err}",
+                summary_path.display()
+            );
+        }
     }
 }
 
