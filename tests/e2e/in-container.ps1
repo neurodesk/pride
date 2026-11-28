@@ -78,6 +78,24 @@ if ($App -eq 'synthseg') {
 }
 else {
     $PackageDir = Join-Path $Bundle 'inlineQSMxTPride'
+    if ($SystemRuntime -eq 'none') {
+        '--- Negative control: qsmxt.exe without app-local Visual C++ DLLs'
+        $ControlQsm = 'C:\control\qsmxt'
+        if (Test-Path -LiteralPath $ControlQsm) {
+            Remove-Item -LiteralPath $ControlQsm -Recurse -Force
+        }
+        New-Item -ItemType Directory -Force $ControlQsm | Out-Null
+        Copy-Item -LiteralPath (Join-Path $PackageDir 'qsmxt.exe') -Destination (Join-Path $ControlQsm 'qsmxt.exe')
+
+        $ErrorActionPreference = 'Continue'
+        $null = & (Join-Path $ControlQsm 'qsmxt.exe') --version 2>&1
+        $NegExit = $LASTEXITCODE
+        $ErrorActionPreference = 'Stop'
+        if ($NegExit -ne -1073741515 -and $NegExit -ne 0xC0000135) {
+            throw "QSMxT negative control expected STATUS_DLL_NOT_FOUND (-1073741515 / 0xC0000135), got exit $NegExit"
+        }
+        "Negative control failed as expected with STATUS_DLL_NOT_FOUND (exit $NegExit)"
+    }
 }
 
 '--- Positive check: pride-runner.exe self-check on unmodified bundle'

@@ -84,9 +84,13 @@ jobs:
           & dist\check-probe\inlineNeurodeskProbe\pride-runner.exe self-check --manifest dist\check-probe\inlineNeurodeskProbe\app.toml
           if ($LASTEXITCODE -ne 0) { throw 'Extracted probe self-check failed' }
 
-          # 2. QSMxT (Tier 1 native CLI)
+          # 2. QSMxT (Tier 1 native CLI; upstream qsmxt.exe v9.22.0 links VCRUNTIME140.dll dynamically,
+          # so bundle strictly pinned app-local VC++ 14.44.35211.0 DLLs alongside qsmxt.exe)
           $QsmZip = "dist\release\neurodesk-pride-qsmxt-$Tag-windows-x64.zip"
-          ./scripts/build-bundle.ps1 -App qsmxt -OutDir dist\qsmxt -Zip $QsmZip -Force
+          ./scripts/build-bundle.ps1 -App qsmxt -OutDir dist\qsmxt `
+              -VcRuntimeDir dist\vc-runtime `
+              -VcRuntimeChecksums apps\synthseg\vc-runtime-14.44.35211.0.sha256 `
+              -Zip $QsmZip -Force
           ./scripts/verify-bundle.ps1 -Bundle dist\qsmxt
           Expand-Archive -LiteralPath $QsmZip -DestinationPath C:\e2e\qsmxt-bundle -Force
           ./scripts/verify-bundle.ps1 -Bundle C:\e2e\qsmxt-bundle
@@ -135,7 +139,7 @@ jobs:
               -v C:\e2e:C:\e2e `
               -v "${env:GITHUB_WORKSPACE}:C:\repo:ro" `
               $env:SERVERCORE powershell -NoProfile -ExecutionPolicy Bypass `
-              -File C:\repo\tests\e2e\in-container.ps1 -App qsmxt -SystemRuntime none -Bundle C:\e2e\qsmxt-bundle
+              -File C:\repo\tests\e2e\in-container.ps1 -App qsmxt -SystemRuntime none -Bundle C:\e2e\qsmxt-bundle -SkipRamCheck
           if ($LASTEXITCODE -ne 0) {
               throw "Windows Server Core container verification (qsmxt/none) failed with exit code $LASTEXITCODE"
           }

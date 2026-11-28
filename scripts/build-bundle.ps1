@@ -139,8 +139,10 @@ function Assert-MicrosoftAuthenticode([string]$FilePath) {
         throw "Authenticode signature check failed for ${FilePath}: Status=$($Sig.Status) ($($Sig.StatusMessage))"
     }
     $Subject = if ($Sig.SignerCertificate) { $Sig.SignerCertificate.Subject } else { '' }
-    if ($Subject -notmatch 'CN=Microsoft Corporation') {
-        throw "Unexpected Authenticode signer for ${FilePath}: '$Subject' (expected CN=Microsoft Corporation)"
+    $AllowedCn = $Subject -match '(^|,\s*)CN=(Microsoft Corporation|Microsoft Windows Software Compatibility Publisher|Microsoft Windows)(,|$)'
+    $AllowedOrg = $Subject -match '(^|,\s*)O=Microsoft Corporation(,|$)'
+    if (-not ($AllowedCn -and $AllowedOrg)) {
+        throw "Unexpected Authenticode signer for ${FilePath}: '$Subject' (expected a valid Microsoft Corporation Authenticode certificate)"
     }
 }
 
@@ -300,8 +302,8 @@ if ($VcRuntimeChecksumsFull -and [string]::IsNullOrWhiteSpace($VcRuntimeDirFull)
     throw "-VcRuntimeChecksums requires -VcRuntimeDir"
 }
 
-if ($App -eq 'synthseg' -and [string]::IsNullOrWhiteSpace($VcRuntimeDirFull)) {
-    throw "-App synthseg requires pinned Visual C++ 14.40+ runtime DLLs: pass -VcRuntimeDir and -VcRuntimeChecksums (stage via ./scripts/export-vc-runtime.ps1 -FromPinnedRedist)"
+if (($App -eq 'synthseg' -or $App -eq 'qsmxt') -and [string]::IsNullOrWhiteSpace($VcRuntimeDirFull)) {
+    throw "-App $App requires pinned Visual C++ 14.40+ runtime DLLs: pass -VcRuntimeDir and -VcRuntimeChecksums (stage via ./scripts/export-vc-runtime.ps1 -FromPinnedRedist)"
 }
 
 if ($VcRuntimeDirFull) {
