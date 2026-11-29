@@ -1,0 +1,69 @@
+id = "dwidenoise"
+version = "0.1.0"
+runtime_tier = "portable-onnx"
+
+[pride]
+package_name = "Inline DWI Denoise Pride"
+install_dir = "inlineDwiDenoisePride"
+entrypoint = "pride-launch.pl"
+work_dir_name = "dwidenoise-work"
+
+[inputs]
+min_series = 1
+max_series = 1
+allow_enhanced_mr = true
+
+[self_check]
+command = "dwidenoise/dwidenoise.exe"
+args = ["self-check"]
+min_free_ram_mib = 4096
+
+[[outputs]]
+id = "dwi_denoised"
+series_description = "DWI Patch2Self Denoised"
+encoding = "intensity-image"
+
+[webapp]
+cli_asset_id = "dwidenoise-cli"
+dcm2niix_asset_id = "dcm2niix"
+args = ["{input}", "{output_dir}", "--bval", "{input_bval}"]
+grid_mode = "source-slices"
+grid_check = "exact-input"
+image_type = "DERIVED\\PRIMARY\\DIFFUSION\\DENOISED"
+derivation_description = "Derived from Neurodesk Patch2Self DWI denoising (DIPY 1.12.1 v1 OLS port); 4D Classic MR diffusion series"
+min_in_bounds_percent = 50
+require_nonzero_voxels = true
+timeout_secs = 1800
+archive_layout = "single-top-dir"
+allow_4d_dwi = true
+
+[webapp.output]
+kind = "directory-bids-derivative"
+desc = "denoised"
+
+[packaging]
+requires_vc_runtime = false
+disallow_native_libs = true
+required_notices = [
+  "dcm2niix.LICENSE",
+  "dwidenoise/LICENSE",
+  "dwidenoise/NOTICE",
+  "dwidenoise/licenses/node/LICENSE",
+  "dwidenoise/licenses/npm/THIRD_PARTY.txt",
+]
+
+[[assets]]
+id = "dwidenoise-cli"
+relative_path = "dwidenoise/dwidenoise.exe"
+file_sha256 = "f1ab4f4b803cc64bd11a2634cd884b481153a83e631fd5c32ee00962489eb26a"
+archive_sha256 = "062842d5486d73587e45b1001d24b07abebbadadcfb4896b9dbecd5e2be8ef4a"
+source_url = "https://github.com/neurodesk/webapps/releases/download/dwidenoise-v0.4.20261119/dwidenoise-0.4.20261119-windows-x64.zip"
+license = "BSD-3-Clause (DIPY Patch2Self WASM port; see dwidenoise/LICENSE, dwidenoise/NOTICE, dwidenoise/licenses/node/LICENSE, and dwidenoise/licenses/npm/THIRD_PARTY.txt)"
+
+[[assets]]
+id = "dcm2niix"
+relative_path = "dcm2niix.exe"
+file_sha256 = "583b3066cdc961f33662562be15fbd925411b3ff6126aa822a8050550449cb0a"
+archive_sha256 = "71ab03724075c2bf95841588a12efa64c89aff5cc52a36b04d40ac378e9c31fd"
+source_url = "https://github.com/rordenlab/dcm2niix/releases/download/v1.0.20261029/dcm2niix_win.zip"
+license = "BSD-2-Clause (see dcm2niix.LICENSE)"

@@ -7,16 +7,20 @@ use std::path::{Path, PathBuf};
 use dicom::core::Tag;
 use dicom::dictionary_std::tags;
 use dicom::object::{DefaultDicomObject, FileMetaTable, InMemDicomObject};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 use crate::philips::{
-    decode_private_f64, open_dicom_file, validate_part10_mr_wire, PhilipsIntensityScaling,
+    decode_private_f64, find_private_creator_block, open_dicom_file, private_tag,
+    validate_part10_mr_wire, PhilipsIntensityScaling, PHILIPS_IMAGING_DD_001,
+    PHILIPS_IMAGING_DIFFUSION_B_FACTOR, PHILIPS_IMAGING_GROUP, PHILIPS_MR_DIFFUSION_DIR_AP,
+    PHILIPS_MR_DIFFUSION_DIR_FH, PHILIPS_MR_DIFFUSION_DIR_RL, PHILIPS_MR_GROUP,
+    PHILIPS_MR_IMAGING_DD_001,
 };
 use crate::writer::{read_raw_part10_meta, validate_mr_pixel_data};
 use crate::{DicomError, Result, CLASSIC_MR_IMAGE_STORAGE, ENHANCED_MR_IMAGE_STORAGE};
 
 /// Storage representation of an ingested MR frame.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum MrStorageKind {
     /// Classic single-frame MR Image Storage (`1.2.840.10008.5.1.4.1.1.4`).
@@ -83,8 +87,15 @@ pub struct FrameRecord {
     pub inversion_time_ms: Option<f64>,
     /// Temporal index (`TemporalPositionIdentifier` or Enhanced `TemporalPositionIndex`).
     pub temporal_position: Option<i64>,
+    /// `AcquisitionNumber (0020,0012)` when present.
+    pub acquisition_number: Option<i64>,
     /// Spatial in-stack slice index (`InStackPositionNumber`), kept separate from temporal index.
     pub in_stack_position_number: Option<i64>,
+    /// Diffusion b-value in `s/mm^2` (`DiffusionBValue (0018,9087)` or Philips `(2001,xx03)`).
+    pub diffusion_b_value: Option<f64>,
+    /// Diffusion gradient orientation unit vector (`DiffusionGradientOrientation (0018,9089)` or
+    /// Philips `(2005,xxB0..xxB2)`).
+    pub diffusion_gradient_orientation: Option<[f64; 3]>,
     /// Per-frame public and Philips private intensity scaling.
     pub intensity_scaling: PhilipsIntensityScaling,
 }
@@ -374,6 +385,8 @@ fn extract_mr_frames(
                 Ok(s) => s,
                 Err(err) => return ExtractedFile::Malformed(err.to_string()),
             };
+            let (diffusion_b_value, diffusion_gradient_orientation) =
+                extract_classic_diffusion_metadata(inner);
             ExtractedFile::MrFrames(vec![FrameRecord {
                 path: path.to_path_buf(),
                 frame_index: 0,
@@ -402,7 +415,10 @@ fn extract_mr_frames(
                 trigger_time_ms: read_f64(inner, tags::TRIGGER_TIME),
                 inversion_time_ms: read_f64(inner, tags::INVERSION_TIME),
                 temporal_position: read_i64(inner, tags::TEMPORAL_POSITION_IDENTIFIER),
+                acquisition_number: read_i64(inner, tags::ACQUISITION_NUMBER),
                 in_stack_position_number: read_i64(inner, tags::IN_STACK_POSITION_NUMBER),
+                diffusion_b_value,
+                diffusion_gradient_orientation,
                 intensity_scaling,
             }])
         }
@@ -491,6 +507,23 @@ fn extract_mr_frames(
                     })
                     .or_else(|| read_f64(inner, tags::INVERSION_TIME));
 
+                let mr_diffusion = fg(tags::MR_DIFFUSION_SEQUENCE);
+                let (classic_bval, classic_grad) = extract_classic_diffusion_metadata(inner);
+                let diffusion_b_value = mr_diffusion
+                    .and_then(|item| read_f64(item, tags::DIFFUSION_B_VALUE))
+                    .or(classic_bval);
+                let diffusion_gradient_orientation = mr_diffusion
+                    .and_then(|item| {
+                        first_sequence_item(item, tags::DIFFUSION_GRADIENT_DIRECTION_SEQUENCE)
+                            .and_then(|g| {
+                                read_fixed_floats::<3>(g, tags::DIFFUSION_GRADIENT_ORIENTATION)
+                            })
+                            .or_else(|| {
+                                read_fixed_floats::<3>(item, tags::DIFFUSION_GRADIENT_ORIENTATION)
+                            })
+                    })
+                    .or(classic_grad);
+
                 frames.push(FrameRecord {
                     path: path.to_path_buf(),
                     frame_index: frame_idx,
@@ -531,14 +564,56 @@ fn extract_mr_frames(
                     inversion_time_ms,
                     temporal_position: frame_content
                         .and_then(|item| read_i64(item, tags::TEMPORAL_POSITION_INDEX)),
+                    acquisition_number: read_i64(inner, tags::ACQUISITION_NUMBER),
                     in_stack_position_number: frame_content
                         .and_then(|item| read_i64(item, tags::IN_STACK_POSITION_NUMBER)),
+                    diffusion_b_value,
+                    diffusion_gradient_orientation,
                     intensity_scaling: scaling,
                 });
             }
             ExtractedFile::MrFrames(frames)
         }
     }
+}
+
+fn extract_classic_diffusion_metadata(
+    object: &InMemDicomObject,
+) -> (Option<f64>, Option<[f64; 3]>) {
+    let bval = read_f64(object, tags::DIFFUSION_B_VALUE).or_else(|| {
+        let block =
+            find_private_creator_block(object, PHILIPS_IMAGING_GROUP, PHILIPS_IMAGING_DD_001)?;
+        read_f64(
+            object,
+            private_tag(
+                PHILIPS_IMAGING_GROUP,
+                block,
+                PHILIPS_IMAGING_DIFFUSION_B_FACTOR,
+            ),
+        )
+    });
+    let grad = read_fixed_floats::<3>(object, tags::DIFFUSION_GRADIENT_ORIENTATION).or_else(|| {
+        let block =
+            find_private_creator_block(object, PHILIPS_MR_GROUP, PHILIPS_MR_IMAGING_DD_001)?;
+        let rl = read_f64(
+            object,
+            private_tag(PHILIPS_MR_GROUP, block, PHILIPS_MR_DIFFUSION_DIR_RL),
+        )?;
+        let ap = read_f64(
+            object,
+            private_tag(PHILIPS_MR_GROUP, block, PHILIPS_MR_DIFFUSION_DIR_AP),
+        )?;
+        let fh = read_f64(
+            object,
+            private_tag(PHILIPS_MR_GROUP, block, PHILIPS_MR_DIFFUSION_DIR_FH),
+        )?;
+        if rl.is_finite() && ap.is_finite() && fh.is_finite() {
+            Some([rl, ap, fh])
+        } else {
+            None
+        }
+    });
+    (bval.filter(|v| v.is_finite() && *v >= 0.0), grad)
 }
 
 fn first_sequence_item(object: &InMemDicomObject, tag: Tag) -> Option<&InMemDicomObject> {

@@ -5,6 +5,7 @@
 //! normalization, Philips floating-point signal decoding, and a Phase 0 scanner tag probe.
 
 pub mod catalog;
+pub mod commission;
 pub mod encode;
 pub mod grid;
 pub mod philips;

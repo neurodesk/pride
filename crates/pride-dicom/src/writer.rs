@@ -10,17 +10,21 @@ use dicom::core::value::DataSetSequence;
 use dicom::core::{DataElement, DicomValue, PrimitiveValue, Tag, VR};
 use dicom::dictionary_std::{tags, uids};
 use dicom::object::mem::InMemElement;
-use dicom::object::{open_file, FileMetaTable, FileMetaTableBuilder, InMemDicomObject};
+use dicom::object::{
+    open_file, DefaultDicomObject, FileMetaTable, FileMetaTableBuilder, InMemDicomObject,
+};
 use ndarray::Array3;
 use pride_core::publish::derived_filename;
 
 use crate::catalog::{read_fixed_floats, read_trimmed_str};
 use crate::encode::{format_ds, label_window, QuantitativeRescale};
-use crate::grid::{cross, dot, norm, NiftiVolume, PlaneGeometry};
+use crate::grid::{cross, dot, norm, NiftiVolume, NiftiVolume4d, PlaneGeometry};
 use crate::philips::{
-    find_private_creator_block, private_tag, update_philips_derived_metadata,
-    validate_part10_mr_wire, PHILIPS_IMAGING_DD_001, PHILIPS_IMAGING_GROUP,
-    PHILIPS_IMAGING_SLICE_ORIENTATION, PHILIPS_MR_GROUP, PHILIPS_MR_IMAGING_DD_001,
+    decode_private_f64, find_private_creator_block, open_dicom_file, private_tag,
+    update_philips_derived_metadata, validate_part10_mr_wire, PhilipsIntensityScaling,
+    PHILIPS_IMAGING_DD_001, PHILIPS_IMAGING_DIFFUSION_B_FACTOR, PHILIPS_IMAGING_GROUP,
+    PHILIPS_IMAGING_SLICE_ORIENTATION, PHILIPS_MR_DIFFUSION_DIR_AP, PHILIPS_MR_DIFFUSION_DIR_FH,
+    PHILIPS_MR_DIFFUSION_DIR_RL, PHILIPS_MR_GROUP, PHILIPS_MR_IMAGING_DD_001,
     PHILIPS_MR_SCALE_INTERCEPT, PHILIPS_MR_SCALE_SLOPE, PHILIPS_MR_WINDOW_CENTER,
     PHILIPS_MR_WINDOW_WIDTH,
 };
@@ -1465,20 +1469,51 @@ pub fn write_cell_exact_classic_series(
     series_index: usize,
     mode: &DerivedOutputMode,
 ) -> Result<Vec<PathBuf>> {
-    if reference_slice_paths.is_empty() {
+    let selectors: Vec<(PathBuf, Option<usize>)> = reference_slice_paths
+        .iter()
+        .cloned()
+        .map(|p| (p, None))
+        .collect();
+    write_cell_exact_classic_series_from_frames(
+        volume,
+        &selectors,
+        output_dir,
+        series_index,
+        mode,
+        false,
+    )
+}
+
+/// Write a 3D `Array3<f32>` volume (`(columns, rows, slices)`) cell-for-cell onto either Classic
+/// MR slices (`frame_index == None`) or (when `allow_enhanced_mr` is `true`) specific 0-based
+/// Enhanced MR frames (`frame_index == Some(idx)`), emitting Classic MR DICOMs with exact
+/// per-slice geometry and 1-based `ReferencedFrameNumber (0008,1160)` for Enhanced MR sources.
+///
+/// # Errors
+/// Returns [`DicomError`] if `volume` dimensions do not match the validated reference frames, if
+/// `mode` is [`DerivedOutputMode::BurnedInReport`], if files already exist, or on I/O failure.
+pub fn write_cell_exact_classic_series_from_frames(
+    volume: &Array3<f32>,
+    reference_frames: &[(PathBuf, Option<usize>)],
+    output_dir: &Path,
+    series_index: usize,
+    mode: &DerivedOutputMode,
+    allow_enhanced_mr: bool,
+) -> Result<Vec<PathBuf>> {
+    if reference_frames.is_empty() {
         return Err(DicomError::InvalidGeometry {
             reason: "reference slice list is empty".to_string(),
         });
     }
 
-    let slices = load_and_validate_stack(reference_slice_paths)?;
+    let slices = load_selected_frames_as_stack(reference_frames, allow_enhanced_mr)?;
     if slices
         .iter()
         .enumerate()
         .any(|(sorted_idx, s)| s.input_index != sorted_idx)
     {
         return Err(DicomError::InvalidGeometry {
-            reason: "reference_slice_paths must be ordered strictly ascending along the slice normal for cell-exact writing".to_string(),
+            reason: "reference_frames must be ordered strictly ascending along the slice normal for cell-exact writing".to_string(),
         });
     }
     let (nx, ny, nz) = volume.dim();
@@ -1858,6 +1893,63 @@ pub fn write_burned_in_classic_report_with_uid(
     mode: &DerivedOutputMode,
     allow_enhanced_mr: bool,
 ) -> Result<(PathBuf, String)> {
+    let mut slices = load_and_validate_stack_with_options(
+        &[reference_slice_path.to_path_buf()],
+        allow_enhanced_mr,
+    )?;
+    write_burned_in_classic_report_from_template(
+        pixels,
+        rows,
+        columns,
+        slices.remove(0).object,
+        output_dir,
+        series_index,
+        mode,
+    )
+}
+
+/// Write a single burned-in monochrome QC summary frame from a specific Classic MR slice
+/// (`frame_index == None`) or a specific 0-based Enhanced MR frame (`frame_index == Some(idx)`),
+/// supporting multi-contrast Enhanced MR series (such as MAPSS T1rho/T2) without requiring the
+/// source file to be a single-echo 3D stack.
+///
+/// # Errors
+/// Returns [`DicomError`] if `mode` is not [`DerivedOutputMode::BurnedInReport`], if `pixels.len()`
+/// does not equal `rows * columns`, if the reference frame is invalid, or if output already exists.
+#[allow(clippy::too_many_arguments)]
+pub fn write_burned_in_classic_report_from_frame(
+    pixels: &[u16],
+    rows: u16,
+    columns: u16,
+    reference_frame: (&Path, Option<usize>),
+    output_dir: &Path,
+    series_index: usize,
+    mode: &DerivedOutputMode,
+    allow_enhanced_mr: bool,
+) -> Result<(PathBuf, String)> {
+    let (path, frame_idx) = reference_frame;
+    let mut slices =
+        load_selected_frames_as_stack(&[(path.to_path_buf(), frame_idx)], allow_enhanced_mr)?;
+    write_burned_in_classic_report_from_template(
+        pixels,
+        rows,
+        columns,
+        slices.remove(0).object,
+        output_dir,
+        series_index,
+        mode,
+    )
+}
+
+fn write_burned_in_classic_report_from_template(
+    pixels: &[u16],
+    rows: u16,
+    columns: u16,
+    mut object: InMemDicomObject,
+    output_dir: &Path,
+    series_index: usize,
+    mode: &DerivedOutputMode,
+) -> Result<(PathBuf, String)> {
     let DerivedOutputMode::BurnedInReport {
         series_description,
         image_type,
@@ -1882,11 +1974,6 @@ pub fn write_burned_in_classic_report_with_uid(
         });
     }
 
-    let mut slices = load_and_validate_stack_with_options(
-        &[reference_slice_path.to_path_buf()],
-        allow_enhanced_mr,
-    )?;
-    let mut object = slices.remove(0).object;
     strip_stale_source_tags(&mut object);
     object.remove_element(tags::SOURCE_IMAGE_SEQUENCE);
     object.remove_element(tags::SPACING_BETWEEN_SLICES);
@@ -3036,6 +3123,434 @@ pub fn validate_reference_stack(paths: &[PathBuf], allow_enhanced_mr: bool) -> R
     Ok(slices.len())
 }
 
+/// Validate a multi-volume 4D diffusion MRI reference series (Classic MR or, when
+/// `allow_enhanced_mr` is `true`, Enhanced MR), returning `(slices_per_volume, volume_count)`.
+///
+/// Rejects single-volume stacks (`nt < 2`), uneven/incomplete slice clusters across volumes,
+/// mixed storage classes, or inconsistent intra-volume diffusion metadata fail-closed.
+///
+/// # Errors
+/// Returns [`DicomError`] if the series is not a valid multi-volume 4D DWI stack.
+pub fn validate_reference_4d_dwi_stack(
+    paths: &[PathBuf],
+    allow_enhanced_mr: bool,
+) -> Result<(usize, usize)> {
+    let volumes = load_and_validate_4d_dwi_volumes(paths, allow_enhanced_mr, None)?;
+    let nt = volumes.len();
+    let nz = volumes.first().map_or(0, |v| v.slices.len());
+    Ok((nz, nt))
+}
+
+/// Source NIfTI and diffusion sidecar metadata used to verify exact 1-to-1 alignment between
+/// 4D NIfTI volumes and source DICOM DWI frames before publishing derived Classic MR outputs.
+#[derive(Debug, Clone, Copy)]
+pub struct DwiVolumeMatchSpec<'a> {
+    /// Original pre-processing 4D NIfTI volume produced by `dcm2niix` from the source DICOM stack.
+    /// Used to verify exact pixel-content correspondence against source DICOM slices and to detect
+    /// accidental volume permutations by the downstream denoising binary.
+    pub input_4d: &'a NiftiVolume4d,
+    /// Per-volume diffusion b-values (s/mm²) parsed from `dcm2niix`'s `.bval` sidecar.
+    pub bvals: &'a [f64],
+    /// Optional per-volume diffusion gradient directions in FSL image space parsed from
+    /// `dcm2niix`'s `.bvec` sidecar (`3 x nt`, transposed to `[nt][3]`).
+    pub bvecs: Option<&'a [[f64; 3]]>,
+}
+
+/// Write a 4D diffusion MRI NIfTI volume `(nx, ny, nz, nt)` back onto its validated multi-volume
+/// Classic MR or Enhanced MR DWI reference stack as `nt * nz` derived Classic MR slices
+/// (`S{series_index:02}_IM_0001.dcm ..`), using one series-wide linear rescale and display window
+/// while preserving per-volume diffusion metadata (`DiffusionBValue`, `DiffusionDirectionality`,
+/// `DiffusionGradientOrientation`, `AcquisitionNumber`) and sequential `TemporalPositionIdentifier`.
+///
+/// Uses `match_spec` (the pre-processing 4D NIfTI plus `.bval` and optional `.bvec` sidecars) to:
+/// 1. Filter Philips derived `ISOTROPIC` trace volumes when `dcm2niix` stripped them.
+/// 2. Match each NIfTI volume to its unique source DICOM volume using b-value, `.bvec` direction
+///    (when present), and uncompressed pixel-content correlation — failing closed on missing
+///    b-values, mismatches, or ambiguous ties across distinct gradient directions.
+/// 3. Verify that the denoised `volume` preserves `match_spec.input_4d` volume ordering (catching
+///    swapped volumes at equal b-value).
+/// 4. Reject any volume containing in-bounds non-finite (`NaN`/`Inf`) voxels or `< 50%` spatial
+///    coverage.
+///
+/// # Errors
+/// Returns [`DicomError`] if `mode` is not [`DerivedOutputMode::IntensityImage`], the reference
+/// stack or 4D NIfTI geometry is invalid, volume-to-gradient matching fails, any volume contains
+/// non-finite in-bounds voxels, or output files already exist.
+#[allow(clippy::too_many_arguments)]
+pub fn write_derived_4d_dwi_classic_series_with_report(
+    volume: &NiftiVolume4d,
+    reference_paths: &[PathBuf],
+    match_spec: &DwiVolumeMatchSpec<'_>,
+    output_dir: &Path,
+    series_index: usize,
+    mode: &DerivedOutputMode,
+    allow_enhanced_mr: bool,
+) -> Result<DerivedSeriesReport> {
+    let DerivedOutputMode::IntensityImage {
+        series_description,
+        image_type,
+        derivation_description,
+    } = mode
+    else {
+        return Err(DicomError::InvalidGeometry {
+            reason: "write_derived_4d_dwi_classic_series_with_report requires DerivedOutputMode::IntensityImage"
+                .to_string(),
+        });
+    };
+
+    let (nx_out, ny_out, nz_out, nt_nifti) = volume.shape();
+    let (nx_in, ny_in, nz_in, nt_in) = match_spec.input_4d.shape();
+    if nt_in != nt_nifti || (nx_out, ny_out, nz_out) != (nx_in, ny_in, nz_in) {
+        return Err(DicomError::InvalidGeometry {
+            reason: format!(
+                "4D DWI output shape ({nx_out}, {ny_out}, {nz_out}, {nt_nifti}) disagrees with pre-processing input 4D NIfTI shape ({nx_in}, {ny_in}, {nz_in}, {nt_in})"
+            ),
+        });
+    }
+    if match_spec.bvals.len() != nt_nifti {
+        return Err(DicomError::InvalidGeometry {
+            reason: format!(
+                "bval count ({}) disagrees with 4D DWI NIfTI volume count ({nt_nifti})",
+                match_spec.bvals.len()
+            ),
+        });
+    }
+    if let Some(bvecs) = match_spec.bvecs {
+        if bvecs.len() != nt_nifti {
+            return Err(DicomError::InvalidGeometry {
+                reason: format!(
+                    "bvec count ({}) disagrees with 4D DWI NIfTI volume count ({nt_nifti})",
+                    bvecs.len()
+                ),
+            });
+        }
+    }
+
+    let dwi_volumes =
+        load_and_validate_4d_dwi_volumes(reference_paths, allow_enhanced_mr, Some(match_spec))?;
+    if dwi_volumes.len() != nt_nifti {
+        return Err(DicomError::InvalidGeometry {
+            reason: format!(
+                "4D DWI NIfTI volume count ({nt_nifti}) disagrees with source DICOM volume count ({})",
+                dwi_volumes.len()
+            ),
+        });
+    }
+
+    verify_denoised_dwi_output_matches_input_order(volume, match_spec.input_4d, &dwi_volumes)?;
+
+    let nz = dwi_volumes[0].slices.len();
+    let total_slices = nt_nifti
+        .checked_mul(nz)
+        .ok_or_else(|| DicomError::InvalidGeometry {
+            reason: "4D DWI output slice count overflow".to_string(),
+        })?;
+
+    let mut total_voxels = 0usize;
+    let mut in_bounds_voxels = 0usize;
+    let mut valid_voxels = 0usize;
+    let mut invalid_in_bounds_voxels = 0usize;
+    let mut nonzero_voxels = 0usize;
+    let mut raw_slices: Vec<Vec<Option<f32>>> = Vec::with_capacity(total_slices);
+    let mut all_finite: Vec<f32> = Vec::new();
+
+    for (t, dwi_vol) in dwi_volumes.iter().enumerate() {
+        let vol3 = volume.volume(t)?;
+        let mut vol_total = 0usize;
+        let mut vol_in_bounds = 0usize;
+        let mut vol_valid = 0usize;
+        let mut vol_invalid_in_bounds = 0usize;
+        for entry in &dwi_vol.slices {
+            let slice = &entry.slice;
+            let mut buf = Vec::with_capacity(slice.plane.rows * slice.plane.columns);
+            for row in 0..slice.plane.rows {
+                for col in 0..slice.plane.columns {
+                    total_voxels += 1;
+                    vol_total += 1;
+                    let lps = slice.plane.pixel_position_lps(slice.position_lps, row, col);
+                    let in_grid = vol3.sample_nearest_lps(lps);
+                    if in_grid.is_some() {
+                        in_bounds_voxels += 1;
+                        vol_in_bounds += 1;
+                    }
+                    let val = vol3.sample_trilinear_lps(lps);
+                    match val {
+                        Some(v) if v.is_finite() => {
+                            valid_voxels += 1;
+                            vol_valid += 1;
+                            if v != 0.0 {
+                                nonzero_voxels += 1;
+                            }
+                            all_finite.push(v);
+                            buf.push(Some(v));
+                        }
+                        _ => {
+                            if in_grid.is_some() {
+                                invalid_in_bounds_voxels += 1;
+                                vol_invalid_in_bounds += 1;
+                            }
+                            buf.push(None);
+                        }
+                    }
+                }
+            }
+            raw_slices.push(buf);
+        }
+        if vol_invalid_in_bounds > 0 {
+            return Err(DicomError::InvalidGeometry {
+                reason: format!(
+                    "4D DWI volume {t} contains {vol_invalid_in_bounds} non-finite (NaN/Inf) in-bounds voxel(s); refusing to publish corrupted volume as padding"
+                ),
+            });
+        }
+        if vol_valid == 0 || vol_in_bounds.saturating_mul(2) < vol_total {
+            return Err(DicomError::InvalidGeometry {
+                reason: format!(
+                    "4D DWI volume {t} has insufficient in-bounds finite coverage ({vol_valid}/{vol_total} valid, {vol_in_bounds}/{vol_total} in-bounds)"
+                ),
+            });
+        }
+    }
+
+    let rescale = QuantitativeRescale::dynamic_from_finite(all_finite.iter().copied())?;
+    let window = intensity_window_from_finite(&all_finite);
+    let pixel_slices = raw_slices
+        .into_iter()
+        .map(|row_vals| {
+            row_vals
+                .into_iter()
+                .map(|v| rescale.encode(v))
+                .collect::<Result<Vec<u16>>>()
+        })
+        .collect::<Result<Vec<Vec<u16>>>>()?;
+    let slope = rescale.slope;
+    let intercept = rescale.intercept;
+
+    if dwi_volumes.iter().flat_map(|v| &v.slices).any(|s| {
+        find_private_creator_block(&s.slice.object, PHILIPS_MR_GROUP, PHILIPS_MR_IMAGING_DD_001)
+            .is_some()
+    }) {
+        let philips_scale = (1.0 / slope) as f32;
+        let philips_intercept = intercept as f32;
+        if !philips_scale.is_finite() || philips_scale <= 0.0 || !philips_intercept.is_finite() {
+            return Err(DicomError::Scaling {
+                reason: format!(
+                    "rescale (slope={slope}, intercept={intercept}) cannot be represented as finite f32 Philips private scaling"
+                ),
+            });
+        }
+    }
+
+    fs::create_dir_all(output_dir).map_err(|source| DicomError::Io {
+        action: "creating derived DICOM directory",
+        path: output_dir.to_path_buf(),
+        source,
+    })?;
+
+    let new_series_uid = new_uid();
+    let mut created_files: Vec<PathBuf> = Vec::with_capacity(total_slices);
+    let mut flat_entries: Vec<(usize, usize, DwiSliceEntry)> = Vec::with_capacity(total_slices);
+    for (t, dwi_vol) in dwi_volumes.into_iter().enumerate() {
+        for (k, entry) in dwi_vol.slices.into_iter().enumerate() {
+            flat_entries.push((t, k, entry));
+        }
+    }
+
+    let write_result: Result<()> = (|| {
+        for (flat_idx, ((t, k, entry), pixels)) in
+            flat_entries.into_iter().zip(pixel_slices).enumerate()
+        {
+            let source_item = build_source_image_sequence_item(&entry.slice);
+            let mut object = entry.slice.object;
+            strip_stale_source_tags(&mut object);
+
+            let new_sop_uid = new_uid();
+            put_str(
+                &mut object,
+                tags::SOP_CLASS_UID,
+                VR::UI,
+                CLASSIC_MR_IMAGE_STORAGE,
+            );
+            put_str(&mut object, tags::SOP_INSTANCE_UID, VR::UI, &new_sop_uid);
+            put_str(
+                &mut object,
+                tags::SERIES_INSTANCE_UID,
+                VR::UI,
+                &new_series_uid,
+            );
+            put_str(&mut object, tags::IMAGE_TYPE, VR::CS, image_type);
+            put_str(
+                &mut object,
+                tags::SERIES_DESCRIPTION,
+                VR::LO,
+                series_description,
+            );
+            put_str(
+                &mut object,
+                tags::DERIVATION_DESCRIPTION,
+                VR::ST,
+                derivation_description,
+            );
+            put_str(
+                &mut object,
+                tags::INSTANCE_NUMBER,
+                VR::IS,
+                (flat_idx + 1).to_string(),
+            );
+            put_str(
+                &mut object,
+                tags::SLICE_LOCATION,
+                VR::DS,
+                format_ds(entry.slice.projection),
+            );
+            put_str(
+                &mut object,
+                tags::TEMPORAL_POSITION_IDENTIFIER,
+                VR::IS,
+                (t + 1).to_string(),
+            );
+            put_str(
+                &mut object,
+                tags::NUMBER_OF_TEMPORAL_POSITIONS,
+                VR::IS,
+                nt_nifti.to_string(),
+            );
+            if let Some(acq) = entry.acquisition_number {
+                put_str(
+                    &mut object,
+                    tags::ACQUISITION_NUMBER,
+                    VR::IS,
+                    acq.to_string(),
+                );
+            }
+            if let Some(bval) = entry.b_value {
+                object.put_element(DataElement::new(
+                    tags::DIFFUSION_B_VALUE,
+                    VR::FD,
+                    PrimitiveValue::from(bval),
+                ));
+            }
+            if let Some(ref dir_code) = entry.directionality {
+                put_str(
+                    &mut object,
+                    tags::DIFFUSION_DIRECTIONALITY,
+                    VR::CS,
+                    dir_code,
+                );
+            }
+            if let Some(grad) = entry.grad_ori {
+                object.put_element(DataElement::new(
+                    tags::DIFFUSION_GRADIENT_ORIENTATION,
+                    VR::FD,
+                    PrimitiveValue::F64(grad.to_vec().into()),
+                ));
+            }
+            if object.element(tags::ECHO_TIME).is_err() {
+                put_str(&mut object, tags::ECHO_TIME, VR::DS, "");
+            }
+            ensure_classic_mr_required_tags(&mut object);
+
+            object.put_element(DataElement::new(
+                tags::SOURCE_IMAGE_SEQUENCE,
+                VR::SQ,
+                DataSetSequence::from(vec![source_item]),
+            ));
+            put_u16(&mut object, tags::PIXEL_PADDING_VALUE, 0);
+            put_u16(&mut object, tags::BITS_ALLOCATED, 16);
+            put_u16(&mut object, tags::BITS_STORED, 16);
+            put_u16(&mut object, tags::HIGH_BIT, 15);
+            put_u16(&mut object, tags::PIXEL_REPRESENTATION, 0);
+            put_u16(&mut object, tags::SAMPLES_PER_PIXEL, 1);
+            put_str(
+                &mut object,
+                tags::PHOTOMETRIC_INTERPRETATION,
+                VR::CS,
+                "MONOCHROME2",
+            );
+            put_str(&mut object, tags::RESCALE_SLOPE, VR::DS, format_ds(slope));
+            put_str(
+                &mut object,
+                tags::RESCALE_INTERCEPT,
+                VR::DS,
+                format_ds(intercept),
+            );
+            put_str(&mut object, tags::RESCALE_TYPE, VR::LO, "US");
+            put_str(&mut object, tags::WINDOW_CENTER, VR::DS, &window.0);
+            put_str(&mut object, tags::WINDOW_WIDTH, VR::DS, &window.1);
+
+            update_philips_derived_metadata(
+                &mut object,
+                k + 1,
+                nz,
+                slope,
+                intercept,
+                Some((window.0.as_str(), window.1.as_str())),
+            )?;
+
+            object.put_element(DataElement::new(
+                tags::PIXEL_DATA,
+                VR::OW,
+                PrimitiveValue::U16(pixels.into()),
+            ));
+
+            let file = object
+                .with_meta(
+                    FileMetaTableBuilder::new()
+                        .transfer_syntax(uids::EXPLICIT_VR_LITTLE_ENDIAN)
+                        .media_storage_sop_class_uid(CLASSIC_MR_IMAGE_STORAGE)
+                        .media_storage_sop_instance_uid(&new_sop_uid),
+                )
+                .map_err(|err| DicomError::DicomWrite {
+                    path: output_dir.to_path_buf(),
+                    detail: err.to_string(),
+                })?;
+
+            let out_path = output_dir.join(derived_filename(series_index, flat_idx + 1));
+            let out_file = OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&out_path)
+                .map_err(|err| {
+                    if err.kind() == io::ErrorKind::AlreadyExists {
+                        DicomError::OutputNotEmpty {
+                            path: out_path.clone(),
+                        }
+                    } else {
+                        DicomError::Io {
+                            action: "creating derived 4D DWI DICOM file",
+                            path: out_path.clone(),
+                            source: err,
+                        }
+                    }
+                })?;
+            created_files.push(out_path.clone());
+            file.write_all(BufWriter::new(out_file))
+                .map_err(|err| DicomError::DicomWrite {
+                    path: out_path,
+                    detail: err.to_string(),
+                })?;
+        }
+        Ok(())
+    })();
+
+    if let Err(err) = write_result {
+        for owned in &created_files {
+            let _ = fs::remove_file(owned);
+        }
+        return Err(err);
+    }
+
+    Ok(DerivedSeriesReport {
+        files: created_files,
+        series_instance_uid: new_series_uid,
+        total_voxels,
+        in_bounds_voxels,
+        valid_voxels,
+        invalid_in_bounds_voxels,
+        nonzero_voxels,
+    })
+}
+
 struct StackGeometryTracker {
     expected_dims: Option<(usize, usize)>,
     min_row_dir: Option<[f64; 3]>,
@@ -3124,10 +3639,6 @@ impl StackGeometryTracker {
         }
         Ok(())
     }
-}
-
-fn load_and_validate_stack(paths: &[PathBuf]) -> Result<Vec<ValidatedSourceSlice>> {
-    load_and_validate_stack_with_options(paths, false)
 }
 
 fn load_and_validate_stack_with_options(
@@ -3903,6 +4414,2202 @@ fn load_and_validate_stack_with_options(
     }
 
     Ok(loaded)
+}
+
+struct CachedEnhancedFile {
+    sop_class: String,
+    sop_uid: String,
+    rows: usize,
+    columns: usize,
+    num_frames: usize,
+    object: DefaultDicomObject,
+    base_template: InMemDicomObject,
+}
+
+fn load_selected_frames_as_stack(
+    reference_frames: &[(PathBuf, Option<usize>)],
+    allow_enhanced_mr: bool,
+) -> Result<Vec<ValidatedSourceSlice>> {
+    if reference_frames.is_empty() {
+        return Err(DicomError::InvalidGeometry {
+            reason: "reference frame list is empty".to_string(),
+        });
+    }
+    if reference_frames.iter().all(|(_, idx)| idx.is_none()) {
+        let paths: Vec<PathBuf> = reference_frames.iter().map(|(p, _)| p.clone()).collect();
+        return load_and_validate_stack_with_options(&paths, allow_enhanced_mr);
+    }
+    if !allow_enhanced_mr {
+        return Err(DicomError::UnsupportedSopClass {
+            path: reference_frames[0].0.clone(),
+            sop_class: ENHANCED_MR_IMAGE_STORAGE.to_string(),
+        });
+    }
+
+    let mut file_cache: BTreeMap<PathBuf, CachedEnhancedFile> = BTreeMap::new();
+    let mut seen_frame_keys: BTreeSet<(String, Option<usize>)> = BTreeSet::new();
+    let mut geom = StackGeometryTracker::new();
+    let mut expected_sop_class: Option<String> = None;
+    let mut expected_series: Option<String> = None;
+    let mut expected_study: Option<String> = None;
+    let mut expected_for: Option<String> = None;
+    let mut expected_patient: Option<PatientIdentity> = None;
+    let mut loaded = Vec::with_capacity(reference_frames.len());
+
+    for (input_index, (path, maybe_frame_idx)) in reference_frames.iter().enumerate() {
+        let Some(frame_idx) = *maybe_frame_idx else {
+            return Err(DicomError::InvalidGeometry {
+                reason: format!(
+                    "cannot mix Classic MR and Enhanced MR frame selectors in reference stack ('{}')",
+                    path.display()
+                ),
+            });
+        };
+        if !file_cache.contains_key(path) {
+            let raw_meta =
+                read_raw_part10_meta(path)?.ok_or_else(|| DicomError::InvalidAttribute {
+                    path: path.clone(),
+                    attribute: "FileMetaInformation",
+                    detail: "source DICOM is missing a valid Part 10 DICM file meta header"
+                        .to_string(),
+                })?;
+            let obj = open_dicom_file(path)?;
+            let inner: &InMemDicomObject = &obj;
+            let sop_class = read_trimmed_str(inner, tags::SOP_CLASS_UID).ok_or_else(|| {
+                DicomError::InvalidAttribute {
+                    path: path.clone(),
+                    attribute: "SOPClassUID",
+                    detail: "missing or empty".to_string(),
+                }
+            })?;
+            if sop_class != ENHANCED_MR_IMAGE_STORAGE {
+                return Err(DicomError::UnsupportedSopClass {
+                    path: path.clone(),
+                    sop_class,
+                });
+            }
+            let meta_ts = raw_meta.transfer_syntax().trim_end_matches(['\0', ' ']);
+            if let Err(detail) = validate_mr_pixel_data(path, inner, &sop_class, Some(meta_ts)) {
+                return Err(DicomError::InvalidAttribute {
+                    path: path.clone(),
+                    attribute: "PixelData",
+                    detail,
+                });
+            }
+            let meta_class = raw_meta
+                .media_storage_sop_class_uid()
+                .trim_end_matches(['\0', ' ']);
+            if meta_class != sop_class {
+                return Err(DicomError::InvalidAttribute {
+                    path: path.clone(),
+                    attribute: "MediaStorageSOPClassUID",
+                    detail: format!(
+                        "file meta '{meta_class}' disagrees with dataset '{sop_class}'"
+                    ),
+                });
+            }
+            let sop_uid = read_trimmed_str(inner, tags::SOP_INSTANCE_UID).ok_or_else(|| {
+                DicomError::InvalidAttribute {
+                    path: path.clone(),
+                    attribute: "SOPInstanceUID",
+                    detail: "missing or empty".to_string(),
+                }
+            })?;
+            let meta_sop = raw_meta
+                .media_storage_sop_instance_uid()
+                .trim_end_matches(['\0', ' ']);
+            if meta_sop != sop_uid {
+                return Err(DicomError::InvalidAttribute {
+                    path: path.clone(),
+                    attribute: "MediaStorageSOPInstanceUID",
+                    detail: format!("file meta '{meta_sop}' disagrees with dataset '{sop_uid}'"),
+                });
+            }
+            let series_uid =
+                read_trimmed_str(inner, tags::SERIES_INSTANCE_UID).ok_or_else(|| {
+                    DicomError::InvalidAttribute {
+                        path: path.clone(),
+                        attribute: "SeriesInstanceUID",
+                        detail: "missing or empty".to_string(),
+                    }
+                })?;
+            let study_uid = read_trimmed_str(inner, tags::STUDY_INSTANCE_UID).ok_or_else(|| {
+                DicomError::InvalidAttribute {
+                    path: path.clone(),
+                    attribute: "StudyInstanceUID",
+                    detail: "missing or empty".to_string(),
+                }
+            })?;
+            let for_uid =
+                read_trimmed_str(inner, tags::FRAME_OF_REFERENCE_UID).ok_or_else(|| {
+                    DicomError::InvalidAttribute {
+                        path: path.clone(),
+                        attribute: "FrameOfReferenceUID",
+                        detail: "missing or empty".to_string(),
+                    }
+                })?;
+
+            match &expected_sop_class {
+                Some(prev) if prev != &sop_class => {
+                    return Err(DicomError::InvalidGeometry {
+                        reason: format!(
+                            "cannot mix SOP Class UIDs within reference stack: {prev} vs {sop_class}"
+                        ),
+                    });
+                }
+                None => expected_sop_class = Some(sop_class.clone()),
+                _ => {}
+            }
+            match &expected_series {
+                Some(prev) if prev != &series_uid => {
+                    return Err(DicomError::InvalidGeometry {
+                        reason: format!(
+                            "multiple SeriesInstanceUIDs in reference stack: {prev} vs {series_uid}"
+                        ),
+                    });
+                }
+                None => expected_series = Some(series_uid),
+                _ => {}
+            }
+            match &expected_study {
+                Some(prev) if prev != &study_uid => {
+                    return Err(DicomError::InvalidGeometry {
+                        reason: format!(
+                            "multiple StudyInstanceUIDs in reference stack: {prev} vs {study_uid}"
+                        ),
+                    });
+                }
+                None => expected_study = Some(study_uid),
+                _ => {}
+            }
+            match &expected_for {
+                Some(prev) if prev != &for_uid => {
+                    return Err(DicomError::InvalidGeometry {
+                        reason: "mixed FrameOfReferenceUID values within reference stack"
+                            .to_string(),
+                    });
+                }
+                None => expected_for = Some(for_uid),
+                _ => {}
+            }
+            let patient_identity = extract_patient_identity(inner);
+            match &expected_patient {
+                Some(prev) if prev != &patient_identity => {
+                    return Err(DicomError::InvalidGeometry {
+                        reason: "conflicting patient identity within reference stack".to_string(),
+                    });
+                }
+                None => expected_patient = Some(patient_identity),
+                _ => {}
+            }
+
+            let rows = inner
+                .element(tags::ROWS)
+                .ok()
+                .and_then(|el| el.to_int::<u16>().ok())
+                .map(usize::from)
+                .filter(|&v| v > 0)
+                .ok_or_else(|| DicomError::InvalidAttribute {
+                    path: path.clone(),
+                    attribute: "Rows",
+                    detail: "missing or zero".to_string(),
+                })?;
+            let columns = inner
+                .element(tags::COLUMNS)
+                .ok()
+                .and_then(|el| el.to_int::<u16>().ok())
+                .map(usize::from)
+                .filter(|&v| v > 0)
+                .ok_or_else(|| DicomError::InvalidAttribute {
+                    path: path.clone(),
+                    attribute: "Columns",
+                    detail: "missing or zero".to_string(),
+                })?;
+            let num_frames = read_trimmed_str(inner, tags::NUMBER_OF_FRAMES)
+                .and_then(|s| s.parse::<usize>().ok())
+                .filter(|&n| n > 0)
+                .ok_or_else(|| DicomError::InvalidAttribute {
+                    path: path.clone(),
+                    attribute: "NumberOfFrames",
+                    detail: "missing or non-positive".to_string(),
+                })?;
+
+            let mut base_template = inner.clone();
+            base_template.remove_element(tags::PIXEL_DATA);
+            strip_stale_source_tags(&mut base_template);
+
+            file_cache.insert(
+                path.clone(),
+                CachedEnhancedFile {
+                    sop_class,
+                    sop_uid,
+                    rows,
+                    columns,
+                    num_frames,
+                    object: obj,
+                    base_template,
+                },
+            );
+        }
+
+        let cached = file_cache
+            .get(path)
+            .ok_or_else(|| DicomError::InvalidGeometry {
+                reason: format!("missing cached Enhanced MR '{}'", path.display()),
+            })?;
+        if frame_idx >= cached.num_frames {
+            return Err(DicomError::InvalidAttribute {
+                path: path.clone(),
+                attribute: "NumberOfFrames",
+                detail: format!(
+                    "selected frame index {frame_idx} out of bounds for NumberOfFrames={}",
+                    cached.num_frames
+                ),
+            });
+        }
+        if !seen_frame_keys.insert((cached.sop_uid.clone(), Some(frame_idx))) {
+            return Err(DicomError::InvalidGeometry {
+                reason: format!(
+                    "duplicate Enhanced MR frame ({}, frame {}) in reference stack",
+                    cached.sop_uid,
+                    frame_idx + 1
+                ),
+            });
+        }
+
+        let inner: &InMemDicomObject = &cached.object;
+        let shared_items = inner
+            .element(tags::SHARED_FUNCTIONAL_GROUPS_SEQUENCE)
+            .ok()
+            .and_then(|el| el.items())
+            .filter(|items| items.len() == 1)
+            .ok_or_else(|| DicomError::InvalidAttribute {
+                path: path.clone(),
+                attribute: "SharedFunctionalGroupsSequence",
+                detail: "missing or does not contain exactly one item".to_string(),
+            })?;
+        let shared_fg = &shared_items[0];
+        let per_frame_fgs = inner
+            .element(tags::PER_FRAME_FUNCTIONAL_GROUPS_SEQUENCE)
+            .ok()
+            .and_then(|el| el.items())
+            .filter(|items| items.len() == cached.num_frames)
+            .ok_or_else(|| DicomError::InvalidAttribute {
+                path: path.clone(),
+                attribute: "PerFrameFunctionalGroupsSequence",
+                detail: format!(
+                    "missing or item count does not equal NumberOfFrames ({})",
+                    cached.num_frames
+                ),
+            })?;
+        let per_frame = &per_frame_fgs[frame_idx];
+        let slice = build_validated_slice_from_enhanced_frame(
+            path,
+            input_index,
+            &cached.sop_class,
+            &cached.sop_uid,
+            cached.rows,
+            cached.columns,
+            frame_idx,
+            shared_fg,
+            per_frame,
+            &cached.base_template,
+            &mut geom,
+        )?;
+        loaded.push(slice);
+    }
+
+    finalize_stack_projections_and_spacing(loaded, &geom)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_validated_slice_from_enhanced_frame(
+    path: &Path,
+    input_index: usize,
+    sop_class: &str,
+    sop_uid: &str,
+    rows: usize,
+    columns: usize,
+    frame_idx: usize,
+    shared_fg: &InMemDicomObject,
+    per_frame: &InMemDicomObject,
+    base_template: &InMemDicomObject,
+    geom: &mut StackGeometryTracker,
+) -> Result<ValidatedSourceSlice> {
+    let fg = |seq_tag: Tag| {
+        first_seq_item(per_frame, seq_tag).or_else(|| first_seq_item(shared_fg, seq_tag))
+    };
+
+    let plane_ori =
+        fg(tags::PLANE_ORIENTATION_SEQUENCE).ok_or_else(|| DicomError::InvalidAttribute {
+            path: path.to_path_buf(),
+            attribute: "PlaneOrientationSequence",
+            detail: format!("missing for Enhanced MR frame {}", frame_idx + 1),
+        })?;
+    let iop =
+        read_fixed_floats::<6>(plane_ori, tags::IMAGE_ORIENTATION_PATIENT).ok_or_else(|| {
+            DicomError::InvalidAttribute {
+                path: path.to_path_buf(),
+                attribute: "ImageOrientationPatient",
+                detail: format!("missing or invalid in Enhanced MR frame {}", frame_idx + 1),
+            }
+        })?;
+    let row_dir = [iop[0], iop[1], iop[2]];
+    let col_dir = [iop[3], iop[4], iop[5]];
+    if (norm(row_dir) - 1.0).abs() > ORIENTATION_TOLERANCE
+        || (norm(col_dir) - 1.0).abs() > ORIENTATION_TOLERANCE
+        || dot(row_dir, col_dir).abs() > ORIENTATION_TOLERANCE
+    {
+        return Err(DicomError::InvalidGeometry {
+            reason: format!(
+                "non-orthonormal ImageOrientationPatient in Enhanced MR '{}' frame {}",
+                path.display(),
+                frame_idx + 1
+            ),
+        });
+    }
+
+    let plane_pos =
+        fg(tags::PLANE_POSITION_SEQUENCE).ok_or_else(|| DicomError::InvalidAttribute {
+            path: path.to_path_buf(),
+            attribute: "PlanePositionSequence",
+            detail: format!("missing for Enhanced MR frame {}", frame_idx + 1),
+        })?;
+    let pos = read_fixed_floats::<3>(plane_pos, tags::IMAGE_POSITION_PATIENT).ok_or_else(|| {
+        DicomError::InvalidAttribute {
+            path: path.to_path_buf(),
+            attribute: "ImagePositionPatient",
+            detail: format!("missing or invalid in Enhanced MR frame {}", frame_idx + 1),
+        }
+    })?;
+
+    let pixel_measures =
+        fg(tags::PIXEL_MEASURES_SEQUENCE).ok_or_else(|| DicomError::InvalidAttribute {
+            path: path.to_path_buf(),
+            attribute: "PixelMeasuresSequence",
+            detail: format!("missing for Enhanced MR frame {}", frame_idx + 1),
+        })?;
+    let spacing = read_fixed_floats::<2>(pixel_measures, tags::PIXEL_SPACING)
+        .filter(|s| s[0] > 0.0 && s[1] > 0.0)
+        .ok_or_else(|| DicomError::InvalidAttribute {
+            path: path.to_path_buf(),
+            attribute: "PixelSpacing",
+            detail: format!(
+                "missing or non-positive in Enhanced MR frame {}",
+                frame_idx + 1
+            ),
+        })?;
+
+    geom.record(path, rows, columns, row_dir, col_dir, spacing)?;
+
+    let mut template = base_template.clone();
+    put_str(
+        &mut template,
+        tags::IMAGE_ORIENTATION_PATIENT,
+        VR::DS,
+        read_clean_ds_or_format(plane_ori, tags::IMAGE_ORIENTATION_PATIENT, &iop),
+    );
+    put_str(
+        &mut template,
+        tags::IMAGE_POSITION_PATIENT,
+        VR::DS,
+        read_clean_ds_or_format(plane_pos, tags::IMAGE_POSITION_PATIENT, &pos),
+    );
+    put_str(
+        &mut template,
+        tags::PIXEL_SPACING,
+        VR::DS,
+        read_clean_ds_or_format(pixel_measures, tags::PIXEL_SPACING, &spacing),
+    );
+    if let Some(v) = read_finite_f64(pixel_measures, tags::SLICE_THICKNESS) {
+        put_str(
+            &mut template,
+            tags::SLICE_THICKNESS,
+            VR::DS,
+            read_clean_ds_or_format(pixel_measures, tags::SLICE_THICKNESS, &[v]),
+        );
+    }
+    if let Some(v) = read_finite_f64(pixel_measures, tags::SPACING_BETWEEN_SLICES) {
+        put_str(
+            &mut template,
+            tags::SPACING_BETWEEN_SLICES,
+            VR::DS,
+            read_clean_ds_or_format(pixel_measures, tags::SPACING_BETWEEN_SLICES, &[v]),
+        );
+    }
+    let mr_timing = fg(tags::MR_TIMING_AND_RELATED_PARAMETERS_SEQUENCE);
+    if template.element(tags::REPETITION_TIME).is_err() {
+        if let Some(tr) = mr_timing.and_then(|t| read_finite_f64(t, tags::REPETITION_TIME)) {
+            put_str(&mut template, tags::REPETITION_TIME, VR::DS, format_ds(tr));
+        }
+    }
+    if template.element(tags::FLIP_ANGLE).is_err() {
+        if let Some(fa) = mr_timing.and_then(|t| read_finite_f64(t, tags::FLIP_ANGLE)) {
+            put_str(&mut template, tags::FLIP_ANGLE, VR::DS, format_ds(fa));
+        }
+    }
+    if template.element(tags::ECHO_TRAIN_LENGTH).is_err() {
+        if let Some(etl) = mr_timing.and_then(|t| read_usize_attr(t, tags::ECHO_TRAIN_LENGTH)) {
+            put_str(
+                &mut template,
+                tags::ECHO_TRAIN_LENGTH,
+                VR::IS,
+                etl.to_string(),
+            );
+        }
+    }
+
+    Ok(ValidatedSourceSlice {
+        input_index,
+        object: template,
+        source_sop_class_uid: sop_class.to_string(),
+        sop_instance_uid: sop_uid.to_string(),
+        referenced_frame_number: Some(frame_idx + 1),
+        plane: PlaneGeometry {
+            rows,
+            columns,
+            row_direction: row_dir,
+            column_direction: col_dir,
+            row_spacing_mm: spacing[0],
+            column_spacing_mm: spacing[1],
+        },
+        position_lps: pos,
+        projection: 0.0,
+    })
+}
+
+fn finalize_stack_projections_and_spacing(
+    mut loaded: Vec<ValidatedSourceSlice>,
+    geom: &StackGeometryTracker,
+) -> Result<Vec<ValidatedSourceSlice>> {
+    let (Some(lo_r), Some(hi_r), Some(lo_c), Some(hi_c)) = (
+        geom.min_row_dir,
+        geom.max_row_dir,
+        geom.min_col_dir,
+        geom.max_col_dir,
+    ) else {
+        return Err(DicomError::InvalidGeometry {
+            reason: "no valid slice orientation".to_string(),
+        });
+    };
+    let mean_row = [
+        0.5 * (lo_r[0] + hi_r[0]),
+        0.5 * (lo_r[1] + hi_r[1]),
+        0.5 * (lo_r[2] + hi_r[2]),
+    ];
+    let mean_col = [
+        0.5 * (lo_c[0] + hi_c[0]),
+        0.5 * (lo_c[1] + hi_c[1]),
+        0.5 * (lo_c[2] + hi_c[2]),
+    ];
+    let raw_normal = cross(mean_row, mean_col);
+    let normal_len = norm(raw_normal);
+    if !normal_len.is_finite() || normal_len <= 1e-6 {
+        return Err(DicomError::InvalidGeometry {
+            reason: "degenerate stack slice normal".to_string(),
+        });
+    }
+    let stack_normal = [
+        raw_normal[0] / normal_len,
+        raw_normal[1] / normal_len,
+        raw_normal[2] / normal_len,
+    ];
+    for slice in &mut loaded {
+        slice.projection = dot(slice.position_lps, stack_normal);
+    }
+    loaded.sort_by(|a, b| a.projection.total_cmp(&b.projection));
+
+    if loaded.len() >= 2 {
+        let first_step = loaded[1].projection - loaded[0].projection;
+        if !first_step.is_finite() || first_step <= SLICE_SPACING_TOLERANCE_MM {
+            return Err(DicomError::InvalidGeometry {
+                reason: "reference stack contains duplicate or zero-spaced slice positions"
+                    .to_string(),
+            });
+        }
+        let first_delta = [
+            loaded[1].position_lps[0] - loaded[0].position_lps[0],
+            loaded[1].position_lps[1] - loaded[0].position_lps[1],
+            loaded[1].position_lps[2] - loaded[0].position_lps[2],
+        ];
+        for pair in loaded.windows(2) {
+            let step = pair[1].projection - pair[0].projection;
+            if (step - first_step).abs() > SLICE_SPACING_TOLERANCE_MM {
+                return Err(DicomError::InvalidGeometry {
+                    reason: format!(
+                        "uneven slice spacing in reference stack: {step:.4} mm vs {first_step:.4} mm"
+                    ),
+                });
+            }
+            let delta = [
+                pair[1].position_lps[0] - pair[0].position_lps[0],
+                pair[1].position_lps[1] - pair[0].position_lps[1],
+                pair[1].position_lps[2] - pair[0].position_lps[2],
+            ];
+            let err_3d = norm([
+                delta[0] - first_delta[0],
+                delta[1] - first_delta[1],
+                delta[2] - first_delta[2],
+            ]);
+            if err_3d > PLANE_COINCIDENCE_TOLERANCE_MM {
+                return Err(DicomError::InvalidGeometry {
+                    reason: format!(
+                        "non-collinear 3D slice origin step in reference stack (deviation {err_3d:.4} mm)"
+                    ),
+                });
+            }
+        }
+    }
+    Ok(loaded)
+}
+
+struct DwiSliceEntry {
+    slice: ValidatedSourceSlice,
+    b_value: Option<f64>,
+    grad_ori: Option<[f64; 3]>,
+    directionality: Option<String>,
+    temporal_pos: Option<i64>,
+    acquisition_number: Option<i64>,
+    instance_number: Option<i64>,
+    load_order: usize,
+    /// Optional compact stride-sampled `(row, col, fp_signal)` pairs captured from uncompressed
+    /// source pixel data before stripping `PixelData`, used for exact 4D NIfTI volume matching.
+    pixel_samples: Option<Vec<(usize, usize, f64)>>,
+}
+
+struct DwiVolumeGroup {
+    slices: Vec<DwiSliceEntry>,
+    b_value: Option<f64>,
+    grad_ori: Option<[f64; 3]>,
+}
+
+fn read_i64_attr(object: &InMemDicomObject, tag: Tag) -> Option<i64> {
+    let elem = object.element(tag).ok()?;
+    elem.to_int::<i64>()
+        .ok()
+        .or_else(|| read_trimmed_str(object, tag).and_then(|s| s.parse::<i64>().ok()))
+}
+
+fn sample_uncompressed_frame_pixels(
+    object: &InMemDicomObject,
+    meta_ts: &str,
+    rows: usize,
+    columns: usize,
+    frame_index: usize,
+    num_frames: usize,
+    scaling: &PhilipsIntensityScaling,
+) -> Option<Vec<(usize, usize, f64)>> {
+    if !meta_ts.is_empty() && !is_uncompressed_transfer_syntax(meta_ts) {
+        return None;
+    }
+    let big_endian = meta_ts == EXPLICIT_VR_BIG_ENDIAN_RETIRED;
+    let spp = object
+        .element(tags::SAMPLES_PER_PIXEL)
+        .ok()?
+        .to_int::<u16>()
+        .ok()?;
+    if spp != 1 {
+        return None;
+    }
+    let bits_allocated = object
+        .element(tags::BITS_ALLOCATED)
+        .ok()?
+        .to_int::<u16>()
+        .ok()?;
+    let bits_stored = object
+        .element(tags::BITS_STORED)
+        .ok()?
+        .to_int::<u16>()
+        .ok()?;
+    let high_bit = object.element(tags::HIGH_BIT).ok()?.to_int::<u16>().ok()?;
+    let pixel_rep = object
+        .element(tags::PIXEL_REPRESENTATION)
+        .ok()?
+        .to_int::<u16>()
+        .ok()?;
+    if !matches!(bits_allocated, 8 | 16)
+        || bits_stored == 0
+        || bits_stored > bits_allocated
+        || high_bit >= bits_allocated
+        || (high_bit + 1) < bits_stored
+        || pixel_rep > 1
+        || frame_index >= num_frames
+    {
+        return None;
+    }
+    let pixel_count = rows.checked_mul(columns)?;
+    let total_pixels = pixel_count.checked_mul(num_frames)?;
+    let bytes_per_sample = usize::from(bits_allocated / 8);
+    let expected_total_bytes = total_pixels.checked_mul(bytes_per_sample)?;
+    let pixel_el = object.element(tags::PIXEL_DATA).ok()?;
+
+    let shift = u32::from((high_bit + 1) - bits_stored);
+    let mask = (1_u32 << u32::from(bits_stored)) - 1;
+    let sign_bit = 1_u32 << u32::from(bits_stored - 1);
+    let sign_sub = 1_i32 << u32::from(bits_stored);
+
+    let decode_word = |raw_word: u32| -> Option<f64> {
+        let masked = (raw_word >> shift) & mask;
+        let stored_f64 = if pixel_rep == 1 && (masked & sign_bit) != 0 {
+            f64::from((masked as i32) - sign_sub)
+        } else {
+            f64::from(masked)
+        };
+        let fp = scaling.decode_floating_point(stored_f64).ok()?;
+        fp.is_finite().then_some(fp)
+    };
+
+    let step_r = (rows / 16).max(1);
+    let step_c = (columns / 16).max(1);
+    let word_base = frame_index.checked_mul(pixel_count)?;
+    let mut samples = Vec::new();
+
+    if bits_allocated == 16 {
+        match pixel_el.value().primitive() {
+            Some(PrimitiveValue::U16(words)) if words.len() == total_pixels => {
+                for row in (0..rows).step_by(step_r) {
+                    for col in (0..columns).step_by(step_c) {
+                        let idx = word_base + row * columns + col;
+                        let val = decode_word(u32::from(*words.get(idx)?))?;
+                        samples.push((row, col, val));
+                    }
+                }
+            }
+            Some(PrimitiveValue::U8(raw_bytes))
+                if raw_bytes.len() >= expected_total_bytes
+                    && raw_bytes.len() <= expected_total_bytes + 1 =>
+            {
+                for row in (0..rows).step_by(step_r) {
+                    for col in (0..columns).step_by(step_c) {
+                        let byte_idx = (word_base + row * columns + col) * 2;
+                        let b0 = *raw_bytes.get(byte_idx)?;
+                        let b1 = *raw_bytes.get(byte_idx + 1)?;
+                        let raw_u16 = if big_endian {
+                            u16::from_be_bytes([b0, b1])
+                        } else {
+                            u16::from_le_bytes([b0, b1])
+                        };
+                        let val = decode_word(u32::from(raw_u16))?;
+                        samples.push((row, col, val));
+                    }
+                }
+            }
+            _ => return None,
+        }
+    } else {
+        let raw_bytes = pixel_el.to_bytes().ok()?;
+        if raw_bytes.len() < expected_total_bytes || raw_bytes.len() > expected_total_bytes + 1 {
+            return None;
+        }
+        for row in (0..rows).step_by(step_r) {
+            for col in (0..columns).step_by(step_c) {
+                let idx = word_base + row * columns + col;
+                let val = decode_word(u32::from(*raw_bytes.get(idx)?))?;
+                samples.push((row, col, val));
+            }
+        }
+    }
+
+    (!samples.is_empty()).then_some(samples)
+}
+
+fn dicom_lps_grad_to_fsl_bvec(grad_lps: [f64; 3], affine_ras: [[f64; 4]; 4]) -> Option<[f64; 3]> {
+    let g_len = norm(grad_lps);
+    if !g_len.is_finite() || g_len <= 1e-6 {
+        return None;
+    }
+    let g_ras = [
+        -grad_lps[0] / g_len,
+        -grad_lps[1] / g_len,
+        grad_lps[2] / g_len,
+    ];
+    let c0 = [affine_ras[0][0], affine_ras[1][0], affine_ras[2][0]];
+    let c1 = [affine_ras[0][1], affine_ras[1][1], affine_ras[2][1]];
+    let c2 = [affine_ras[0][2], affine_ras[1][2], affine_ras[2][2]];
+    let (n0, n1, n2) = (norm(c0), norm(c1), norm(c2));
+    if !n0.is_finite()
+        || !n1.is_finite()
+        || !n2.is_finite()
+        || n0 <= 1e-9
+        || n1 <= 1e-9
+        || n2 <= 1e-9
+    {
+        return None;
+    }
+    let u0 = [c0[0] / n0, c0[1] / n0, c0[2] / n0];
+    let u1 = [c1[0] / n1, c1[1] / n1, c1[2] / n1];
+    let u2 = [c2[0] / n2, c2[1] / n2, c2[2] / n2];
+    let det = dot(u0, cross(u1, u2));
+    if !det.is_finite() || det.abs() <= 1e-6 {
+        return None;
+    }
+    let mut g_img = [
+        dot(g_ras, cross(u1, u2)) / det,
+        dot(u0, cross(g_ras, u2)) / det,
+        dot(u0, cross(u1, g_ras)) / det,
+    ];
+    let img_len = norm(g_img);
+    if !img_len.is_finite() || img_len <= 1e-6 {
+        return None;
+    }
+    for comp in &mut g_img {
+        *comp /= img_len;
+    }
+    if det > 0.0 {
+        g_img[0] = -g_img[0];
+    }
+    Some(g_img)
+}
+
+#[derive(Clone, Copy)]
+enum SampleStats {
+    Constant { mean: f64 },
+    Varying { mean: f64, std: f64 },
+}
+
+fn summarize_samples(xs: &[f64]) -> Option<SampleStats> {
+    if xs.is_empty() || xs.iter().any(|v| !v.is_finite()) {
+        return None;
+    }
+    let n = xs.len() as f64;
+    let mean = xs.iter().sum::<f64>() / n;
+    let var = xs.iter().map(|&v| (v - mean) * (v - mean)).sum::<f64>() / n;
+    let std = var.sqrt();
+    if std <= 1e-6 {
+        Some(SampleStats::Constant { mean })
+    } else {
+        Some(SampleStats::Varying { mean, std })
+    }
+}
+
+fn pearson_ncc_precomputed(
+    xs: &[f64],
+    mean_x: f64,
+    std_x: f64,
+    ys: &[f64],
+    mean_y: f64,
+    std_y: f64,
+) -> Option<f64> {
+    if xs.len() != ys.len() || xs.is_empty() || std_x <= 1e-6 || std_y <= 1e-6 {
+        return None;
+    }
+    let cov = xs
+        .iter()
+        .zip(ys.iter())
+        .map(|(&x, &y)| (x - mean_x) * (y - mean_y))
+        .sum::<f64>()
+        / (xs.len() as f64);
+    let r = cov / (std_x * std_y);
+    r.is_finite().then_some(r.clamp(-1.0, 1.0))
+}
+
+fn diffusion_meta_differs(a: &DwiVolumeGroup, b: &DwiVolumeGroup) -> bool {
+    const BVAL_TOL: f64 = 5.0;
+    const B0_THRESHOLD: f64 = 50.0;
+    // Directions must agree within ~1.8 deg (cos(1.8 deg) ~= 0.9995) to be treated as equivalent.
+    const GRAD_DOT_MIN: f64 = 0.9995;
+    match (a.b_value, b.b_value) {
+        (Some(ba), Some(bb)) => {
+            if (ba - bb).abs() > BVAL_TOL {
+                return true;
+            }
+            if ba < B0_THRESHOLD && bb < B0_THRESHOLD {
+                return false;
+            }
+        }
+        _ => return true,
+    }
+    match (a.grad_ori, b.grad_ori) {
+        (Some(ga), Some(gb)) => {
+            let na = norm(ga);
+            let nb = norm(gb);
+            if na <= 1e-6 || nb <= 1e-6 {
+                return (na - nb).abs() > 1e-3;
+            }
+            let ua = [ga[0] / na, ga[1] / na, ga[2] / na];
+            let ub = [gb[0] / nb, gb[1] / nb, gb[2] / nb];
+            dot(ua, ub) < GRAD_DOT_MIN
+        }
+        (None, None) => false,
+        _ => true,
+    }
+}
+
+fn solve_max_weight_perfect_matching(scores: &[Vec<Option<f64>>]) -> Option<Vec<usize>> {
+    let n = scores.len();
+    if n == 0 {
+        return Some(Vec::new());
+    }
+    if scores.iter().any(|row| row.len() != n) {
+        return None;
+    }
+    let mut max_s = f64::NEG_INFINITY;
+    let mut min_s = f64::INFINITY;
+    for row in scores {
+        for &cell in row {
+            if let Some(v) = cell {
+                if !v.is_finite() {
+                    return None;
+                }
+                max_s = max_s.max(v);
+                min_s = min_s.min(v);
+            }
+        }
+    }
+    if !max_s.is_finite() {
+        return None;
+    }
+    let big_cost = (max_s - min_s + 10.0) * (n as f64 + 1.0);
+    let mut u = vec![0.0_f64; n + 1];
+    let mut v = vec![0.0_f64; n + 1];
+    let mut p = vec![0usize; n + 1];
+    let mut way = vec![0usize; n + 1];
+
+    for i in 1..=n {
+        p[0] = i;
+        let mut j0 = 0usize;
+        let mut minv = vec![f64::INFINITY; n + 1];
+        let mut used = vec![false; n + 1];
+        loop {
+            used[j0] = true;
+            let i0 = p[j0];
+            let mut delta = f64::INFINITY;
+            let mut j1 = 0usize;
+            for j in 1..=n {
+                if !used[j] {
+                    let c = scores[i0 - 1][j - 1].map_or(big_cost, |s| max_s - s);
+                    let cur = c - u[i0] - v[j];
+                    if cur < minv[j] {
+                        minv[j] = cur;
+                        way[j] = j0;
+                    }
+                    if minv[j] < delta {
+                        delta = minv[j];
+                        j1 = j;
+                    }
+                }
+            }
+            if !delta.is_finite() || j1 == 0 {
+                return None;
+            }
+            for j in 0..=n {
+                if used[j] {
+                    u[p[j]] += delta;
+                    v[j] -= delta;
+                } else {
+                    minv[j] -= delta;
+                }
+            }
+            j0 = j1;
+            if p[j0] == 0 {
+                break;
+            }
+        }
+        loop {
+            let j1 = way[j0];
+            p[j0] = p[j1];
+            j0 = j1;
+            if j0 == 0 {
+                break;
+            }
+        }
+    }
+
+    let mut perm = vec![0usize; n];
+    for (j, &i) in p.iter().enumerate().skip(1) {
+        if i == 0 || i > n {
+            return None;
+        }
+        perm[i - 1] = j - 1;
+    }
+    for (t, &s) in perm.iter().enumerate() {
+        scores[t][s]?;
+    }
+    Some(perm)
+}
+
+fn match_dwi_volumes_to_nifti(
+    volumes: Vec<DwiVolumeGroup>,
+    spec: &DwiVolumeMatchSpec<'_>,
+) -> Result<Vec<DwiVolumeGroup>> {
+    const BVAL_TOL: f64 = 5.0;
+    const B0_THRESHOLD: f64 = 50.0;
+    // Enforce tight ~3.6 deg (.bvec vs DICOM LPS->RAS->FSL) angular agreement so close directions
+    // (e.g. 8 deg apart) can never cross-match even when pixel intensities are identical.
+    const BVEC_ABS_DOT_MIN: f64 = 0.998;
+    const INPUT_PIXEL_NCC_MIN: f64 = 0.90;
+    const AMBIGUITY_MARGIN: f64 = 0.02;
+
+    let nt = volumes.len();
+    if spec.bvals.len() != nt {
+        return Err(DicomError::InvalidGeometry {
+            reason: format!(
+                "bval count ({}) disagrees with source DICOM 4D volume count ({nt})",
+                spec.bvals.len()
+            ),
+        });
+    }
+    if let Some(bvecs) = spec.bvecs {
+        if bvecs.len() != nt {
+            return Err(DicomError::InvalidGeometry {
+                reason: format!(
+                    "bvec count ({}) disagrees with source DICOM 4D volume count ({nt})",
+                    bvecs.len()
+                ),
+            });
+        }
+    }
+    for (s, vol) in volumes.iter().enumerate() {
+        if vol.b_value.is_none() {
+            return Err(DicomError::InvalidGeometry {
+                reason: format!(
+                    "source DICOM 4D DWI volume {s} is missing DiffusionBValue (and Philips private b-factor); refusing unverified volume-to-gradient matching"
+                ),
+            });
+        }
+    }
+
+    let input_affine = spec.input_4d.affine_ras_mm();
+    let mut scores: Vec<Vec<Option<f64>>> = vec![vec![None; nt]; nt];
+    for t in 0..nt {
+        let input_vol = spec.input_4d.volume(t)?;
+        let exp_b = spec.bvals[t];
+        if !exp_b.is_finite() || exp_b < 0.0 {
+            return Err(DicomError::InvalidGeometry {
+                reason: format!("invalid non-finite or negative b-value at volume {t}: {exp_b}"),
+            });
+        }
+        let exp_bvec_unit = if let Some(bvecs) = spec.bvecs {
+            if exp_b >= B0_THRESHOLD {
+                let bv = bvecs[t];
+                let bv_norm = norm(bv);
+                if !bv_norm.is_finite() || bv_norm <= 0.1 {
+                    return Err(DicomError::InvalidGeometry {
+                        reason: format!(
+                            "weighted DWI volume {t} (b={exp_b}) has zero or invalid .bvec vector"
+                        ),
+                    });
+                }
+                Some([bv[0] / bv_norm, bv[1] / bv_norm, bv[2] / bv_norm])
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+        for (s, src_vol) in volumes.iter().enumerate() {
+            let Some(src_b) = src_vol.b_value else {
+                continue;
+            };
+            if (src_b - exp_b).abs() > BVAL_TOL {
+                continue;
+            }
+            let bvec_abs_dot = if let Some(bv_unit) = exp_bvec_unit {
+                let Some(src_grad) = src_vol.grad_ori else {
+                    continue;
+                };
+                let Some(fsl_grad) = dicom_lps_grad_to_fsl_bvec(src_grad, input_affine) else {
+                    continue;
+                };
+                let adot = dot(fsl_grad, bv_unit).abs();
+                if adot < BVEC_ABS_DOT_MIN {
+                    continue;
+                }
+                Some(adot)
+            } else {
+                None
+            };
+
+            // Compare source uncompressed pixel samples against pre-processing input_4d[t].
+            let mut total_src_pts = 0usize;
+            let mut src_vals = Vec::new();
+            let mut nii_vals = Vec::new();
+            let mut all_slices_have_samples = true;
+            for entry in &src_vol.slices {
+                let Some(ref pts) = entry.pixel_samples else {
+                    all_slices_have_samples = false;
+                    break;
+                };
+                total_src_pts += pts.len();
+                for &(row, col, fp_val) in pts {
+                    let lps =
+                        entry
+                            .slice
+                            .plane
+                            .pixel_position_lps(entry.slice.position_lps, row, col);
+                    if let Some(v) = input_vol.sample_trilinear_lps(lps) {
+                        if v.is_finite() {
+                            src_vals.push(fp_val);
+                            nii_vals.push(f64::from(v));
+                        }
+                    }
+                }
+            }
+
+            let pixel_score = if all_slices_have_samples && total_src_pts > 0 {
+                let min_pairs = 16usize.min(total_src_pts);
+                if src_vals.len() < min_pairs || src_vals.len().saturating_mul(2) < total_src_pts {
+                    continue;
+                }
+                match (summarize_samples(&src_vals), summarize_samples(&nii_vals)) {
+                    (
+                        Some(SampleStats::Varying { mean: mx, std: sx }),
+                        Some(SampleStats::Varying { mean: my, std: sy }),
+                    ) => {
+                        let Some(r) = pearson_ncc_precomputed(&src_vals, mx, sx, &nii_vals, my, sy)
+                        else {
+                            continue;
+                        };
+                        if r < INPUT_PIXEL_NCC_MIN {
+                            continue;
+                        }
+                        r
+                    }
+                    (
+                        Some(SampleStats::Constant { mean: mx }),
+                        Some(SampleStats::Constant { mean: my }),
+                    ) => {
+                        let rel_diff = (mx - my).abs() / (mx.abs() + my.abs() + 1.0);
+                        1.0 / (1.0 + rel_diff)
+                    }
+                    _ => continue,
+                }
+            } else {
+                // Compressed transfer syntax without raw uncompressed pixel samples: rely on
+                // strict b-value + bvec matching, and fail closed below if distinct gradients tie.
+                1.0
+            };
+
+            let score = match bvec_abs_dot {
+                Some(adot) => 0.5 * pixel_score + 0.5 * adot,
+                None => pixel_score,
+            };
+
+            scores[t][s] = Some(score);
+        }
+    }
+
+    let Some(perm) = solve_max_weight_perfect_matching(&scores) else {
+        return Err(DicomError::InvalidGeometry {
+            reason: "source DICOM 4D DWI volumes do not uniquely match pre-processing 4D NIfTI / .bval / .bvec metadata; refusing to misalign diffusion gradients".to_string(),
+        });
+    };
+
+    for (t, &s_best) in perm.iter().enumerate() {
+        let Some(best_score) = scores[t][s_best] else {
+            return Err(DicomError::InvalidGeometry {
+                reason: format!("internal 4D DWI volume matching error for volume {t}"),
+            });
+        };
+        for s_alt in 0..nt {
+            if s_alt == s_best {
+                continue;
+            }
+            if let Some(alt_score) = scores[t][s_alt] {
+                if (best_score - alt_score) <= AMBIGUITY_MARGIN
+                    && diffusion_meta_differs(&volumes[s_best], &volumes[s_alt])
+                {
+                    return Err(DicomError::InvalidGeometry {
+                        reason: format!(
+                            "ambiguous 4D DWI volume-to-gradient matching for NIfTI volume {t} between source DICOM volumes {s_best} (score={best_score:.4}) and {s_alt} (score={alt_score:.4}) with distinct diffusion metadata"
+                        ),
+                    });
+                }
+            }
+        }
+    }
+
+    let mut slots: Vec<Option<DwiVolumeGroup>> = volumes.into_iter().map(Some).collect();
+    let mut matched = Vec::with_capacity(nt);
+    for (t, &s) in perm.iter().enumerate() {
+        let vol =
+            slots
+                .get_mut(s)
+                .and_then(Option::take)
+                .ok_or_else(|| DicomError::InvalidGeometry {
+                    reason: format!(
+                        "duplicate source DICOM volume assignment for NIfTI volume {t}"
+                    ),
+                })?;
+        matched.push(vol);
+    }
+    Ok(matched)
+}
+
+fn verify_denoised_dwi_output_matches_input_order(
+    output_4d: &NiftiVolume4d,
+    input_4d: &NiftiVolume4d,
+    matched_volumes: &[DwiVolumeGroup],
+) -> Result<()> {
+    const MIN_SELF_NCC: f64 = 0.50;
+    // Two distinct b=1000 volumes of the same anatomy can have inter-volume NCC > 0.999; reject
+    // any permutation where another distinct-gradient input volume correlates strictly better
+    // (above f32 roundoff noise) or has a dramatically smaller L1 distance at near-unit NCC.
+    const SWAP_NCC_MARGIN: f64 = 1e-5;
+
+    let (nx, ny, nz, nt) = output_4d.shape();
+    let step_x = (nx / 24).max(1);
+    let step_y = (ny / 24).max(1);
+    let step_z = (nz / 24).max(1);
+
+    let mut in_vecs: Vec<Vec<f64>> = Vec::with_capacity(nt);
+    let mut out_vecs: Vec<Vec<f64>> = Vec::with_capacity(nt);
+    let mut in_stats: Vec<SampleStats> = Vec::with_capacity(nt);
+    let mut out_stats: Vec<SampleStats> = Vec::with_capacity(nt);
+
+    for t in 0..nt {
+        let mut iv = Vec::new();
+        let mut ov = Vec::new();
+        for i in (0..nx).step_by(step_x) {
+            for j in (0..ny).step_by(step_y) {
+                for k in (0..nz).step_by(step_z) {
+                    let Some(in_val) = input_4d.voxel(i, j, k, t) else {
+                        return Err(DicomError::InvalidGeometry {
+                            reason: format!(
+                                "input 4D DWI voxel ({i}, {j}, {k}, {t}) out of bounds"
+                            ),
+                        });
+                    };
+                    let Some(out_val) = output_4d.voxel(i, j, k, t) else {
+                        return Err(DicomError::InvalidGeometry {
+                            reason: format!(
+                                "output 4D DWI voxel ({i}, {j}, {k}, {t}) out of bounds"
+                            ),
+                        });
+                    };
+                    if !out_val.is_finite() {
+                        return Err(DicomError::InvalidGeometry {
+                            reason: format!(
+                                "4D DWI output volume {t} contains non-finite voxel at ({i}, {j}, {k})"
+                            ),
+                        });
+                    }
+                    if in_val.is_finite() {
+                        iv.push(f64::from(in_val));
+                        ov.push(f64::from(out_val));
+                    }
+                }
+            }
+        }
+        let is = summarize_samples(&iv).ok_or_else(|| DicomError::InvalidGeometry {
+            reason: format!("input 4D DWI volume {t} has no finite samples"),
+        })?;
+        let os = summarize_samples(&ov).ok_or_else(|| DicomError::InvalidGeometry {
+            reason: format!("output 4D DWI volume {t} has no finite samples"),
+        })?;
+        in_vecs.push(iv);
+        out_vecs.push(ov);
+        in_stats.push(is);
+        out_stats.push(os);
+    }
+
+    let mut varying_indices: Vec<usize> = Vec::new();
+    for t in 0..nt {
+        match (&in_stats[t], &out_stats[t]) {
+            (SampleStats::Varying { .. }, SampleStats::Varying { .. }) => {
+                varying_indices.push(t);
+            }
+            (SampleStats::Varying { .. }, SampleStats::Constant { .. }) => {
+                return Err(DicomError::InvalidGeometry {
+                    reason: format!(
+                        "4D DWI output volume {t} collapsed to constant intensity while input volume {t} was non-constant"
+                    ),
+                });
+            }
+            (SampleStats::Constant { mean: mi }, SampleStats::Constant { mean: mo }) => {
+                let self_diff = (mo - mi).abs();
+                for t_alt in 0..nt {
+                    if t_alt == t
+                        || !diffusion_meta_differs(&matched_volumes[t], &matched_volumes[t_alt])
+                    {
+                        continue;
+                    }
+                    if let SampleStats::Constant { mean: ma } = in_stats[t_alt] {
+                        let alt_diff = (mo - ma).abs();
+                        if alt_diff + 1e-3 < self_diff {
+                            return Err(DicomError::InvalidGeometry {
+                                reason: format!(
+                                    "4D DWI output volume {t} intensity ({mo:.4}) matches input volume {t_alt} ({ma:.4}) closer than input volume {t} ({mi:.4}); refusing to publish swapped diffusion gradients"
+                                ),
+                            });
+                        }
+                    }
+                }
+            }
+            (SampleStats::Constant { .. }, SampleStats::Varying { .. }) => {}
+        }
+    }
+
+    let m = varying_indices.len();
+    if m > 0 {
+        let mut ncc_matrix: Vec<Vec<Option<f64>>> = vec![vec![None; m]; m];
+        for (a, &ta) in varying_indices.iter().enumerate() {
+            let SampleStats::Varying { mean: mo, std: so } = out_stats[ta] else {
+                continue;
+            };
+            for (b, &tb) in varying_indices.iter().enumerate() {
+                let SampleStats::Varying { mean: mi, std: si } = in_stats[tb] else {
+                    continue;
+                };
+                ncc_matrix[a][b] =
+                    pearson_ncc_precomputed(&out_vecs[ta], mo, so, &in_vecs[tb], mi, si);
+            }
+            if ncc_matrix[a][a].is_none() {
+                return Err(DicomError::InvalidGeometry {
+                    reason: format!(
+                        "failed to compute self-correlation for 4D DWI output volume {ta}"
+                    ),
+                });
+            }
+        }
+
+        // Global per-cycle permutation swap guard: decompose the optimal bijection into disjoint
+        // cycles and evaluate each cycle independently. Unequal noise on equal-signal isotropic
+        // volumes cancels identically within its own cycle (`sum_{a in cycle} (C[a][p[a]] - C[a][a]) == 0`),
+        // while an unrelated low-gain/high-margin cycle can never dilute or mask a real swap cycle.
+        let perm = solve_max_weight_perfect_matching(&ncc_matrix).ok_or_else(|| {
+            DicomError::InvalidGeometry {
+                reason: "failed to solve 4D DWI output-to-input correlation matching".to_string(),
+            }
+        })?;
+        let mut visited = vec![false; m];
+        for start in 0..m {
+            if visited[start] {
+                continue;
+            }
+            let mut cycle = Vec::new();
+            let mut cur = start;
+            while !visited[cur] {
+                visited[cur] = true;
+                cycle.push(cur);
+                cur = perm[cur];
+            }
+            if cycle.len() < 2 {
+                continue;
+            }
+            let mut cycle_distinct = Vec::new();
+            let mut cycle_gain = 0.0_f64;
+            for &a in &cycle {
+                let b = perm[a];
+                if let (Some(opt_c), Some(self_c)) = (ncc_matrix[a][b], ncc_matrix[a][a]) {
+                    cycle_gain += opt_c - self_c;
+                }
+                let ta = varying_indices[a];
+                let tb = varying_indices[b];
+                if diffusion_meta_differs(&matched_volumes[ta], &matched_volumes[tb]) {
+                    cycle_distinct.push((ta, tb));
+                }
+            }
+            if !cycle_distinct.is_empty() {
+                let mut cycle_margin = 0.0_f64;
+                for &(ta, tb) in &cycle_distinct {
+                    let in_pair_ncc = match (in_stats[ta], in_stats[tb]) {
+                        (
+                            SampleStats::Varying {
+                                mean: mi_a,
+                                std: si_a,
+                            },
+                            SampleStats::Varying {
+                                mean: mi_b,
+                                std: si_b,
+                            },
+                        ) => pearson_ncc_precomputed(
+                            &in_vecs[ta],
+                            mi_a,
+                            si_a,
+                            &in_vecs[tb],
+                            mi_b,
+                            si_b,
+                        )
+                        .unwrap_or(0.0),
+                        _ => 0.0,
+                    };
+                    cycle_margin += SWAP_NCC_MARGIN.max(0.5 * (1.0 - in_pair_ncc).max(0.0));
+                }
+                if cycle_gain > cycle_margin {
+                    return Err(DicomError::InvalidGeometry {
+                        reason: format!(
+                            "4D DWI output cycle correlates better under a non-identity permutation across distinct diffusion gradients (cycle NCC gain={cycle_gain:.6} > margin={cycle_margin:.6}, cycle={cycle_distinct:?}); refusing to publish swapped diffusion gradients"
+                        ),
+                    });
+                }
+            }
+        }
+
+        // Symmetric pairwise MAD guard catches swapped positive scalar multiples where NCC ~= 1.0
+        // everywhere, while also canceling unequal-noise asymmetry identically.
+        let mean_abs_diff = |xs: &[f64], ys: &[f64]| -> f64 {
+            xs.iter()
+                .zip(ys.iter())
+                .map(|(&x, &y)| (x - y).abs())
+                .sum::<f64>()
+                / (xs.len().max(1) as f64)
+        };
+        for a in 0..m {
+            let ta = varying_indices[a];
+            let Some(c_aa) = ncc_matrix[a][a] else {
+                continue;
+            };
+            for b in (a + 1)..m {
+                let tb = varying_indices[b];
+                if !diffusion_meta_differs(&matched_volumes[ta], &matched_volumes[tb]) {
+                    continue;
+                }
+                if let (Some(c_bb), Some(c_ab), Some(c_ba)) =
+                    (ncc_matrix[b][b], ncc_matrix[a][b], ncc_matrix[b][a])
+                {
+                    if c_aa >= 0.999 && c_bb >= 0.999 && c_ab >= 0.999 && c_ba >= 0.999 {
+                        let self_mad_pair = mean_abs_diff(&out_vecs[ta], &in_vecs[ta])
+                            + mean_abs_diff(&out_vecs[tb], &in_vecs[tb]);
+                        let swap_mad_pair = mean_abs_diff(&out_vecs[ta], &in_vecs[tb])
+                            + mean_abs_diff(&out_vecs[tb], &in_vecs[ta]);
+                        if swap_mad_pair + 1e-3 < self_mad_pair * 0.5 {
+                            return Err(DicomError::InvalidGeometry {
+                                reason: format!(
+                                    "4D DWI output volumes ({ta}, {tb}) match swapped input intensities much closer (swap MAD={swap_mad_pair:.4} vs self MAD={self_mad_pair:.4}); refusing to publish swapped diffusion gradients"
+                                ),
+                            });
+                        }
+                    }
+                }
+            }
+        }
+
+        for (a, &ta) in varying_indices.iter().enumerate() {
+            if let Some(self_ncc) = ncc_matrix[a][a] {
+                if self_ncc < MIN_SELF_NCC {
+                    return Err(DicomError::InvalidGeometry {
+                        reason: format!(
+                            "4D DWI output volume {ta} has low correlation with input volume {ta} (NCC={self_ncc:.4} < {MIN_SELF_NCC}); refusing to publish corrupted or permuted DWI volume"
+                        ),
+                    });
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn read_diffusion_meta_classic(
+    object: &InMemDicomObject,
+) -> (Option<f64>, Option<[f64; 3]>, Option<String>) {
+    let bval = read_finite_f64(object, tags::DIFFUSION_B_VALUE)
+        .or_else(|| {
+            let block =
+                find_private_creator_block(object, PHILIPS_IMAGING_GROUP, PHILIPS_IMAGING_DD_001)?;
+            object
+                .element(private_tag(
+                    PHILIPS_IMAGING_GROUP,
+                    block,
+                    PHILIPS_IMAGING_DIFFUSION_B_FACTOR,
+                ))
+                .ok()
+                .and_then(decode_private_f64)
+        })
+        .filter(|v| v.is_finite() && *v >= 0.0);
+    let grad = read_fixed_floats::<3>(object, tags::DIFFUSION_GRADIENT_ORIENTATION).or_else(|| {
+        let block =
+            find_private_creator_block(object, PHILIPS_MR_GROUP, PHILIPS_MR_IMAGING_DD_001)?;
+        let rl = object
+            .element(private_tag(
+                PHILIPS_MR_GROUP,
+                block,
+                PHILIPS_MR_DIFFUSION_DIR_RL,
+            ))
+            .ok()
+            .and_then(decode_private_f64)?;
+        let ap = object
+            .element(private_tag(
+                PHILIPS_MR_GROUP,
+                block,
+                PHILIPS_MR_DIFFUSION_DIR_AP,
+            ))
+            .ok()
+            .and_then(decode_private_f64)?;
+        let fh = object
+            .element(private_tag(
+                PHILIPS_MR_GROUP,
+                block,
+                PHILIPS_MR_DIFFUSION_DIR_FH,
+            ))
+            .ok()
+            .and_then(decode_private_f64)?;
+        (rl.is_finite() && ap.is_finite() && fh.is_finite()).then_some([rl, ap, fh])
+    });
+    let dir_code = read_trimmed_str(object, tags::DIFFUSION_DIRECTIONALITY);
+    (bval, grad, dir_code)
+}
+
+fn load_and_validate_4d_dwi_volumes(
+    paths: &[PathBuf],
+    allow_enhanced_mr: bool,
+    match_spec: Option<&DwiVolumeMatchSpec<'_>>,
+) -> Result<Vec<DwiVolumeGroup>> {
+    if paths.is_empty() {
+        return Err(DicomError::InvalidGeometry {
+            reason: "4D DWI reference slice list is empty".to_string(),
+        });
+    }
+
+    let mut entries: Vec<DwiSliceEntry> = Vec::new();
+    let mut seen_sops: BTreeSet<String> = BTreeSet::new();
+    let mut geom = StackGeometryTracker::new();
+    let mut expected_sop_class: Option<String> = None;
+    let mut expected_series: Option<String> = None;
+    let mut expected_study: Option<String> = None;
+    let mut expected_for: Option<String> = None;
+    let mut expected_patient: Option<PatientIdentity> = None;
+    let mut expected_concat_uid: Option<String> = None;
+    let mut expected_concat_source_sop: Option<Option<String>> = None;
+    let mut expected_concat_total: Option<usize> = None;
+    let mut seen_concat_parts: BTreeMap<usize, (usize, usize)> = BTreeMap::new();
+    let mut saw_non_concat_enhanced = false;
+    let mut load_order = 0usize;
+
+    for (input_index, path) in paths.iter().enumerate() {
+        let raw_meta = read_raw_part10_meta(path)?.ok_or_else(|| DicomError::InvalidAttribute {
+            path: path.clone(),
+            attribute: "FileMetaInformation",
+            detail: "source DICOM is missing a valid Part 10 DICM file meta header".to_string(),
+        })?;
+        let obj = open_dicom_file(path)?;
+        let inner: &InMemDicomObject = &obj;
+        let sop_class = read_trimmed_str(inner, tags::SOP_CLASS_UID).ok_or_else(|| {
+            DicomError::InvalidAttribute {
+                path: path.clone(),
+                attribute: "SOPClassUID",
+                detail: "missing or empty".to_string(),
+            }
+        })?;
+        let is_enhanced = if sop_class == CLASSIC_MR_IMAGE_STORAGE {
+            false
+        } else if allow_enhanced_mr && sop_class == ENHANCED_MR_IMAGE_STORAGE {
+            true
+        } else {
+            return Err(DicomError::UnsupportedSopClass {
+                path: path.clone(),
+                sop_class,
+            });
+        };
+        match &expected_sop_class {
+            Some(prev) if prev != &sop_class => {
+                return Err(DicomError::InvalidGeometry {
+                    reason: format!(
+                        "cannot mix SOP Class UIDs within 4D DWI stack: {prev} vs {sop_class}"
+                    ),
+                });
+            }
+            None => expected_sop_class = Some(sop_class.clone()),
+            _ => {}
+        }
+        let meta_ts = raw_meta.transfer_syntax().trim_end_matches(['\0', ' ']);
+        if let Err(detail) = validate_mr_pixel_data(path, inner, &sop_class, Some(meta_ts)) {
+            return Err(DicomError::InvalidAttribute {
+                path: path.clone(),
+                attribute: "PixelData",
+                detail,
+            });
+        }
+        let meta_class = raw_meta
+            .media_storage_sop_class_uid()
+            .trim_end_matches(['\0', ' ']);
+        if meta_class != sop_class {
+            return Err(DicomError::InvalidAttribute {
+                path: path.clone(),
+                attribute: "MediaStorageSOPClassUID",
+                detail: format!("file meta '{meta_class}' disagrees with dataset '{sop_class}'"),
+            });
+        }
+        let sop_uid = read_trimmed_str(inner, tags::SOP_INSTANCE_UID).ok_or_else(|| {
+            DicomError::InvalidAttribute {
+                path: path.clone(),
+                attribute: "SOPInstanceUID",
+                detail: "missing or empty".to_string(),
+            }
+        })?;
+        let meta_sop = raw_meta
+            .media_storage_sop_instance_uid()
+            .trim_end_matches(['\0', ' ']);
+        if meta_sop != sop_uid {
+            return Err(DicomError::InvalidAttribute {
+                path: path.clone(),
+                attribute: "MediaStorageSOPInstanceUID",
+                detail: format!("file meta '{meta_sop}' disagrees with dataset '{sop_uid}'"),
+            });
+        }
+        if !seen_sops.insert(sop_uid.clone()) {
+            return Err(DicomError::InvalidGeometry {
+                reason: format!("duplicate source SOPInstanceUID '{sop_uid}' in 4D DWI stack"),
+            });
+        }
+        let series_uid = read_trimmed_str(inner, tags::SERIES_INSTANCE_UID).ok_or_else(|| {
+            DicomError::InvalidAttribute {
+                path: path.clone(),
+                attribute: "SeriesInstanceUID",
+                detail: "missing or empty".to_string(),
+            }
+        })?;
+        let study_uid = read_trimmed_str(inner, tags::STUDY_INSTANCE_UID).ok_or_else(|| {
+            DicomError::InvalidAttribute {
+                path: path.clone(),
+                attribute: "StudyInstanceUID",
+                detail: "missing or empty".to_string(),
+            }
+        })?;
+        let for_uid = read_trimmed_str(inner, tags::FRAME_OF_REFERENCE_UID).ok_or_else(|| {
+            DicomError::InvalidAttribute {
+                path: path.clone(),
+                attribute: "FrameOfReferenceUID",
+                detail: "missing or empty".to_string(),
+            }
+        })?;
+
+        match &expected_series {
+            Some(prev) if prev != &series_uid => {
+                return Err(DicomError::InvalidGeometry {
+                    reason: format!(
+                        "multiple SeriesInstanceUIDs in 4D DWI stack: {prev} vs {series_uid}"
+                    ),
+                });
+            }
+            None => expected_series = Some(series_uid),
+            _ => {}
+        }
+        match &expected_study {
+            Some(prev) if prev != &study_uid => {
+                return Err(DicomError::InvalidGeometry {
+                    reason: format!(
+                        "multiple StudyInstanceUIDs in 4D DWI stack: {prev} vs {study_uid}"
+                    ),
+                });
+            }
+            None => expected_study = Some(study_uid),
+            _ => {}
+        }
+        match &expected_for {
+            Some(prev) if prev != &for_uid => {
+                return Err(DicomError::InvalidGeometry {
+                    reason: "mixed FrameOfReferenceUID values within 4D DWI stack".to_string(),
+                });
+            }
+            None => expected_for = Some(for_uid),
+            _ => {}
+        }
+        let patient_identity = extract_patient_identity(inner);
+        match &expected_patient {
+            Some(prev) if prev != &patient_identity => {
+                return Err(DicomError::InvalidGeometry {
+                    reason: "conflicting patient identity within 4D DWI stack".to_string(),
+                });
+            }
+            None => expected_patient = Some(patient_identity),
+            _ => {}
+        }
+
+        let rows = inner
+            .element(tags::ROWS)
+            .ok()
+            .and_then(|el| el.to_int::<u16>().ok())
+            .map(usize::from)
+            .filter(|&v| v > 0)
+            .ok_or_else(|| DicomError::InvalidAttribute {
+                path: path.clone(),
+                attribute: "Rows",
+                detail: "missing or zero".to_string(),
+            })?;
+        let columns = inner
+            .element(tags::COLUMNS)
+            .ok()
+            .and_then(|el| el.to_int::<u16>().ok())
+            .map(usize::from)
+            .filter(|&v| v > 0)
+            .ok_or_else(|| DicomError::InvalidAttribute {
+                path: path.clone(),
+                attribute: "Columns",
+                detail: "missing or zero".to_string(),
+            })?;
+
+        if !is_enhanced {
+            let iop = read_fixed_floats::<6>(inner, tags::IMAGE_ORIENTATION_PATIENT).ok_or_else(
+                || DicomError::InvalidAttribute {
+                    path: path.clone(),
+                    attribute: "ImageOrientationPatient",
+                    detail: "missing or invalid".to_string(),
+                },
+            )?;
+            let row_dir = [iop[0], iop[1], iop[2]];
+            let col_dir = [iop[3], iop[4], iop[5]];
+            if (norm(row_dir) - 1.0).abs() > ORIENTATION_TOLERANCE
+                || (norm(col_dir) - 1.0).abs() > ORIENTATION_TOLERANCE
+                || dot(row_dir, col_dir).abs() > ORIENTATION_TOLERANCE
+            {
+                return Err(DicomError::InvalidGeometry {
+                    reason: format!(
+                        "non-orthonormal ImageOrientationPatient in '{}'",
+                        path.display()
+                    ),
+                });
+            }
+            let spacing = read_fixed_floats::<2>(inner, tags::PIXEL_SPACING)
+                .filter(|s| s[0] > 0.0 && s[1] > 0.0)
+                .ok_or_else(|| DicomError::InvalidAttribute {
+                    path: path.clone(),
+                    attribute: "PixelSpacing",
+                    detail: "missing or non-positive".to_string(),
+                })?;
+            let pos =
+                read_fixed_floats::<3>(inner, tags::IMAGE_POSITION_PATIENT).ok_or_else(|| {
+                    DicomError::InvalidAttribute {
+                        path: path.clone(),
+                        attribute: "ImagePositionPatient",
+                        detail: "missing or invalid".to_string(),
+                    }
+                })?;
+            geom.record(path, rows, columns, row_dir, col_dir, spacing)?;
+
+            let (b_value, grad_ori, directionality) = read_diffusion_meta_classic(inner);
+            let temporal_pos = read_i64_attr(inner, tags::TEMPORAL_POSITION_IDENTIFIER);
+            let acquisition_number = read_i64_attr(inner, tags::ACQUISITION_NUMBER);
+            let instance_number = read_i64_attr(inner, tags::INSTANCE_NUMBER);
+            let pixel_samples = if match_spec.is_some() {
+                let scaling = PhilipsIntensityScaling::from_object(inner)?;
+                sample_uncompressed_frame_pixels(inner, meta_ts, rows, columns, 0, 1, &scaling)
+            } else {
+                None
+            };
+            let mut template = obj.into_inner();
+            template.remove_element(tags::PIXEL_DATA);
+            entries.push(DwiSliceEntry {
+                slice: ValidatedSourceSlice {
+                    input_index,
+                    object: template,
+                    source_sop_class_uid: sop_class,
+                    sop_instance_uid: sop_uid,
+                    referenced_frame_number: None,
+                    plane: PlaneGeometry {
+                        rows,
+                        columns,
+                        row_direction: row_dir,
+                        column_direction: col_dir,
+                        row_spacing_mm: spacing[0],
+                        column_spacing_mm: spacing[1],
+                    },
+                    position_lps: pos,
+                    projection: 0.0,
+                },
+                b_value,
+                grad_ori,
+                directionality,
+                temporal_pos,
+                acquisition_number,
+                instance_number,
+                load_order,
+                pixel_samples,
+            });
+            load_order += 1;
+        } else {
+            let has_concat_attrs = inner.element(tags::CONCATENATION_UID).is_ok()
+                || inner.element(tags::IN_CONCATENATION_NUMBER).is_ok()
+                || inner.element(tags::IN_CONCATENATION_TOTAL_NUMBER).is_ok()
+                || inner
+                    .element(tags::SOP_INSTANCE_UID_OF_CONCATENATION_SOURCE)
+                    .is_ok()
+                || inner
+                    .element(tags::CONCATENATION_FRAME_OFFSET_NUMBER)
+                    .is_ok();
+            let num_frames = read_trimmed_str(inner, tags::NUMBER_OF_FRAMES)
+                .and_then(|s| s.parse::<usize>().ok())
+                .filter(|&n| n > 0)
+                .ok_or_else(|| DicomError::InvalidAttribute {
+                    path: path.clone(),
+                    attribute: "NumberOfFrames",
+                    detail: "missing or non-positive".to_string(),
+                })?;
+            if has_concat_attrs {
+                if saw_non_concat_enhanced {
+                    return Err(DicomError::InvalidGeometry {
+                        reason: format!(
+                            "Enhanced MR '{}' mixes concatenated and non-concatenated instances in one 4D DWI stack",
+                            path.display()
+                        ),
+                    });
+                }
+                let concat_uid =
+                    read_trimmed_str(inner, tags::CONCATENATION_UID).ok_or_else(|| {
+                        DicomError::InvalidAttribute {
+                            path: path.clone(),
+                            attribute: "ConcatenationUID",
+                            detail: "concatenated Enhanced MR instance is missing ConcatenationUID"
+                                .to_string(),
+                        }
+                    })?;
+                let concat_total = read_usize_attr(inner, tags::IN_CONCATENATION_TOTAL_NUMBER)
+                    .filter(|&n| n >= 1)
+                    .ok_or_else(|| DicomError::InvalidAttribute {
+                        path: path.clone(),
+                        attribute: "InConcatenationTotalNumber",
+                        detail: "concatenated Enhanced MR instance is missing positive InConcatenationTotalNumber".to_string(),
+                    })?;
+                let concat_num = read_usize_attr(inner, tags::IN_CONCATENATION_NUMBER)
+                    .filter(|&n| n >= 1 && n <= concat_total)
+                    .ok_or_else(|| DicomError::InvalidAttribute {
+                        path: path.clone(),
+                        attribute: "InConcatenationNumber",
+                        detail: format!(
+                            "concatenated Enhanced MR instance InConcatenationNumber must be in 1..={concat_total}"
+                        ),
+                    })?;
+                let frame_offset = read_usize_attr(inner, tags::CONCATENATION_FRAME_OFFSET_NUMBER)
+                    .ok_or_else(|| DicomError::InvalidAttribute {
+                        path: path.clone(),
+                        attribute: "ConcatenationFrameOffsetNumber",
+                        detail: "concatenated Enhanced MR instance is missing ConcatenationFrameOffsetNumber".to_string(),
+                    })?;
+                let concat_source_sop =
+                    read_trimmed_str(inner, tags::SOP_INSTANCE_UID_OF_CONCATENATION_SOURCE);
+                match &expected_concat_uid {
+                    Some(prev) if prev != &concat_uid => {
+                        return Err(DicomError::InvalidGeometry {
+                            reason: format!(
+                                "Enhanced MR '{}' has conflicting ConcatenationUID '{concat_uid}' (expected '{prev}')",
+                                path.display()
+                            ),
+                        });
+                    }
+                    None => expected_concat_uid = Some(concat_uid),
+                    _ => {}
+                }
+                match &expected_concat_source_sop {
+                    Some(prev) if prev != &concat_source_sop => {
+                        return Err(DicomError::InvalidGeometry {
+                            reason: format!(
+                                "Enhanced MR '{}' has conflicting SOPInstanceUIDOfConcatenationSource ({prev:?} vs {concat_source_sop:?})",
+                                path.display()
+                            ),
+                        });
+                    }
+                    None => expected_concat_source_sop = Some(concat_source_sop),
+                    _ => {}
+                }
+                match expected_concat_total {
+                    Some(prev) if prev != concat_total => {
+                        return Err(DicomError::InvalidGeometry {
+                            reason: format!(
+                                "Enhanced MR '{}' has conflicting InConcatenationTotalNumber {concat_total} (expected {prev})",
+                                path.display()
+                            ),
+                        });
+                    }
+                    None => expected_concat_total = Some(concat_total),
+                    _ => {}
+                }
+                if seen_concat_parts
+                    .insert(concat_num, (frame_offset, num_frames))
+                    .is_some()
+                {
+                    return Err(DicomError::InvalidGeometry {
+                        reason: format!(
+                            "duplicate Enhanced MR concatenation part {concat_num} in 4D DWI stack"
+                        ),
+                    });
+                }
+            } else {
+                if expected_concat_uid.is_some() {
+                    return Err(DicomError::InvalidGeometry {
+                        reason: format!(
+                            "Enhanced MR '{}' mixes concatenated and non-concatenated instances in one 4D DWI stack",
+                            path.display()
+                        ),
+                    });
+                }
+                saw_non_concat_enhanced = true;
+            }
+            let shared_items = inner
+                .element(tags::SHARED_FUNCTIONAL_GROUPS_SEQUENCE)
+                .ok()
+                .and_then(|el| el.items())
+                .filter(|items| items.len() == 1)
+                .ok_or_else(|| DicomError::InvalidAttribute {
+                    path: path.clone(),
+                    attribute: "SharedFunctionalGroupsSequence",
+                    detail: "missing or does not contain exactly one item".to_string(),
+                })?;
+            let shared_fg = &shared_items[0];
+            let per_frame_fgs = inner
+                .element(tags::PER_FRAME_FUNCTIONAL_GROUPS_SEQUENCE)
+                .ok()
+                .and_then(|el| el.items())
+                .filter(|items| items.len() == num_frames)
+                .ok_or_else(|| DicomError::InvalidAttribute {
+                    path: path.clone(),
+                    attribute: "PerFrameFunctionalGroupsSequence",
+                    detail: format!(
+                        "missing or item count does not equal NumberOfFrames ({num_frames})"
+                    ),
+                })?;
+            let mut base_template = inner.clone();
+            base_template.remove_element(tags::PIXEL_DATA);
+            strip_stale_source_tags(&mut base_template);
+            let (top_bval, top_grad, top_dir) = read_diffusion_meta_classic(inner);
+            let top_acq = read_i64_attr(inner, tags::ACQUISITION_NUMBER);
+
+            for (frame_idx, per_frame) in per_frame_fgs.iter().enumerate() {
+                let slice = build_validated_slice_from_enhanced_frame(
+                    path,
+                    input_index,
+                    &sop_class,
+                    &sop_uid,
+                    rows,
+                    columns,
+                    frame_idx,
+                    shared_fg,
+                    per_frame,
+                    &base_template,
+                    &mut geom,
+                )?;
+                let fg = |seq_tag: Tag| {
+                    first_seq_item(per_frame, seq_tag)
+                        .or_else(|| first_seq_item(shared_fg, seq_tag))
+                };
+                let mr_diff = fg(tags::MR_DIFFUSION_SEQUENCE);
+                let b_value = mr_diff
+                    .and_then(|d| read_finite_f64(d, tags::DIFFUSION_B_VALUE))
+                    .or(top_bval)
+                    .filter(|v| v.is_finite() && *v >= 0.0);
+                let grad_ori = mr_diff
+                    .and_then(|d| {
+                        first_seq_item(d, tags::DIFFUSION_GRADIENT_DIRECTION_SEQUENCE)
+                            .and_then(|g| {
+                                read_fixed_floats::<3>(g, tags::DIFFUSION_GRADIENT_ORIENTATION)
+                            })
+                            .or_else(|| {
+                                read_fixed_floats::<3>(d, tags::DIFFUSION_GRADIENT_ORIENTATION)
+                            })
+                    })
+                    .or(top_grad);
+                let directionality = mr_diff
+                    .and_then(|d| read_trimmed_str(d, tags::DIFFUSION_DIRECTIONALITY))
+                    .or_else(|| top_dir.clone());
+                let temporal_pos = fg(tags::FRAME_CONTENT_SEQUENCE)
+                    .and_then(|fc| read_i64_attr(fc, tags::TEMPORAL_POSITION_INDEX));
+                let pixel_samples = if match_spec.is_some() {
+                    let pixel_xform = fg(tags::PIXEL_VALUE_TRANSFORMATION_SEQUENCE);
+                    let mut scopes: Vec<&InMemDicomObject> = Vec::with_capacity(4);
+                    scopes.push(per_frame);
+                    if let Some(px) = pixel_xform {
+                        scopes.push(px);
+                    }
+                    scopes.push(shared_fg);
+                    scopes.push(inner);
+                    let scaling = PhilipsIntensityScaling::from_scopes(scopes)?;
+                    sample_uncompressed_frame_pixels(
+                        inner, meta_ts, rows, columns, frame_idx, num_frames, &scaling,
+                    )
+                } else {
+                    None
+                };
+                entries.push(DwiSliceEntry {
+                    slice,
+                    b_value,
+                    grad_ori,
+                    directionality,
+                    temporal_pos,
+                    acquisition_number: top_acq,
+                    instance_number: Some((frame_idx + 1) as i64),
+                    load_order,
+                    pixel_samples,
+                });
+                load_order += 1;
+            }
+        }
+    }
+
+    if let Some(total_parts) = expected_concat_total {
+        if seen_concat_parts.len() != total_parts {
+            return Err(DicomError::InvalidGeometry {
+                reason: format!(
+                    "incomplete Enhanced MR concatenation in 4D DWI stack: received {} of {total_parts} part(s) ({:?})",
+                    seen_concat_parts.len(),
+                    seen_concat_parts.keys().collect::<Vec<_>>()
+                ),
+            });
+        }
+        let mut expected_offset = 0usize;
+        for part_num in 1..=total_parts {
+            let Some(&(offset, count)) = seen_concat_parts.get(&part_num) else {
+                return Err(DicomError::InvalidGeometry {
+                    reason: format!(
+                        "incomplete Enhanced MR concatenation in 4D DWI stack: missing part {part_num} of {total_parts}"
+                    ),
+                });
+            };
+            if offset != expected_offset {
+                return Err(DicomError::InvalidGeometry {
+                    reason: format!(
+                        "invalid Enhanced MR concatenation frame offset for part {part_num} in 4D DWI stack: got {offset}, expected {expected_offset} (missing or overlapping logical frames)"
+                    ),
+                });
+            }
+            expected_offset =
+                expected_offset
+                    .checked_add(count)
+                    .ok_or_else(|| DicomError::InvalidGeometry {
+                        reason: "Enhanced MR concatenation total frame count overflow".to_string(),
+                    })?;
+        }
+    }
+
+    if entries.is_empty() {
+        return Err(DicomError::InvalidGeometry {
+            reason: "4D DWI series contains no frames".to_string(),
+        });
+    }
+
+    let (Some(lo_r), Some(hi_r), Some(lo_c), Some(hi_c)) = (
+        geom.min_row_dir,
+        geom.max_row_dir,
+        geom.min_col_dir,
+        geom.max_col_dir,
+    ) else {
+        return Err(DicomError::InvalidGeometry {
+            reason: "4D DWI stack has no valid slice orientation".to_string(),
+        });
+    };
+    let mean_row = [
+        0.5 * (lo_r[0] + hi_r[0]),
+        0.5 * (lo_r[1] + hi_r[1]),
+        0.5 * (lo_r[2] + hi_r[2]),
+    ];
+    let mean_col = [
+        0.5 * (lo_c[0] + hi_c[0]),
+        0.5 * (lo_c[1] + hi_c[1]),
+        0.5 * (lo_c[2] + hi_c[2]),
+    ];
+    let raw_normal = cross(mean_row, mean_col);
+    let normal_len = norm(raw_normal);
+    if !normal_len.is_finite() || normal_len <= 1e-6 {
+        return Err(DicomError::InvalidGeometry {
+            reason: "degenerate 4D DWI slice normal".to_string(),
+        });
+    }
+    let stack_normal = [
+        raw_normal[0] / normal_len,
+        raw_normal[1] / normal_len,
+        raw_normal[2] / normal_len,
+    ];
+    for entry in &mut entries {
+        entry.slice.projection = dot(entry.slice.position_lps, stack_normal);
+    }
+
+    // Cluster frames into physical 3D slice positions (within 0.05 mm Euclidean tolerance).
+    let mut clusters: Vec<([f64; 3], f64, Vec<DwiSliceEntry>)> = Vec::new();
+    for entry in entries {
+        let pos = entry.slice.position_lps;
+        let proj = entry.slice.projection;
+        if let Some((_, _, bucket)) = clusters.iter_mut().find(|(rep_pos, _, _)| {
+            norm([
+                rep_pos[0] - pos[0],
+                rep_pos[1] - pos[1],
+                rep_pos[2] - pos[2],
+            ]) <= PLANE_COINCIDENCE_TOLERANCE_MM
+        }) {
+            bucket.push(entry);
+        } else {
+            clusters.push((pos, proj, vec![entry]));
+        }
+    }
+    clusters.sort_by(|a, b| a.1.total_cmp(&b.1));
+
+    let nz = clusters.len();
+    let mut nt = clusters[0].2.len();
+    if nt < 2 {
+        return Err(DicomError::InvalidGeometry {
+            reason: format!(
+                "4D DWI stack requires at least 2 volumes per slice position, found {nt}"
+            ),
+        });
+    }
+    for (k, (_, _, bucket)) in clusters.iter().enumerate() {
+        if bucket.len() != nt {
+            return Err(DicomError::InvalidGeometry {
+                reason: format!(
+                    "4D DWI slice position {k} has {} frame(s), expected {nt} volumes across all {nz} slice positions",
+                    bucket.len()
+                ),
+            });
+        }
+    }
+    if nz >= 2 {
+        let first_step = clusters[1].1 - clusters[0].1;
+        if !first_step.is_finite() || first_step <= SLICE_SPACING_TOLERANCE_MM {
+            return Err(DicomError::InvalidGeometry {
+                reason: "4D DWI reference stack has zero or invalid inter-slice spacing"
+                    .to_string(),
+            });
+        }
+        let first_delta = [
+            clusters[1].0[0] - clusters[0].0[0],
+            clusters[1].0[1] - clusters[0].0[1],
+            clusters[1].0[2] - clusters[0].0[2],
+        ];
+        for pair in clusters.windows(2) {
+            let step = pair[1].1 - pair[0].1;
+            if (step - first_step).abs() > SLICE_SPACING_TOLERANCE_MM {
+                return Err(DicomError::InvalidGeometry {
+                    reason: format!(
+                        "uneven 4D DWI slice spacing: {step:.4} mm vs {first_step:.4} mm"
+                    ),
+                });
+            }
+            let delta = [
+                pair[1].0[0] - pair[0].0[0],
+                pair[1].0[1] - pair[0].0[1],
+                pair[1].0[2] - pair[0].0[2],
+            ];
+            let err_3d = norm([
+                delta[0] - first_delta[0],
+                delta[1] - first_delta[1],
+                delta[2] - first_delta[2],
+            ]);
+            if err_3d > PLANE_COINCIDENCE_TOLERANCE_MM {
+                return Err(DicomError::InvalidGeometry {
+                    reason: format!(
+                        "non-collinear 3D slice origin step in 4D DWI stack (deviation {err_3d:.4} mm)"
+                    ),
+                });
+            }
+        }
+    }
+
+    // Philips DWI exports frequently append a derived `ISOTROPIC` trace volume to the same series
+    // that `dcm2niix` strips from the 4D NIfTI + `.bval`. Drop `ISOTROPIC` frames only when doing
+    // so produces an exact per-slice count match with `.bval`.
+    if let Some(spec) = match_spec {
+        if nt > spec.bvals.len() {
+            let is_iso = |e: &DwiSliceEntry| {
+                e.directionality
+                    .as_deref()
+                    .is_some_and(|d| d.eq_ignore_ascii_case("ISOTROPIC"))
+            };
+            let non_iso_matches = clusters.iter().all(|(_, _, bucket)| {
+                bucket.iter().filter(|e| !is_iso(e)).count() == spec.bvals.len()
+            });
+            if non_iso_matches {
+                for (_, _, bucket) in &mut clusters {
+                    bucket.retain(|e| !is_iso(e));
+                }
+                nt = spec.bvals.len();
+            }
+        }
+        if spec.bvals.len() != nt {
+            return Err(DicomError::InvalidGeometry {
+                reason: format!(
+                    "bval count ({}) disagrees with source DICOM 4D volume count ({nt})",
+                    spec.bvals.len()
+                ),
+            });
+        }
+    }
+
+    let order_clusters = |clusters: &mut [([f64; 3], f64, Vec<DwiSliceEntry>)],
+                          by_instance: bool| {
+        for (_, _, bucket) in clusters.iter_mut() {
+            if by_instance {
+                bucket.sort_by_key(|e| {
+                    (
+                        e.instance_number.unwrap_or(i64::MAX),
+                        e.temporal_pos.unwrap_or(i64::MAX),
+                        e.acquisition_number.unwrap_or(i64::MAX),
+                        e.load_order,
+                    )
+                });
+            } else {
+                bucket.sort_by_key(|e| {
+                    (
+                        e.temporal_pos.unwrap_or(i64::MAX),
+                        e.acquisition_number.unwrap_or(i64::MAX),
+                        e.instance_number.unwrap_or(i64::MAX),
+                        e.load_order,
+                    )
+                });
+            }
+        }
+    };
+
+    type DwiVolumeMeta = (Option<f64>, Option<[f64; 3]>);
+    let check_intra_volume_consistency =
+        |clusters: &[([f64; 3], f64, Vec<DwiSliceEntry>)]| -> Result<Vec<DwiVolumeMeta>> {
+            let mut meta = Vec::with_capacity(nt);
+            for t in 0..nt {
+                let mut vol_bval: Option<f64> = None;
+                let mut vol_grad: Option<[f64; 3]> = None;
+                for (_, _, bucket) in clusters {
+                    let s = &bucket[t];
+                    if let Some(b) = s.b_value {
+                        if let Some(prev) = vol_bval {
+                            if (b - prev).abs() > 1.0 {
+                                return Err(DicomError::InvalidGeometry {
+                                    reason: format!(
+                                        "inconsistent DiffusionBValue within 4D DWI volume {t}: {prev} vs {b}"
+                                    ),
+                                });
+                            }
+                        } else {
+                            vol_bval = Some(b);
+                        }
+                    }
+                    if let Some(g) = s.grad_ori {
+                        if let Some(prev) = vol_grad {
+                            if norm([g[0] - prev[0], g[1] - prev[1], g[2] - prev[2]]) > 1e-3 {
+                                return Err(DicomError::InvalidGeometry {
+                                    reason: format!(
+                                        "inconsistent DiffusionGradientOrientation within 4D DWI volume {t}"
+                                    ),
+                                });
+                            }
+                        } else {
+                            vol_grad = Some(g);
+                        }
+                    }
+                }
+                meta.push((vol_bval, vol_grad));
+            }
+            Ok(meta)
+        };
+
+    order_clusters(&mut clusters, false);
+    let volume_meta = match check_intra_volume_consistency(&clusters) {
+        Ok(meta) => meta,
+        Err(_) => {
+            order_clusters(&mut clusters, true);
+            check_intra_volume_consistency(&clusters)?
+        }
+    };
+
+    let mut per_volume_slices: Vec<Vec<DwiSliceEntry>> =
+        (0..nt).map(|_| Vec::with_capacity(nz)).collect();
+    for (_, _, bucket) in clusters {
+        for (t, entry) in bucket.into_iter().enumerate() {
+            per_volume_slices[t].push(entry);
+        }
+    }
+
+    let volumes: Vec<DwiVolumeGroup> = per_volume_slices
+        .into_iter()
+        .zip(volume_meta)
+        .map(|(slices, (b_value, grad_ori))| DwiVolumeGroup {
+            slices,
+            b_value,
+            grad_ori,
+        })
+        .collect();
+
+    if let Some(spec) = match_spec {
+        match_dwi_volumes_to_nifti(volumes, spec)
+    } else {
+        Ok(volumes)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
@@ -7509,6 +10216,961 @@ mod tests {
         assert!(
             err_empty.to_string().contains("SourceImageSequence"),
             "expected empty SourceImageSequence rejection, got {err_empty}"
+        );
+    }
+
+    #[test]
+    fn dwi_4d_writer_enforces_gradient_matching_nan_rejection_isotropic_filter_and_concat_integrity(
+    ) {
+        use ndarray::Array4;
+
+        let dir = tempfile::tempdir().unwrap();
+        let study_uid = "1.2.826.0.1.3680043.10.77777.1";
+        let series_uid = "1.2.826.0.1.3680043.10.77777.2";
+        let for_uid = "1.2.826.0.1.3680043.10.77777.3";
+
+        let voxel_intensity = |c: usize, r: usize, k: usize, v: usize| -> u16 {
+            let base = match v {
+                0 => 1000 + c * 50 + r * 35 + k * 70,
+                1 => 500 + (3 - c) * 90 + r * 20 + k * 40,
+                2 => 500 + c * 20 + (3 - r) * 95 + k * 45,
+                3 => 500 + c * 30 + r * 30 + (1 - k) * 150,
+                _ => 600 + c * 15 + r * 15 + k * 15, // ISOTROPIC trace
+            };
+            base as u16
+        };
+
+        let write_dwi_slice = |out_path: &Path,
+                               sop: &str,
+                               inst: usize,
+                               k: usize,
+                               v: usize,
+                               bval: Option<f64>,
+                               grad: Option<[f64; 3]>,
+                               dir_code: &str,
+                               bad_meta_sop: Option<&str>| {
+            let mut obj = InMemDicomObject::new_empty();
+            for (tag, vr, val) in [
+                (tags::SOP_CLASS_UID, VR::UI, CLASSIC_MR_IMAGE_STORAGE),
+                (tags::SOP_INSTANCE_UID, VR::UI, sop),
+                (tags::STUDY_INSTANCE_UID, VR::UI, study_uid),
+                (tags::SERIES_INSTANCE_UID, VR::UI, series_uid),
+                (tags::FRAME_OF_REFERENCE_UID, VR::UI, for_uid),
+                (tags::MODALITY, VR::CS, "MR"),
+                (tags::PATIENT_ID, VR::LO, "DWI_UNIT"),
+                (tags::PATIENT_NAME, VR::PN, "DWI^UNIT"),
+                (tags::SERIES_DESCRIPTION, VR::LO, "DWI_4D"),
+                (tags::IMAGE_TYPE, VR::CS, "ORIGINAL\\PRIMARY\\DIFFUSION"),
+                (tags::SCANNING_SEQUENCE, VR::CS, "EP"),
+                (tags::SEQUENCE_VARIANT, VR::CS, "SK"),
+                (tags::SCAN_OPTIONS, VR::CS, ""),
+                (tags::MR_ACQUISITION_TYPE, VR::CS, "2D"),
+                (tags::REPETITION_TIME, VR::DS, "4000"),
+                (tags::ECHO_TIME, VR::DS, "80"),
+                (tags::ECHO_TRAIN_LENGTH, VR::IS, "1"),
+                (tags::IMAGE_ORIENTATION_PATIENT, VR::DS, "1\\0\\0\\0\\1\\0"),
+                (tags::PIXEL_SPACING, VR::DS, "2.0\\2.0"),
+                (tags::SLICE_THICKNESS, VR::DS, "2.0"),
+                (tags::PHOTOMETRIC_INTERPRETATION, VR::CS, "MONOCHROME2"),
+                (tags::RESCALE_SLOPE, VR::DS, "1"),
+                (tags::RESCALE_INTERCEPT, VR::DS, "0"),
+                (tags::RESCALE_TYPE, VR::LO, "US"),
+            ] {
+                put_str(&mut obj, tag, vr, val);
+            }
+            put_str(
+                &mut obj,
+                tags::IMAGE_POSITION_PATIENT,
+                VR::DS,
+                format!("0\\0\\{}", (k as f64) * 2.0),
+            );
+            put_str(&mut obj, tags::INSTANCE_NUMBER, VR::IS, inst.to_string());
+            put_str(&mut obj, tags::TEMPORAL_POSITION_IDENTIFIER, VR::IS, "1");
+            if let Some(b) = bval {
+                obj.put_element(DataElement::new(
+                    tags::DIFFUSION_B_VALUE,
+                    VR::FD,
+                    PrimitiveValue::from(b),
+                ));
+            }
+            put_str(&mut obj, tags::DIFFUSION_DIRECTIONALITY, VR::CS, dir_code);
+            if let Some(g) = grad {
+                obj.put_element(DataElement::new(
+                    tags::DIFFUSION_GRADIENT_ORIENTATION,
+                    VR::FD,
+                    PrimitiveValue::F64(g.to_vec().into()),
+                ));
+            }
+            for (tag, val) in [
+                (tags::ROWS, 4_u16),
+                (tags::COLUMNS, 4_u16),
+                (tags::SAMPLES_PER_PIXEL, 1_u16),
+                (tags::BITS_ALLOCATED, 16_u16),
+                (tags::BITS_STORED, 16_u16),
+                (tags::HIGH_BIT, 15_u16),
+                (tags::PIXEL_REPRESENTATION, 0_u16),
+            ] {
+                put_u16(&mut obj, tag, val);
+            }
+            let mut pixels = Vec::with_capacity(16);
+            for r in 0..4 {
+                for c in 0..4 {
+                    pixels.push(voxel_intensity(c, r, k, v));
+                }
+            }
+            obj.put_element(DataElement::new(
+                tags::PIXEL_DATA,
+                VR::OW,
+                PrimitiveValue::U16(pixels.into()),
+            ));
+            let mut file = obj
+                .with_meta(
+                    FileMetaTableBuilder::new()
+                        .transfer_syntax(uids::EXPLICIT_VR_LITTLE_ENDIAN)
+                        .media_storage_sop_class_uid(CLASSIC_MR_IMAGE_STORAGE)
+                        .media_storage_sop_instance_uid(sop),
+                )
+                .unwrap();
+            if let Some(bad) = bad_meta_sop {
+                file.meta_mut().media_storage_sop_instance_uid = bad.to_string();
+                file.meta_mut().update_information_group_length();
+            }
+            file.write_to_file(out_path).unwrap();
+        };
+
+        let affine_ras = [
+            [-2.0, 0.0, 0.0, 0.0],
+            [0.0, -2.0, 0.0, 0.0],
+            [0.0, 0.0, 2.0, 0.0],
+            [0.0, 0.0, 0.0, 1.0],
+        ];
+        let mode = DerivedOutputMode::IntensityImage {
+            series_description: "DWI Denoised".to_string(),
+            image_type: "DERIVED\\PRIMARY\\DIFFUSION\\DENOISED".to_string(),
+            derivation_description: "Unit test DWI".to_string(),
+        };
+
+        // Build 5-volume Philips-like source stack: volumes 0..4 plus a 5th ISOTROPIC trace volume.
+        let src_specs: [(f64, [f64; 3], &str); 5] = [
+            (0.0, [0.0, 0.0, 0.0], "NONE"),
+            (1000.0, [1.0, 0.0, 0.0], "DIRECTIONAL"),
+            (1000.0, [0.0, 1.0, 0.0], "DIRECTIONAL"),
+            (1000.0, [0.0, 0.0, 1.0], "DIRECTIONAL"),
+            (1000.0, [0.0, 0.0, 0.0], "ISOTROPIC"),
+        ];
+        let mut paths_with_iso = Vec::new();
+        let mut inst = 1usize;
+        for (v, &(bval, grad, dcode)) in src_specs.iter().enumerate() {
+            for k in 0..2 {
+                let p = dir.path().join(format!("iso_v{v}_k{k}.dcm"));
+                let sop = format!("{series_uid}.{v}.{k}");
+                write_dwi_slice(&p, &sop, inst, k, v, Some(bval), Some(grad), dcode, None);
+                paths_with_iso.push(p);
+                inst += 1;
+            }
+        }
+
+        // Case 1: Reordered dcm2niix 4D NIfTI (order [0, 2, 1, 3], with ISOTROPIC volume stripped)
+        // must match each NIfTI volume to its TRUE source gradient direction and emit sequential TPI.
+        let perm_order = [0usize, 2, 1, 3];
+        let input_reordered = NiftiVolume4d::from_array(
+            Array4::from_shape_fn((4, 4, 2, 4), |(c, r, k, t)| {
+                f32::from(voxel_intensity(c, r, k, perm_order[t]))
+            }),
+            affine_ras,
+        )
+        .unwrap();
+        let denoised_reordered = NiftiVolume4d::from_array(
+            Array4::from_shape_fn((4, 4, 2, 4), |(c, r, k, t)| {
+                f32::from(voxel_intensity(c, r, k, perm_order[t])) * 0.99 + 2.0
+            }),
+            affine_ras,
+        )
+        .unwrap();
+        let bvals_reordered = [0.0_f64, 1000.0, 1000.0, 1000.0];
+        // FSL bvecs for det(affine_ras) > 0: [0,0,0], [0,1,0], [-1,0,0], [0,0,1].
+        let bvecs_reordered = [
+            [0.0_f64, 0.0, 0.0],
+            [0.0, 1.0, 0.0],
+            [-1.0, 0.0, 0.0],
+            [0.0, 0.0, 1.0],
+        ];
+        let out_reordered = dir.path().join("out_reordered");
+        let rep = write_derived_4d_dwi_classic_series_with_report(
+            &denoised_reordered,
+            &paths_with_iso,
+            &DwiVolumeMatchSpec {
+                input_4d: &input_reordered,
+                bvals: &bvals_reordered,
+                bvecs: Some(&bvecs_reordered),
+            },
+            &out_reordered,
+            1,
+            &mode,
+            false,
+        )
+        .unwrap();
+        assert_eq!(rep.files.len(), 8);
+        assert_eq!(rep.invalid_in_bounds_voxels, 0);
+        // Volume t=1 (IM_0003) corresponds to perm_order[1] = 2 -> grad [0, 1, 0], TPI=2!
+        let im3 = open_file(out_reordered.join("S01_IM_0003.dcm")).unwrap();
+        assert_eq!(
+            im3.element(tags::DIFFUSION_GRADIENT_ORIENTATION)
+                .unwrap()
+                .to_multi_float64()
+                .unwrap(),
+            vec![0.0, 1.0, 0.0]
+        );
+        assert_eq!(
+            read_trimmed_str(&im3, tags::TEMPORAL_POSITION_IDENTIFIER).as_deref(),
+            Some("2")
+        );
+        // Volume t=2 (IM_0005) corresponds to perm_order[2] = 1 -> grad [1, 0, 0], TPI=3!
+        let im5 = open_file(out_reordered.join("S01_IM_0005.dcm")).unwrap();
+        assert_eq!(
+            im5.element(tags::DIFFUSION_GRADIENT_ORIENTATION)
+                .unwrap()
+                .to_multi_float64()
+                .unwrap(),
+            vec![1.0, 0.0, 0.0]
+        );
+        assert_eq!(
+            read_trimmed_str(&im5, tags::TEMPORAL_POSITION_IDENTIFIER).as_deref(),
+            Some("3")
+        );
+
+        // Case 2: Swapped b=1000 volumes in denoised output must fail closed.
+        let swapped_out = NiftiVolume4d::from_array(
+            Array4::from_shape_fn((4, 4, 2, 4), |(c, r, k, t)| {
+                let mapped = match t {
+                    1 => perm_order[2],
+                    2 => perm_order[1],
+                    other => perm_order[other],
+                };
+                f32::from(voxel_intensity(c, r, k, mapped))
+            }),
+            affine_ras,
+        )
+        .unwrap();
+        let err_swap = write_derived_4d_dwi_classic_series_with_report(
+            &swapped_out,
+            &paths_with_iso,
+            &DwiVolumeMatchSpec {
+                input_4d: &input_reordered,
+                bvals: &bvals_reordered,
+                bvecs: Some(&bvecs_reordered),
+            },
+            &dir.path().join("out_swap"),
+            1,
+            &mode,
+            false,
+        )
+        .unwrap_err();
+        assert!(
+            err_swap.to_string().contains("swapped"),
+            "expected swapped gradient error, got {err_swap}"
+        );
+
+        // Case 3: Single all-NaN volume paired with valid volumes must fail closed.
+        let nan_out = NiftiVolume4d::from_array(
+            Array4::from_shape_fn((4, 4, 2, 4), |(c, r, k, t)| {
+                if t == 3 {
+                    f32::NAN
+                } else {
+                    f32::from(voxel_intensity(c, r, k, perm_order[t]))
+                }
+            }),
+            affine_ras,
+        )
+        .unwrap();
+        let err_nan = write_derived_4d_dwi_classic_series_with_report(
+            &nan_out,
+            &paths_with_iso,
+            &DwiVolumeMatchSpec {
+                input_4d: &input_reordered,
+                bvals: &bvals_reordered,
+                bvecs: Some(&bvecs_reordered),
+            },
+            &dir.path().join("out_nan"),
+            1,
+            &mode,
+            false,
+        )
+        .unwrap_err();
+        assert!(
+            err_nan.to_string().contains("non-finite"),
+            "expected non-finite error, got {err_nan}"
+        );
+
+        // Case 4: Source DICOM missing DiffusionBValue must fail closed (never vacuous).
+        let mut paths_no_bval = Vec::new();
+        for (v, &(_, grad, dcode)) in src_specs.iter().enumerate().take(4) {
+            for k in 0..2 {
+                let p = dir.path().join(format!("nob_v{v}_k{k}.dcm"));
+                let sop = format!("{series_uid}.90.{v}.{k}");
+                write_dwi_slice(&p, &sop, v * 2 + k + 1, k, v, None, Some(grad), dcode, None);
+                paths_no_bval.push(p);
+            }
+        }
+        let err_nob = write_derived_4d_dwi_classic_series_with_report(
+            &denoised_reordered,
+            &paths_no_bval,
+            &DwiVolumeMatchSpec {
+                input_4d: &input_reordered,
+                bvals: &bvals_reordered,
+                bvecs: Some(&bvecs_reordered),
+            },
+            &dir.path().join("out_nob"),
+            1,
+            &mode,
+            false,
+        )
+        .unwrap_err();
+        assert!(
+            err_nob.to_string().contains("missing DiffusionBValue"),
+            "expected missing DiffusionBValue rejection, got {err_nob}"
+        );
+
+        // Case 5: File Meta MediaStorageSOPInstanceUID mismatch must fail closed.
+        let mut paths_bad_meta = paths_with_iso[..8].to_vec();
+        let bad_meta_path = dir.path().join("bad_meta_slice.dcm");
+        write_dwi_slice(
+            &bad_meta_path,
+            &format!("{series_uid}.0.0"),
+            1,
+            0,
+            0,
+            Some(0.0),
+            Some([0.0, 0.0, 0.0]),
+            "NONE",
+            Some("1.2.826.0.1.3680043.10.99999.999"),
+        );
+        paths_bad_meta[0] = bad_meta_path;
+        let err_meta = validate_reference_4d_dwi_stack(&paths_bad_meta, false).unwrap_err();
+        assert!(
+            err_meta.to_string().contains("MediaStorageSOPInstanceUID"),
+            "expected MediaStorageSOPInstanceUID rejection, got {err_meta}"
+        );
+
+        // Case 6: Incomplete Enhanced MR concatenation in 4D DWI must fail closed.
+        let concat_dwi_path = dir.path().join("enh_dwi_part1_of_2.dcm");
+        write_synthetic_enhanced_mr_file(
+            &concat_dwi_path,
+            study_uid,
+            "1.2.826.0.1.3680043.10.77777.88",
+            for_uid,
+            "1.2.826.0.1.3680043.10.77777.89",
+            &[0.0, 0.0, 2.0, 2.0],
+            Some(&["1", "1", "1", "1"]),
+            None,
+        );
+        {
+            let mut obj = open_file(&concat_dwi_path).unwrap();
+            put_str(
+                &mut obj,
+                tags::CONCATENATION_UID,
+                VR::UI,
+                "1.2.826.0.1.3680043.10.77777.99",
+            );
+            put_u16(&mut obj, tags::IN_CONCATENATION_NUMBER, 1);
+            put_u16(&mut obj, tags::IN_CONCATENATION_TOTAL_NUMBER, 2);
+            obj.put_element(DataElement::new(
+                tags::CONCATENATION_FRAME_OFFSET_NUMBER,
+                VR::UL,
+                PrimitiveValue::from(0_u32),
+            ));
+            obj.write_to_file(&concat_dwi_path).unwrap();
+        }
+        let err_concat = validate_reference_4d_dwi_stack(&[concat_dwi_path], true).unwrap_err();
+        assert!(
+            err_concat
+                .to_string()
+                .contains("incomplete Enhanced MR concatenation"),
+            "expected incomplete Enhanced MR concatenation rejection, got {err_concat}"
+        );
+    }
+
+    #[test]
+    fn dwi_4d_writer_rejects_high_ncc_swap_off_stride_nan_and_disambiguates_8deg_bvec() {
+        use ndarray::Array4;
+
+        let dir = tempfile::tempdir().unwrap();
+        let study_uid = "1.2.826.0.1.3680043.10.77778.1";
+        let for_uid = "1.2.826.0.1.3680043.10.77778.3";
+        let mode = DerivedOutputMode::IntensityImage {
+            series_description: "DWI Denoised".to_string(),
+            image_type: "DERIVED\\PRIMARY\\DIFFUSION\\DENOISED".to_string(),
+            derivation_description: "Unit test DWI".to_string(),
+        };
+
+        let write_slice = |out_path: &Path,
+                           series_uid: &str,
+                           sop: &str,
+                           inst: usize,
+                           k: usize,
+                           nx: usize,
+                           ny: usize,
+                           bval: f64,
+                           grad: [f64; 3],
+                           pixels: Vec<u16>| {
+            let mut obj = InMemDicomObject::new_empty();
+            for (tag, vr, val) in [
+                (tags::SOP_CLASS_UID, VR::UI, CLASSIC_MR_IMAGE_STORAGE),
+                (tags::SOP_INSTANCE_UID, VR::UI, sop),
+                (tags::STUDY_INSTANCE_UID, VR::UI, study_uid),
+                (tags::SERIES_INSTANCE_UID, VR::UI, series_uid),
+                (tags::FRAME_OF_REFERENCE_UID, VR::UI, for_uid),
+                (tags::MODALITY, VR::CS, "MR"),
+                (tags::PATIENT_ID, VR::LO, "DWI_EDGE"),
+                (tags::PATIENT_NAME, VR::PN, "DWI^EDGE"),
+                (tags::SERIES_DESCRIPTION, VR::LO, "DWI_EDGE"),
+                (tags::IMAGE_TYPE, VR::CS, "ORIGINAL\\PRIMARY\\DIFFUSION"),
+                (tags::SCANNING_SEQUENCE, VR::CS, "EP"),
+                (tags::SEQUENCE_VARIANT, VR::CS, "SK"),
+                (tags::SCAN_OPTIONS, VR::CS, ""),
+                (tags::MR_ACQUISITION_TYPE, VR::CS, "2D"),
+                (tags::REPETITION_TIME, VR::DS, "4000"),
+                (tags::ECHO_TIME, VR::DS, "80"),
+                (tags::ECHO_TRAIN_LENGTH, VR::IS, "1"),
+                (tags::IMAGE_ORIENTATION_PATIENT, VR::DS, "1\\0\\0\\0\\1\\0"),
+                (tags::PIXEL_SPACING, VR::DS, "2.0\\2.0"),
+                (tags::SLICE_THICKNESS, VR::DS, "2.0"),
+                (tags::PHOTOMETRIC_INTERPRETATION, VR::CS, "MONOCHROME2"),
+                (tags::RESCALE_SLOPE, VR::DS, "1"),
+                (tags::RESCALE_INTERCEPT, VR::DS, "0"),
+                (tags::RESCALE_TYPE, VR::LO, "US"),
+            ] {
+                put_str(&mut obj, tag, vr, val);
+            }
+            put_str(
+                &mut obj,
+                tags::IMAGE_POSITION_PATIENT,
+                VR::DS,
+                format!("0\\0\\{}", (k as f64) * 2.0),
+            );
+            put_str(&mut obj, tags::INSTANCE_NUMBER, VR::IS, inst.to_string());
+            put_str(&mut obj, tags::TEMPORAL_POSITION_IDENTIFIER, VR::IS, "1");
+            obj.put_element(DataElement::new(
+                tags::DIFFUSION_B_VALUE,
+                VR::FD,
+                PrimitiveValue::from(bval),
+            ));
+            put_str(
+                &mut obj,
+                tags::DIFFUSION_DIRECTIONALITY,
+                VR::CS,
+                if bval == 0.0 { "NONE" } else { "DIRECTIONAL" },
+            );
+            obj.put_element(DataElement::new(
+                tags::DIFFUSION_GRADIENT_ORIENTATION,
+                VR::FD,
+                PrimitiveValue::F64(grad.to_vec().into()),
+            ));
+            for (tag, val) in [
+                (tags::ROWS, ny as u16),
+                (tags::COLUMNS, nx as u16),
+                (tags::SAMPLES_PER_PIXEL, 1_u16),
+                (tags::BITS_ALLOCATED, 16_u16),
+                (tags::BITS_STORED, 16_u16),
+                (tags::HIGH_BIT, 15_u16),
+                (tags::PIXEL_REPRESENTATION, 0_u16),
+            ] {
+                put_u16(&mut obj, tag, val);
+            }
+            obj.put_element(DataElement::new(
+                tags::PIXEL_DATA,
+                VR::OW,
+                PrimitiveValue::U16(pixels.into()),
+            ));
+            obj.with_meta(
+                FileMetaTableBuilder::new()
+                    .transfer_syntax(uids::EXPLICIT_VR_LITTLE_ENDIAN)
+                    .media_storage_sop_class_uid(CLASSIC_MR_IMAGE_STORAGE)
+                    .media_storage_sop_instance_uid(sop),
+            )
+            .unwrap()
+            .write_to_file(out_path)
+            .unwrap();
+        };
+
+        let affine_ras = [
+            [-2.0, 0.0, 0.0, 0.0],
+            [0.0, -2.0, 0.0, 0.0],
+            [0.0, 0.0, 2.0, 0.0],
+            [0.0, 0.0, 0.0, 1.0],
+        ];
+
+        // 1. Two b=1000 volumes with orthogonal gradients and inter-volume NCC ~= 0.9992 swapped
+        //    must STILL fail closed (cannot slip past a coarse NCC margin).
+        let ser1 = "1.2.826.0.1.3680043.10.77778.10";
+        let hi_ncc_val = |c: usize, r: usize, k: usize, v: usize| -> u16 {
+            let base = 200 + c * 100 + r * 60 + k * 80;
+            let delta = match v {
+                0 => 0,
+                1 => (c + r) * 2,
+                _ => (3 - c + r) * 2,
+            };
+            (base + delta) as u16
+        };
+        let specs1 = [
+            (0.0, [0.0, 0.0, 0.0]),
+            (1000.0, [1.0, 0.0, 0.0]),
+            (1000.0, [0.0, 1.0, 0.0]),
+        ];
+        let mut paths1 = Vec::new();
+        for (v, &(bval, grad)) in specs1.iter().enumerate() {
+            for k in 0..2 {
+                let mut pix = Vec::with_capacity(16);
+                for r in 0..4 {
+                    for c in 0..4 {
+                        pix.push(hi_ncc_val(c, r, k, v));
+                    }
+                }
+                let p = dir.path().join(format!("hincc_v{v}_k{k}.dcm"));
+                write_slice(
+                    &p,
+                    ser1,
+                    &format!("{ser1}.{v}.{k}"),
+                    v * 2 + k + 1,
+                    k,
+                    4,
+                    4,
+                    bval,
+                    grad,
+                    pix,
+                );
+                paths1.push(p);
+            }
+        }
+        let in1 = NiftiVolume4d::from_array(
+            Array4::from_shape_fn((4, 4, 2, 3), |(c, r, k, t)| {
+                f32::from(hi_ncc_val(c, r, k, t))
+            }),
+            affine_ras,
+        )
+        .unwrap();
+        let swapped1 = NiftiVolume4d::from_array(
+            Array4::from_shape_fn((4, 4, 2, 3), |(c, r, k, t)| {
+                let src_t = match t {
+                    1 => 2,
+                    2 => 1,
+                    o => o,
+                };
+                f32::from(hi_ncc_val(c, r, k, src_t))
+            }),
+            affine_ras,
+        )
+        .unwrap();
+        let bvals1 = [0.0, 1000.0, 1000.0];
+        let bvecs1 = [[0.0, 0.0, 0.0], [-1.0, 0.0, 0.0], [0.0, 1.0, 0.0]];
+        let err_hi = write_derived_4d_dwi_classic_series_with_report(
+            &swapped1,
+            &paths1,
+            &DwiVolumeMatchSpec {
+                input_4d: &in1,
+                bvals: &bvals1,
+                bvecs: Some(&bvecs1),
+            },
+            &dir.path().join("out_hincc"),
+            1,
+            &mode,
+            false,
+        )
+        .unwrap_err();
+        assert!(
+            err_hi.to_string().contains("swapped"),
+            "expected high-NCC swap rejection, got {err_hi}"
+        );
+
+        // 2. Identical pixels with two directions 8 degrees apart and reversed .bvec order must
+        //    publish the true reversed gradient order (not silently keep the original order).
+        let ser2 = "1.2.826.0.1.3680043.10.77778.20";
+        let deg8 = 8.0_f64.to_radians();
+        let g_a = [1.0, 0.0, 0.0];
+        let g_b = [deg8.cos(), deg8.sin(), 0.0];
+        let specs2 = [(0.0, [0.0, 0.0, 0.0]), (1000.0, g_a), (1000.0, g_b)];
+        let mut paths2 = Vec::new();
+        for (v, &(bval, grad)) in specs2.iter().enumerate() {
+            for k in 0..2 {
+                let mut pix = Vec::with_capacity(16);
+                for r in 0..4 {
+                    for c in 0..4 {
+                        pix.push((300 + c * 50 + r * 30 + k * 40) as u16);
+                    }
+                }
+                let p = dir.path().join(format!("deg8_v{v}_k{k}.dcm"));
+                write_slice(
+                    &p,
+                    ser2,
+                    &format!("{ser2}.{v}.{k}"),
+                    v * 2 + k + 1,
+                    k,
+                    4,
+                    4,
+                    bval,
+                    grad,
+                    pix,
+                );
+                paths2.push(p);
+            }
+        }
+        let in2 = NiftiVolume4d::from_array(
+            Array4::from_shape_fn((4, 4, 2, 3), |(c, r, k, _)| {
+                (300 + c * 50 + r * 30 + k * 40) as f32
+            }),
+            affine_ras,
+        )
+        .unwrap();
+        // Reverse .bvec order for the two 8-deg-apart b=1000 volumes (FSL x-flipped for det > 0).
+        let bvecs2_rev = [
+            [0.0, 0.0, 0.0],
+            [-deg8.cos(), deg8.sin(), 0.0],
+            [-1.0, 0.0, 0.0],
+        ];
+        let out_deg8 = dir.path().join("out_deg8");
+        write_derived_4d_dwi_classic_series_with_report(
+            &in2,
+            &paths2,
+            &DwiVolumeMatchSpec {
+                input_4d: &in2,
+                bvals: &bvals1,
+                bvecs: Some(&bvecs2_rev),
+            },
+            &out_deg8,
+            1,
+            &mode,
+            false,
+        )
+        .unwrap();
+        let im_v1 = open_file(out_deg8.join("S01_IM_0003.dcm")).unwrap();
+        let got_g1 = im_v1
+            .element(tags::DIFFUSION_GRADIENT_ORIENTATION)
+            .unwrap()
+            .to_multi_float64()
+            .unwrap();
+        assert!(
+            (got_g1[0] - g_b[0]).abs() < 1e-6 && (got_g1[1] - g_b[1]).abs() < 1e-6,
+            "expected reversed 8-deg gradient {g_b:?} on volume 1, got {got_g1:?}"
+        );
+
+        // 3. Off-stride single NaN on a 48x48x2 grid (stride=2 -> voxel (1,1,0) skipped by stride
+        //    sampler) must still be caught by the per-volume resampling NaN check.
+        let ser3 = "1.2.826.0.1.3680043.10.77778.30";
+        let mut paths3 = Vec::new();
+        for (v, &(bval, grad)) in [(0.0, [0.0, 0.0, 0.0]), (1000.0, [1.0, 0.0, 0.0])]
+            .iter()
+            .enumerate()
+        {
+            for k in 0..2 {
+                let mut pix = Vec::with_capacity(48 * 48);
+                for r in 0..48 {
+                    for c in 0..48 {
+                        pix.push((400 + c * 5 + r * 3 + k * 20 + v * 50) as u16);
+                    }
+                }
+                let p = dir.path().join(format!("stride_v{v}_k{k}.dcm"));
+                write_slice(
+                    &p,
+                    ser3,
+                    &format!("{ser3}.{v}.{k}"),
+                    v * 2 + k + 1,
+                    k,
+                    48,
+                    48,
+                    bval,
+                    grad,
+                    pix,
+                );
+                paths3.push(p);
+            }
+        }
+        let in3 = NiftiVolume4d::from_array(
+            Array4::from_shape_fn((48, 48, 2, 2), |(c, r, k, t)| {
+                (400 + c * 5 + r * 3 + k * 20 + t * 50) as f32
+            }),
+            affine_ras,
+        )
+        .unwrap();
+        let mut out3_arr = Array4::from_shape_fn((48, 48, 2, 2), |(c, r, k, t)| {
+            (400 + c * 5 + r * 3 + k * 20 + t * 50) as f32
+        });
+        out3_arr[[1, 1, 0, 1]] = f32::NAN;
+        let out3 = NiftiVolume4d::from_array(out3_arr, affine_ras).unwrap();
+        let err_off_stride = write_derived_4d_dwi_classic_series_with_report(
+            &out3,
+            &paths3,
+            &DwiVolumeMatchSpec {
+                input_4d: &in3,
+                bvals: &[0.0, 1000.0],
+                bvecs: Some(&[[0.0, 0.0, 0.0], [-1.0, 0.0, 0.0]]),
+            },
+            &dir.path().join("out_off_stride_nan"),
+            1,
+            &mode,
+            false,
+        )
+        .unwrap_err();
+        assert!(
+            err_off_stride
+                .to_string()
+                .contains("non-finite (NaN/Inf) in-bounds voxel"),
+            "expected resampling NaN check rejection, got {err_off_stride}"
+        );
+
+        // 4. Isotropic equal-signal b=1000 volumes with independent noise and denoised output set
+        //    to their average must NOT trigger a false swap rejection.
+        let ser4 = "1.2.826.0.1.3680043.10.77778.40";
+        let iso_signal = |c: usize, r: usize, k: usize| -> f64 {
+            200.0 + (c as f64) * 30.0 + (r as f64) * 20.0 + (k as f64) * 40.0
+        };
+        let iso_noise = |c: usize, r: usize, k: usize, v: usize| -> f64 {
+            let h = ((c as u64).wrapping_mul(73856093)
+                ^ (r as u64).wrapping_mul(19349663)
+                ^ (k as u64).wrapping_mul(83492791)
+                ^ ((v + 7) as u64).wrapping_mul(2654435761))
+                % 41;
+            (h as f64) - 20.0
+        };
+        let mut paths4 = Vec::new();
+        for (v, &(bval, grad)) in specs1.iter().enumerate() {
+            for k in 0..2 {
+                let mut pix = Vec::with_capacity(64);
+                for r in 0..8 {
+                    for c in 0..8 {
+                        let base = if v == 0 {
+                            iso_signal(c, r, k) * 1.4
+                        } else {
+                            iso_signal(c, r, k)
+                        };
+                        pix.push((base + iso_noise(c, r, k, v)).round() as u16);
+                    }
+                }
+                let p = dir.path().join(format!("iso_noisy_v{v}_k{k}.dcm"));
+                write_slice(
+                    &p,
+                    ser4,
+                    &format!("{ser4}.{v}.{k}"),
+                    v * 2 + k + 1,
+                    k,
+                    8,
+                    8,
+                    bval,
+                    grad,
+                    pix,
+                );
+                paths4.push(p);
+            }
+        }
+        let in4 = NiftiVolume4d::from_array(
+            Array4::from_shape_fn((8, 8, 2, 3), |(c, r, k, t)| {
+                let base = if t == 0 {
+                    iso_signal(c, r, k) * 1.4
+                } else {
+                    iso_signal(c, r, k)
+                };
+                (base + iso_noise(c, r, k, t)).round() as f32
+            }),
+            affine_ras,
+        )
+        .unwrap();
+        // Denoised output equals the noiseless average of the two noisy isotropic b=1000 volumes.
+        let denoised4 = NiftiVolume4d::from_array(
+            Array4::from_shape_fn((8, 8, 2, 3), |(c, r, k, t)| {
+                if t == 0 {
+                    (iso_signal(c, r, k) * 1.4) as f32
+                } else {
+                    let avg = 0.5
+                        * ((iso_signal(c, r, k) + iso_noise(c, r, k, 1)).round()
+                            + (iso_signal(c, r, k) + iso_noise(c, r, k, 2)).round());
+                    avg as f32
+                }
+            }),
+            affine_ras,
+        )
+        .unwrap();
+        let rep4 = write_derived_4d_dwi_classic_series_with_report(
+            &denoised4,
+            &paths4,
+            &DwiVolumeMatchSpec {
+                input_4d: &in4,
+                bvals: &bvals1,
+                bvecs: Some(&bvecs1),
+            },
+            &dir.path().join("out_iso_noisy"),
+            1,
+            &mode,
+            false,
+        )
+        .unwrap();
+        assert_eq!(rep4.files.len(), 6);
+
+        // 5. Unequal noise on equal-signal isotropic b=1000 volumes (volume 1 noisy, volume 2
+        //    clean, both denoised to exact true signal S) must also pass without false rejection.
+        let ser5 = "1.2.826.0.1.3680043.10.77778.50";
+        let mut paths5 = Vec::new();
+        for (v, &(bval, grad)) in specs1.iter().enumerate() {
+            for k in 0..2 {
+                let mut pix = Vec::with_capacity(64);
+                for r in 0..8 {
+                    for c in 0..8 {
+                        let val = match v {
+                            0 => (iso_signal(c, r, k) * 1.4).round() as u16,
+                            1 => (iso_signal(c, r, k) + iso_noise(c, r, k, 1)).round() as u16,
+                            _ => iso_signal(c, r, k).round() as u16,
+                        };
+                        pix.push(val);
+                    }
+                }
+                let p = dir.path().join(format!("iso_unequal_v{v}_k{k}.dcm"));
+                write_slice(
+                    &p,
+                    ser5,
+                    &format!("{ser5}.{v}.{k}"),
+                    v * 2 + k + 1,
+                    k,
+                    8,
+                    8,
+                    bval,
+                    grad,
+                    pix,
+                );
+                paths5.push(p);
+            }
+        }
+        let in5 = NiftiVolume4d::from_array(
+            Array4::from_shape_fn((8, 8, 2, 3), |(c, r, k, t)| match t {
+                0 => (iso_signal(c, r, k) * 1.4).round() as f32,
+                1 => (iso_signal(c, r, k) + iso_noise(c, r, k, 1)).round() as f32,
+                _ => iso_signal(c, r, k).round() as f32,
+            }),
+            affine_ras,
+        )
+        .unwrap();
+        let denoised5 = NiftiVolume4d::from_array(
+            Array4::from_shape_fn((8, 8, 2, 3), |(c, r, k, t)| {
+                if t == 0 {
+                    (iso_signal(c, r, k) * 1.4).round() as f32
+                } else {
+                    iso_signal(c, r, k).round() as f32
+                }
+            }),
+            affine_ras,
+        )
+        .unwrap();
+        let rep5 = write_derived_4d_dwi_classic_series_with_report(
+            &denoised5,
+            &paths5,
+            &DwiVolumeMatchSpec {
+                input_4d: &in5,
+                bvals: &bvals1,
+                bvecs: Some(&bvecs1),
+            },
+            &dir.path().join("out_iso_unequal"),
+            1,
+            &mode,
+            false,
+        )
+        .unwrap();
+        assert_eq!(rep5.files.len(), 6);
+
+        // 6. An unrelated low-gain/high-margin pair (C/D) must NOT mask a real swap (A/B).
+        let ser6 = "1.2.826.0.1.3680043.10.77778.60";
+        let s_half = std::f64::consts::FRAC_1_SQRT_2;
+        let specs6 = [
+            (0.0, [0.0, 0.0, 0.0]),
+            (1000.0, [1.0, 0.0, 0.0]),       // A
+            (1000.0, [0.0, 1.0, 0.0]),       // B (swapped with A)
+            (1000.0, [0.0, 0.0, 1.0]),       // C (unrelated noisy isotropic pair)
+            (1000.0, [s_half, s_half, 0.0]), // D
+        ];
+        let bvals6 = [0.0, 1000.0, 1000.0, 1000.0, 1000.0];
+        let bvecs6 = [
+            [0.0, 0.0, 0.0],
+            [-1.0, 0.0, 0.0],
+            [0.0, 1.0, 0.0],
+            [0.0, 0.0, 1.0],
+            [-s_half, s_half, 0.0],
+        ];
+        let mask_voxel = |c: usize, r: usize, k: usize, v: usize| -> u16 {
+            let base = 200.0 + (c as f64) * 35.0 + (r as f64) * 25.0 + (k as f64) * 40.0;
+            let val = match v {
+                0 => base * 1.4,
+                1 => base + (c as f64) * 4.0,
+                2 => base + ((7 - c) as f64) * 4.0,
+                3 => base + iso_noise(c, r, k, 3) * 3.0,
+                _ => base + iso_noise(c, r, k, 4) * 3.0,
+            };
+            val.clamp(20.0, 4000.0).round() as u16
+        };
+        let mut paths6 = Vec::new();
+        for (v, &(bval, grad)) in specs6.iter().enumerate() {
+            for k in 0..2 {
+                let mut pix = Vec::with_capacity(64);
+                for r in 0..8 {
+                    for c in 0..8 {
+                        pix.push(mask_voxel(c, r, k, v));
+                    }
+                }
+                let p = dir.path().join(format!("mask_v{v}_k{k}.dcm"));
+                write_slice(
+                    &p,
+                    ser6,
+                    &format!("{ser6}.{v}.{k}"),
+                    v * 2 + k + 1,
+                    k,
+                    8,
+                    8,
+                    bval,
+                    grad,
+                    pix,
+                );
+                paths6.push(p);
+            }
+        }
+        let in6 = NiftiVolume4d::from_array(
+            Array4::from_shape_fn((8, 8, 2, 5), |(c, r, k, t)| {
+                f32::from(mask_voxel(c, r, k, t))
+            }),
+            affine_ras,
+        )
+        .unwrap();
+        // Swap A (1) <-> B (2) while leaving C (3) and D (4) averaged (slightly favoring C<->D).
+        let out6_masked = NiftiVolume4d::from_array(
+            Array4::from_shape_fn((8, 8, 2, 5), |(c, r, k, t)| match t {
+                0 => f32::from(mask_voxel(c, r, k, 0)),
+                1 => f32::from(mask_voxel(c, r, k, 2)),
+                2 => f32::from(mask_voxel(c, r, k, 1)),
+                3 => {
+                    0.48 * f32::from(mask_voxel(c, r, k, 3))
+                        + 0.52 * f32::from(mask_voxel(c, r, k, 4))
+                }
+                _ => {
+                    0.52 * f32::from(mask_voxel(c, r, k, 3))
+                        + 0.48 * f32::from(mask_voxel(c, r, k, 4))
+                }
+            }),
+            affine_ras,
+        )
+        .unwrap();
+        let err_masked = write_derived_4d_dwi_classic_series_with_report(
+            &out6_masked,
+            &paths6,
+            &DwiVolumeMatchSpec {
+                input_4d: &in6,
+                bvals: &bvals6,
+                bvecs: Some(&bvecs6),
+            },
+            &dir.path().join("out_masked_swap"),
+            1,
+            &mode,
+            false,
+        )
+        .unwrap_err();
+        assert!(
+            err_masked
+                .to_string()
+                .contains("swapped diffusion gradients"),
+            "unrelated C/D cycle must never mask A/B swap, got: {err_masked}"
         );
     }
 }

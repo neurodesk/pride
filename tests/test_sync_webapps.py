@@ -80,6 +80,7 @@ class TestSyncWebapps(unittest.TestCase):
                 "brain-extraction",
                 "brainchop",
                 "degibbs",
+                "dwidenoise",
                 "flames",
                 "musclemap",
                 "n4",
@@ -97,6 +98,7 @@ class TestSyncWebapps(unittest.TestCase):
         self.assertIn("app/wasm/LICENSE", by_id["brain-extraction"].required_notices)
         self.assertIn("licenses/onnxruntime/LICENSE", by_id["musclemap"].required_notices)
         self.assertIn("licenses/node/LICENSE", by_id["degibbs"].required_notices)
+        self.assertIn("licenses/node/LICENSE", by_id["dwidenoise"].required_notices)
         self.assertIn("THIRD_PARTY_NOTICES.md", by_id["synthsr"].required_notices)
         self.assertIn("models/models/LICENCE-BISON.txt", by_id["bison"].required_notices)
         self.assertIn("models/templates/COPYING", by_id["bison"].required_notices)

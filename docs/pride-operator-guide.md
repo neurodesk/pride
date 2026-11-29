@@ -13,7 +13,7 @@ Philips PRIDE scanner hosts are offline Windows systems with a fixed folder cont
 | Path on Philips Host | Purpose |
 | :--- | :--- |
 | `E:\Research\PRIDE` (mapped to `G:\Patch` / `G:\Pride`) | Root deployment directory for PRIDE packages and `packageconfiguration\` XML files. |
-| `G:\Pride\<install_dir>\` | Per-app installation folder (`inlineNeurodeskProbe`, `inlineSynthSegPride`, `inlineSynthSRPride`, `inlineFLAMeSPride`, `inlineN4Pride`, `inlineBrainchopPride`, `inlineDegibbsPride`, `inlineBrainExtractionPride`, `inlineMuscleMapPride`, `inlineTotalSegmentatorPride`, `inlineTumourReportPride`, `inlineBisonPride`, `inlineQSMxTPride`, `inlineQibaMskPride`). |
+| `G:\Pride\<install_dir>\` | Per-app installation folder (`inlineNeurodeskProbe`, `inlineSynthSegPride`, `inlineSynthSRPride`, `inlineFLAMeSPride`, `inlineN4Pride`, `inlineBrainchopPride`, `inlineDegibbsPride`, `inlineDwiDenoisePride`, `inlineBrainExtractionPride`, `inlineMuscleMapPride`, `inlineTotalSegmentatorPride`, `inlineTumourReportPride`, `inlineBisonPride`, `inlineQSMxTPride`, `inlineQibaMskPride`). |
 | `G:\Pride\packageconfiguration\<App>.xml` | PRIDE XML package registration file (generated from `app.toml`). |
 | `C:\Program Files (x86)\PMS\Mipnet91x64\PrideImportExport_win_cs.exe` | Philips PRIDE DICOM import/export utility (installed by Philips PRIDE). |
 | `G:\Pride\PrideInternalInputseries\<guid>\` | Per-job input workspace: contains `pride-launch.log`, `DICOM_<id>\`, and `<app>-work\`. |
@@ -32,6 +32,7 @@ Philips PRIDE scanner hosts are offline Windows systems with a fixed folder cont
 | **Brainchop** (`brainchop`) | `inlineBrainchopPride` | 6 GiB | None (pure WASM + static Node launcher + static `dcm2niix.exe`; zero `.dll`/`.node` files) | 1–5 min |
 | **TotalSegmentator MRI** (`totalsegmentator`) | `inlineTotalSegmentatorPride` | 8 GiB | App-local pinned VC++ 14.44.35211.0 DLLs bundled in `inlineTotalSegmentatorPride\` and `totalsegmentator\app\node_modules\onnxruntime-node\bin\napi-v6\win32\x64\` | 1–4 min (`fast`) / 4–10 min (`full`) |
 | **Degibbs** (`degibbs`) | `inlineDegibbsPride` | 4 GiB | None (pure WASM + static Node launcher + static `dcm2niix.exe`; zero `.dll`/`.node` files) | < 1 min |
+| **DWI Denoise** (`dwidenoise`) | `inlineDwiDenoisePride` | 4 GiB | None (pure WASM Patch2Self + static Node launcher + static `dcm2niix.exe`; zero `.dll`/`.node` files) | 1–4 min |
 | **Brain Extraction** (`brain-extraction`) | `inlineBrainExtractionPride` | 6 GiB | App-local pinned VC++ 14.44.35211.0 DLLs bundled in `inlineBrainExtractionPride\` and `brain-extraction\app\node_modules\onnxruntime-node\bin\napi-v6\win32\x64\` | < 1 min (`bet` / `synthstrip`) |
 | **MuscleMap** (`musclemap`) | `inlineMuscleMapPride` | 8 GiB | App-local pinned VC++ 14.44.35211.0 DLLs bundled in `inlineMuscleMapPride\` and `musclemap\app\node_modules\onnxruntime-node\bin\napi-v6\win32\x64\` | 1–5 min (CPU) |
 | **Tumour Report** (`tumour-report`) | `inlineTumourReportPride` | 6 GiB | App-local pinned VC++ 14.44.35211.0 DLLs bundled in `inlineTumourReportPride\` and `tumour-report\app\node_modules\onnxruntime-node\bin\napi-v6\win32\x64\` | 2–6 min (CPU) |
@@ -105,7 +106,10 @@ Select the required input series in the PRIDE browser and launch the correspondi
   ```text
   G:\Pride\PrideInternalInputseries\<guid>\probe-work\dicom-probe.json
   ```
-- **Sharing Phase 0 results safely:** By default, `dicom-probe.json` remaps all `SeriesInstanceUID` and `FrameOfReferenceUID` values to `series_01` / `for_01` and omits `SeriesDescription` and `ProtocolName` free text so it contains no PHI and can be shared for protocol verification (e.g., checking Classic vs Enhanced MR, MAPSS `TSL`/`TE` tags, and per-echo Philips `2005,100E` scaling).
+- **Sharing Phase 0 results safely & running the commissioning analyzer:** By default, `dicom-probe.json` remaps all `SeriesInstanceUID` and `FrameOfReferenceUID` values to `series_01` / `for_01` and omits `SeriesDescription` and `ProtocolName` free text so it contains no PHI and can be shared for protocol verification. Feed any saved `dicom-probe.json` (or a live `DICOM_<id>` directory) directly into the offline commissioning analyzer to get an automated per-app readiness matrix, `qiba-msk` timing/registration recommendations, and multi-contrast/4D DWI diagnostics:
+  ```powershell
+  & G:\Pride\inlineNeurodeskProbe\pride-runner.exe commission dicom-probe.json --output commissioning-report.json
+  ```
 
 ### `Inline SynthSeg Pride` (`SynthSeg.xml`)
 - **Select:** **Exactly 1** Classic MR or single-stack 3D Enhanced MR T1-weighted series. Multi-series and multi-stack/multi-dynamic Enhanced MR selections are rejected with an explicit error before processing.
@@ -165,13 +169,19 @@ Select the required input series in the PRIDE browser and launch the correspondi
   - `S03_IM_0001.dcm` — `Tumour Report - QC Summary` (512×512 burned-in derived-pixels-only radiological 3-view segmentation QC report with per-label physical volumes in mL; zero source MR pixels, patient-linked DICOM header)
 
 ### `Inline BISON Pride` (`BISON.xml`)
-- **Select:** **Exactly 1** Classic MR or single-stack 3D Enhanced MR ~1 mm T1-weighted brain series.
-- **Outputs (all 3 published in one job):**
-  - `S01_IM_0001.dcm` .. — `BISON Tissue Labels` (unsigned 16-bit 8-class brain tissue segmentation on the native T1w grid)
+- **Select:** **1 or 2** Classic MR or single-stack 3D Enhanced MR brain series from the same session:
+  1. One ~1 mm T1-weighted brain series (required; runs 8-class tissue segmentation on its own).
+  2. Optionally, one T2-FLAIR series (`flair`/`dark_fluid` in `SeriesDescription`/`ProtocolName`, excluding T1-FLAIR; enables 9-class BISON-WMH white matter hyperintensity segmentation).
+- **Outputs (all 3 published in one job on the native T1w grid):**
+  - `S01_IM_0001.dcm` .. — `BISON Tissue Labels` (unsigned 16-bit 8-class T1w or 9-class T1w+FLAIR WMH segmentation)
   - `S02_IM_0001.dcm` .. — `BISON Brain Mask` (unsigned 16-bit binary brain mask)
   - `S03_IM_0001.dcm` — `BISON QC Summary` (512×512 burned-in derived-pixels-only radiological 3-view segmentation QC report with per-class physical volumes in mL; zero source MR pixels, patient-linked DICOM header)
 
-> **Enhanced MR Support Note (`[webapp]` apps):** All 11 declarative `[webapp]` packages (`synthseg`, `synthsr`, `flames`, `n4`, `brainchop`, `totalsegmentator`, `degibbs`, `brain-extraction`, `musclemap`, `tumour-report`, `bison`) accept both Classic MR (`1.2.840.10008.5.1.4.1.1.4`) and single-stack 3D Enhanced MR (`1.2.840.10008.5.1.4.1.1.4.1`) inputs, emitting clean Classic MR derived outputs with `SourceImageSequence` carrying 1-based `ReferencedFrameNumber (0008,1160)`. Multi-stack, multi-dynamic, and multi-echo Enhanced MR series are rejected fail-closed before processing.
+### `Inline DWI Denoise Pride` (`DWIDenoise.xml`)
+- **Select:** **Exactly 1** multi-volume 4D diffusion MRI Classic MR or Enhanced MR series containing at least 2 diffusion-weighted volumes (`dcm2niix` must emit a `.bval` sidecar matching the 4D NIfTI volume count).
+- **Output:** `S01_IM_0001.dcm` .. — derived 4D Classic MR diffusion series (`DWI Patch2Self Denoised`, BSD-3-Clause DIPY Patch2Self v1 OLS port, Fadnavis et al. 2020) preserving per-volume `DiffusionBValue`, `DiffusionDirectionality`, `DiffusionGradientOrientation`, and `TemporalPositionIdentifier` tags with series-wide consistent linear rescaling and display windowing.
+
+> **Enhanced MR Support Note (`[webapp]` apps):** All 12 declarative `[webapp]` packages (`synthseg`, `synthsr`, `flames`, `n4`, `brainchop`, `totalsegmentator`, `degibbs`, `dwidenoise`, `brain-extraction`, `musclemap`, `tumour-report`, `bison`) accept both Classic MR (`1.2.840.10008.5.1.4.1.1.4`) and Enhanced MR (`1.2.840.10008.5.1.4.1.1.4.1`) inputs, emitting clean Classic MR derived outputs with `SourceImageSequence` carrying 1-based `ReferencedFrameNumber (0008,1160)`. Single-volume 3D apps reject multi-stack, multi-dynamic, and multi-echo Enhanced MR series fail-closed before processing.
 
 ### `Inline QSMxT Pride` (`QSMxT.xml`)
 - **Select:** 1 to 8 Classic MR multi-echo GRE series containing **magnitude and phase** images (the provenance gate requires Classic MR magnitude + phase candidates).
@@ -179,13 +189,13 @@ Select the required input series in the PRIDE browser and launch the correspondi
 - **Output:** `S01_IM_0001.dcm` .. — derived Classic MR quantitative susceptibility map (`QSM susceptibility map`) with unsigned 16-bit pixels (`PixelPaddingValue = 0`), public `RescaleSlope`/`RescaleIntercept`, `RealWorldValueMappingSequence` with UCUM `10*-6` (ppm), and consistent Philips private scaling.
 
 ### `Inline QIBA MSK Pride` (`QIBA_MSK.xml`)
-- **Select:** 2 to 3 Classic MR series (`allow_enhanced_mr = false`) from the same study:
+- **Select:** 2 to 3 Classic MR or multi-frame Enhanced MR series (`allow_enhanced_mr = true`) from the same study:
   1. One DESS / qDESS series (`dess` or `qdess` in `SeriesDescription`/`ProtocolName`, 1 or 2 echoes).
   2. One MAPSS T1rho series (`t1rho`/`t1_rho`, >= 3 spin-lock times; configured via `timing_source` in `app.toml`).
   3. Optionally, one MAPSS T2 series (`t2`, >= 3 echo/prep times; configured via `timing_source` in `app.toml`).
 - **Options (`app.toml` / PRIDE `<CommandArguments>`):**
   - `seg_model=goyal_sagittal`
-  - `registration=for-identity` (requires matching `FrameOfReferenceUID` between DESS and MAPSS)
+  - `registration=for-identity` (default; requires matching `FrameOfReferenceUID` between DESS and MAPSS) or `registration=rigid` (bounded 6-DOF coarse-to-fine NCC registration supporting inter-scan motion and differing `FrameOfReferenceUID`s with fail-closed minimum-NCC gating)
   - `laterality=auto` (default; validates consistency across all selected series using both `ImageLaterality (0020,0062)` and `Laterality (0020,0060)` plus unambiguous description hints, rejecting bilateral `B`, unpaired `U`, or contradictory left/right knees; override with `laterality=left` or `laterality=right` to assert an explicit side)
 - **Outputs (all projected onto the MAPSS grid at fixed series indices):**
   - `S01_IM_*.dcm`: `QIBA MSK Cartilage Labels` (DOSMA 4-class knee cartilage labels via pure-Rust `tract-onnx`: `1=Patellar Cartilage`, `2=Femoral Cartilage`, `3=Medial Tibial Cartilage`, `4=Lateral Tibial Cartilage`)
@@ -251,10 +261,10 @@ To reclaim disk space from aged completed workspaces on `G:` without touching ac
 - **`refusing to proceed because work directory ... already exists` or `output directory ... is not empty`**
   - `pride-runner` intentionally refuses to reuse a job GUID workspace so results from different runs can never mix. Launch a fresh PRIDE job (which assigns a new GUID).
 - **`Enhanced MR '...' contains multiple StackID / TemporalPositionIndex` or `requires Classic MR Image Storage`**
-  - Multi-stack, multi-dynamic, or multi-echo Enhanced MR series cannot be mapped unambiguously to a single 3D anatomical volume; export a single-stack 3D Enhanced MR or Classic MR series. For `qsmxt` and `qiba-msk` (which require Classic MR `allow_enhanced_mr = false`), switch PRIDE export settings to Classic MR or inspect with `apps/probe`.
+  - Multi-stack, multi-dynamic, or multi-echo Enhanced MR series cannot be mapped unambiguously to a single 3D anatomical volume; export a single-stack 3D Enhanced MR or Classic MR series. For `qsmxt` (which requires Classic MR `allow_enhanced_mr = false`), switch PRIDE export settings to Classic MR or inspect with `apps/probe`.
 - **`series lacks at least 3 distinct finite non-negative preparation times` (`qiba-msk`)**
-  - `pride-runner` never silently substitutes default spin-lock (`TSL`) or `TE` values. Run `apps/probe` on that exam and check `timing_scaling_groups` in `dicom-probe.json` to see which DICOM tag stores preparation timing on your Philips release.
+  - `pride-runner` never silently substitutes default spin-lock (`TSL`) or `TE` values. Run `apps/probe` and `pride-runner commission dicom-probe.json` on that exam to see which DICOM tag stores preparation timing on your Philips release.
 - **`FrameOfReferenceUID mismatch between DESS ... and MAPSS ...; cannot use for-identity alignment` (`qiba-msk`)**
-  - The patient moved or was repositioned between DESS and MAPSS acquisitions. Phase 2 requires a shared `FrameOfReferenceUID` (`registration=for-identity`); re-acquire aligned series or wait for Phase 2b rigid registration support.
+  - The patient moved or was repositioned between DESS and MAPSS acquisitions. Re-run with `registration=rigid` in PRIDE command arguments (bounded 6-DOF NCC registration) and inspect the `S04` QC report + `qiba-msk-metrics.json` (`rigid_registration.ncc_after`) to confirm alignment quality.
 - **Derived series does not appear in the Philips database even though `pride-launch.log` succeeded**
   - Inspect the retained files in `<app>-work\derived-dicom\` alongside the Philips PRIDE framework's own import logs. `pride-runner` guarantees completed, size-verified files were copied into `PrideInternalOutputseries\<guid>`, but database import rules depend on the host PRIDE configuration.

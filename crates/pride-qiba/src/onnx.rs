@@ -1032,7 +1032,10 @@ mod tests {
                 trigger_time_ms: None,
                 inversion_time_ms: None,
                 temporal_position: None,
+                acquisition_number: None,
                 in_stack_position_number: None,
+                diffusion_b_value: None,
+                diffusion_gradient_orientation: None,
                 intensity_scaling: PhilipsIntensityScaling {
                     rescale_slope: 1.0,
                     rescale_intercept: 0.0,
@@ -1190,6 +1193,7 @@ mod tests {
             geometry,
             echo_count: 2,
             reference_slice_paths: Vec::new(),
+            reference_frame_indices: Vec::new(),
         };
 
         let seg = segment_dess_onnx(&dess, &model_bytes).unwrap();

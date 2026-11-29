@@ -5,13 +5,14 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 use crate::catalog::{DicomCatalog, MrStorageKind};
+use crate::pixels::estimate_series_contrast_count;
 use crate::Result;
 
 /// Observed combination of acquisition timing attributes and Philips/public intensity scaling.
-#[derive(Debug, Clone, PartialEq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct TimingScalingGroup {
     /// `EchoTime` / `EffectiveEchoTime` (ms).
     pub echo_time_ms: Option<f64>,
@@ -32,17 +33,17 @@ pub struct TimingScalingGroup {
 }
 
 /// De-identified per-series metadata summary for offline scanner protocol discovery.
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SeriesProbeSummary {
     /// Deterministic de-identified alias (`series_01`, `series_02`, ...).
     pub series_alias: String,
     /// `SeriesNumber`.
     pub series_number: Option<i64>,
     /// Optional `SeriesDescription` (omitted unless explicitly requested with `--include-free-text`).
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub series_description: Option<String>,
     /// Optional `ProtocolName` (omitted unless explicitly requested with `--include-free-text`).
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub protocol_name: Option<String>,
     /// Storage representations observed in this series.
     pub storage_kinds: Vec<MrStorageKind>,
@@ -50,8 +51,40 @@ pub struct SeriesProbeSummary {
     pub frame_count: usize,
     /// Deterministic de-identified `FrameOfReferenceUID` aliases (`for_01`, ...).
     pub frame_of_reference_aliases: Vec<String>,
+    /// Number of frames in this series missing `FrameOfReferenceUID` (`None` in legacy probe JSONs
+    /// that predate per-frame completeness counters).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub missing_for_frame_count: Option<usize>,
+    /// Number of frames in this series missing `ImagePositionPatient` (`None` in legacy probe JSONs
+    /// that predate per-frame completeness counters).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub missing_position_frame_count: Option<usize>,
     /// Distinct `(rows, columns)` dimensions observed.
     pub matrix_sizes: Vec<(usize, usize)>,
+    /// Representative `[row_spacing_mm, col_spacing_mm]` when present.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pixel_spacing_mm: Option<[f64; 2]>,
+    /// Representative `SliceThickness` (mm) when present.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub slice_thickness_mm: Option<f64>,
+    /// Whether the slice orientation is oblique relative to cardinal patient axes.
+    #[serde(default)]
+    pub is_oblique: bool,
+    /// Estimated number of distinct contrasts/volumes sharing each slice position (`0` if geometry missing).
+    #[serde(default)]
+    pub estimated_contrast_count: usize,
+    /// Distinct `EchoNumbers` count observed across frames.
+    #[serde(default)]
+    pub distinct_echo_count: usize,
+    /// Sorted distinct finite diffusion b-values (`s/mm^2`) observed across frames.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub diffusion_b_values: Vec<f64>,
+    /// Whether any frame carries non-zero diffusion gradient orientation vectors.
+    #[serde(default)]
+    pub has_diffusion_gradients: bool,
+    /// Estimated number of diffusion-weighted (`b >= 50 s/mm^2`) volumes per slice position.
+    #[serde(default)]
+    pub dwi_weighted_volume_count: usize,
     /// Distinct timing/scaling tuples observed (preserving per-echo/per-TSL scale associations).
     pub timing_scaling_groups: Vec<TimingScalingGroup>,
     /// Whether Philips private `ScaleSlope` was present on at least one frame.
@@ -61,7 +94,7 @@ pub struct SeriesProbeSummary {
 }
 
 /// Complete Phase 0 scanner export probe report.
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ProbeReport {
     /// Number of valid non-MR DICOM files intentionally skipped (`DICOMDIR`, spectroscopy, etc.).
     pub skipped_non_mr_files: usize,
@@ -152,6 +185,8 @@ pub fn build_probe_report(catalog: &DicomCatalog, include_free_text: bool) -> Pr
             }
 
             let mut frame_of_reference_aliases = BTreeSet::new();
+            let mut missing_for_frame_count = 0usize;
+            let mut missing_position_frame_count = 0usize;
             for frame in frames {
                 if let Some(ref for_uid) = frame.frame_of_reference_uid {
                     let alias = for_aliases
@@ -163,6 +198,11 @@ pub fn build_probe_report(catalog: &DicomCatalog, include_free_text: bool) -> Pr
                         })
                         .clone();
                     frame_of_reference_aliases.insert(alias);
+                } else {
+                    missing_for_frame_count += 1;
+                }
+                if frame.position_lps.is_none() {
+                    missing_position_frame_count += 1;
                 }
             }
 
@@ -208,6 +248,45 @@ pub fn build_probe_report(catalog: &DicomCatalog, include_free_text: bool) -> Pr
             let has_philips_scale_slope = frames
                 .iter()
                 .any(|f| f.intensity_scaling.scale_slope.is_some());
+            let pixel_spacing_mm = first.and_then(|f| f.pixel_spacing_mm);
+            let slice_thickness_mm = first.and_then(|f| f.slice_thickness_mm);
+            let is_oblique = first.and_then(|f| f.orientation_lps).is_some_and(|iop| {
+                iop.iter().any(|&c| {
+                    let a = c.abs();
+                    a > 1e-3 && (1.0 - a).abs() > 1e-3
+                })
+            });
+            let estimated_contrast_count = estimate_series_contrast_count(frames);
+            let distinct_echo_count = frames
+                .iter()
+                .filter_map(|f| f.echo_number)
+                .collect::<BTreeSet<_>>()
+                .len();
+            let diffusion_b_values: Vec<f64> = frames
+                .iter()
+                .filter_map(|f| f.diffusion_b_value.filter(|v| v.is_finite() && *v >= 0.0))
+                .map(OrderedF64::new)
+                .collect::<BTreeSet<_>>()
+                .into_iter()
+                .map(OrderedF64::value)
+                .collect();
+            let has_diffusion_gradients = frames.iter().any(|f| {
+                f.diffusion_gradient_orientation
+                    .is_some_and(|g| (g[0] * g[0] + g[1] * g[1] + g[2] * g[2]).sqrt() > 1e-4)
+            });
+            let dwi_weighted_frames: Vec<_> = frames
+                .iter()
+                .filter(|f| {
+                    f.diffusion_b_value
+                        .is_some_and(|b| b.is_finite() && b >= 50.0)
+                })
+                .cloned()
+                .collect();
+            let dwi_weighted_volume_count = if dwi_weighted_frames.is_empty() {
+                0
+            } else {
+                estimate_series_contrast_count(&dwi_weighted_frames)
+            };
 
             SeriesProbeSummary {
                 series_alias,
@@ -221,7 +300,17 @@ pub fn build_probe_report(catalog: &DicomCatalog, include_free_text: bool) -> Pr
                 storage_kinds,
                 frame_count: frames.len(),
                 frame_of_reference_aliases: frame_of_reference_aliases.into_iter().collect(),
+                missing_for_frame_count: Some(missing_for_frame_count),
+                missing_position_frame_count: Some(missing_position_frame_count),
                 matrix_sizes,
+                pixel_spacing_mm,
+                slice_thickness_mm,
+                is_oblique,
+                estimated_contrast_count,
+                distinct_echo_count,
+                diffusion_b_values,
+                has_diffusion_gradients,
+                dwi_weighted_volume_count,
                 timing_scaling_groups: groups.into_values().collect(),
                 has_philips_scale_slope,
                 distinct_scaling_count: scaling_keys.len(),

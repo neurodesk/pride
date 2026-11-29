@@ -30,14 +30,17 @@ use pride_core::roles::{assign_input_roles, SeriesRoleCandidate};
 use pride_dicom::catalog::DicomCatalog;
 use pride_dicom::grid::NiftiVolume;
 use pride_dicom::pixels::{
-    assemble_dess_rss_volume, assemble_multi_contrast_volume, estimate_series_contrast_count,
-    SingleVolume, StackGeometry,
+    assemble_dess_rss_volume_opts, assemble_multi_contrast_volume_opts,
+    estimate_series_contrast_count, SingleVolume, StackGeometry,
 };
 use pride_dicom::writer::{
-    validate_derived_classic_mr_files, write_burned_in_classic_report,
-    write_cell_exact_classic_series, DerivedOutputMode,
+    validate_derived_classic_mr_files, write_burned_in_classic_report_from_frame,
+    write_cell_exact_classic_series_from_frames, DerivedOutputMode,
 };
-use pride_qiba::align::{project_labels_for_identity, AlignmentMode};
+use pride_qiba::align::{
+    estimate_rigid_dess_to_mapss, project_labels_with_transform, AlignmentMode,
+    RigidRegistrationConfig,
+};
 use pride_qiba::compartments::{compute_compartment_stats, KneeLaterality, LabelSchema};
 use pride_qiba::fit::{fit_relaxation_volume, RelaxationFitConfig};
 use pride_qiba::onnx::segment_dess_onnx;
@@ -458,8 +461,9 @@ pub fn run_with_segmenter(
         .get("registration")
         .map(String::as_str)
         .unwrap_or("for-identity");
-    let _alignment_mode =
+    let alignment_mode =
         AlignmentMode::parse(registration_raw).context("parsing QIBA MSK registration option")?;
+    let allow_enhanced_mr = ctx.manifest.inputs.allow_enhanced_mr;
     let laterality_opt = ctx
         .resolved_options
         .get("laterality")
@@ -503,22 +507,25 @@ pub fn run_with_segmenter(
         )
     })?;
 
-    // 2. Decode DESS (1- or 2-echo RSS) and MAPSS T1rho (and optional T2) in Philips FP space.
+    // 2. Decode DESS (1- or 2-echo RSS) and MAPSS T1rho (and optional T2) in Philips FP space
+    //    (supporting both Classic MR and Enhanced MR when manifest.inputs.allow_enhanced_mr = true).
     let dess_frames =
         ctx.catalog.series.get(dess_uid).ok_or_else(|| {
             anyhow::anyhow!("assigned DESS series '{dess_uid}' missing from catalog")
         })?;
-    let dess_vol = assemble_dess_rss_volume(dess_frames)
+    let dess_vol = assemble_dess_rss_volume_opts(dess_frames, allow_enhanced_mr)
         .with_context(|| format!("decoding DESS series '{dess_uid}'"))?;
 
     let t1rho_frames = ctx.catalog.series.get(t1rho_uid).ok_or_else(|| {
         anyhow::anyhow!("assigned MAPSS T1rho series '{t1rho_uid}' missing from catalog")
     })?;
-    let t1rho_mc =
-        assemble_multi_contrast_volume(t1rho_frames, t1rho_timing, t1rho_role.min_contrasts)
-            .with_context(|| {
-                format!("decoding MAPSS T1rho series '{t1rho_uid}' using {t1rho_timing:?}")
-            })?;
+    let t1rho_mc = assemble_multi_contrast_volume_opts(
+        t1rho_frames,
+        t1rho_timing,
+        t1rho_role.min_contrasts,
+        allow_enhanced_mr,
+    )
+    .with_context(|| format!("decoding MAPSS T1rho series '{t1rho_uid}' using {t1rho_timing:?}"))?;
 
     let t2_mc = if let Some(uid) = t2_uid {
         let t2_role = find_role_spec(&ctx.manifest.inputs.roles, ROLE_MAPSS_T2)?;
@@ -530,8 +537,13 @@ pub fn run_with_segmenter(
         let t2_frames = ctx.catalog.series.get(uid).ok_or_else(|| {
             anyhow::anyhow!("assigned MAPSS T2 series '{uid}' missing from catalog")
         })?;
-        let mc = assemble_multi_contrast_volume(t2_frames, t2_timing, t2_role.min_contrasts)
-            .with_context(|| format!("decoding MAPSS T2 series '{uid}' using {t2_timing:?}"))?;
+        let mc = assemble_multi_contrast_volume_opts(
+            t2_frames,
+            t2_timing,
+            t2_role.min_contrasts,
+            allow_enhanced_mr,
+        )
+        .with_context(|| format!("decoding MAPSS T2 series '{uid}' using {t2_timing:?}"))?;
         Some(mc)
     } else {
         None
@@ -549,10 +561,31 @@ pub fn run_with_segmenter(
         );
     }
 
-    // 4. Project DESS cartilage labels onto MAPSS T1rho (and MAPSS T2 when present).
-    let t1rho_proj =
-        project_labels_for_identity(&dess_labels, &dess_vol.geometry, &t1rho_mc.geometry)
-            .context("projecting DESS labels onto MAPSS T1rho grid")?;
+    // 4. Align & project DESS cartilage labels onto MAPSS T1rho (and MAPSS T2 when present).
+    let rigid_reg_cfg = RigidRegistrationConfig::default();
+    let t1rho_rigid = match alignment_mode {
+        AlignmentMode::ForIdentity => None,
+        AlignmentMode::Rigid => {
+            let first_contrast = t1rho_mc.volumes.first().ok_or_else(|| {
+                anyhow::anyhow!("MAPSS T1rho stack contains no decoded contrast volumes")
+            })?;
+            let reg = estimate_rigid_dess_to_mapss(
+                &dess_vol,
+                first_contrast,
+                &t1rho_mc.geometry,
+                &rigid_reg_cfg,
+            )
+            .context("estimating rigid 6-DOF DESS-to-MAPSS T1rho registration")?;
+            Some(reg)
+        }
+    };
+    let t1rho_proj = project_labels_with_transform(
+        &dess_labels,
+        &dess_vol.geometry,
+        &t1rho_mc.geometry,
+        t1rho_rigid.as_ref().map(|r| &r.transform),
+    )
+    .context("projecting DESS labels onto MAPSS T1rho grid")?;
 
     // 5. Variable-projection mono-exponential fitting for T1rho and optional T2.
     let t1rho_cfg = RelaxationFitConfig::t1rho_default();
@@ -589,9 +622,32 @@ pub fn run_with_segmenter(
     .context("computing T1rho compartment statistics")?;
 
     let t2_results = if let Some(ref mc_t2) = t2_mc {
-        let t2_proj =
-            project_labels_for_identity(&dess_labels, &dess_vol.geometry, &mc_t2.geometry)
-                .context("projecting DESS labels onto MAPSS T2 grid")?;
+        let t2_rigid_owned = match alignment_mode {
+            AlignmentMode::ForIdentity => None,
+            AlignmentMode::Rigid => {
+                // Always register DESS independently to MAPSS T2 even if T1rho and T2 share a
+                // FrameOfReferenceUID, because patient motion can occur between the two scans.
+                let first_t2 = mc_t2.volumes.first().ok_or_else(|| {
+                    anyhow::anyhow!("MAPSS T2 stack contains no decoded contrast volumes")
+                })?;
+                Some(
+                    estimate_rigid_dess_to_mapss(
+                        &dess_vol,
+                        first_t2,
+                        &mc_t2.geometry,
+                        &rigid_reg_cfg,
+                    )
+                    .context("estimating rigid 6-DOF DESS-to-MAPSS T2 registration")?,
+                )
+            }
+        };
+        let t2_proj = project_labels_with_transform(
+            &dess_labels,
+            &dess_vol.geometry,
+            &mc_t2.geometry,
+            t2_rigid_owned.as_ref().map(|r| &r.transform),
+        )
+        .context("projecting DESS labels onto MAPSS T2 grid")?;
         let t2_cfg = RelaxationFitConfig::t2_default();
         let t2_fit =
             fit_relaxation_volume(&mc_t2.times_ms, &mc_t2.volumes, &t2_proj.labels, &t2_cfg)
@@ -618,7 +674,7 @@ pub fn run_with_segmenter(
             &label_schema,
         )
         .context("computing T2 compartment statistics")?;
-        Some((mc_t2, t2_cfg, t2_fit, t2_stats))
+        Some((mc_t2, t2_cfg, t2_fit, t2_stats, t2_rigid_owned))
     } else {
         None
     };
@@ -633,9 +689,15 @@ pub fn run_with_segmenter(
         t1rho_times_ms: t1rho_mc.times_ms.clone(),
         t1rho_fit_config: t1rho_cfg,
         t1rho_compartments,
-        t2_times_ms: t2_results.as_ref().map(|(mc, _, _, _)| mc.times_ms.clone()),
-        t2_fit_config: t2_results.as_ref().map(|(_, cfg, _, _)| *cfg),
-        t2_compartments: t2_results.as_ref().map(|(_, _, _, stats)| stats.clone()),
+        t2_times_ms: t2_results
+            .as_ref()
+            .map(|(mc, _, _, _, _)| mc.times_ms.clone()),
+        t2_fit_config: t2_results.as_ref().map(|(_, cfg, _, _, _)| *cfg),
+        t2_compartments: t2_results.as_ref().map(|(_, _, _, stats, _)| stats.clone()),
+        rigid_registration: t1rho_rigid.clone(),
+        t2_rigid_registration: t2_results
+            .as_ref()
+            .and_then(|(_, _, _, _, reg)| reg.clone()),
     };
     let metrics_path = ctx.workspace.work_dir.join("qiba-msk-metrics.json");
     let metrics_json = serde_json::to_string_pretty(&metrics_report)?;
@@ -661,21 +723,39 @@ pub fn run_with_segmenter(
     let t2_spec = find_output_spec(&ctx.manifest.outputs, OUTPUT_T2_MAP);
     let qc_spec = find_output_spec(&ctx.manifest.outputs, OUTPUT_QC_REPORT);
 
+    let reg_note = t1rho_rigid
+        .as_ref()
+        .map(|r| {
+            format!(
+                " [rigid T=({:.1},{:.1},{:.1})mm R=({:.1},{:.1},{:.1})deg NCC={:.3}]",
+                r.transform.translation_mm[0],
+                r.transform.translation_mm[1],
+                r.transform.translation_mm[2],
+                r.transform.rotation_deg[0],
+                r.transform.rotation_deg[1],
+                r.transform.rotation_deg[2],
+                r.ncc_after
+            )
+        })
+        .unwrap_or_default();
+
+    let t1rho_ref_frames = t1rho_mc.earliest_contrast_frames();
     let labels_f32 = t1rho_proj.labels.mapv(f32::from);
     let labels_mode = DerivedOutputMode::LabelMap {
         series_description: labels_spec
             .map(|s| s.series_description.clone())
             .unwrap_or_else(|| "QIBA MSK Cartilage Labels".to_string()),
         image_type: LABELS_IMAGE_TYPE.to_string(),
-        derivation_description: LABELS_DERIVATION.to_string(),
+        derivation_description: format!("{LABELS_DERIVATION}{reg_note}"),
         emit_voxel_count_comment: false,
     };
-    write_cell_exact_classic_series(
+    write_cell_exact_classic_series_from_frames(
         &labels_f32,
-        &t1rho_mc.earliest_contrast_slice_paths,
+        &t1rho_ref_frames,
         &ctx.workspace.derived_dir,
         SERIES_IDX_LABELS,
         &labels_mode,
+        allow_enhanced_mr,
     )
     .context("writing S01 cartilage label DICOM series")?;
 
@@ -685,7 +765,7 @@ pub fn run_with_segmenter(
             .map(|s| s.series_description.clone())
             .unwrap_or_else(|| "MAPSS T1rho (ms)".to_string()),
         image_type: T1RHO_IMAGE_TYPE.to_string(),
-        derivation_description: T1RHO_DERIVATION.to_string(),
+        derivation_description: format!("{T1RHO_DERIVATION}{reg_note}"),
         rescale_type: "MS".to_string(),
         lut_label: "T1RHO_MS".to_string(),
         lut_explanation: "Cartilage T1rho relaxation time in milliseconds".to_string(),
@@ -696,23 +776,39 @@ pub fn run_with_segmenter(
         fixed_rescale: Some((t1rho_slope, 0.0)),
         window: Some(("50".to_string(), "100".to_string())),
     };
-    write_cell_exact_classic_series(
+    write_cell_exact_classic_series_from_frames(
         &t1rho_fit.t_map_ms,
-        &t1rho_mc.earliest_contrast_slice_paths,
+        &t1rho_ref_frames,
         &ctx.workspace.derived_dir,
         SERIES_IDX_T1RHO,
         &t1rho_mode,
+        allow_enhanced_mr,
     )
     .context("writing S02 MAPSS T1rho DICOM series")?;
 
-    if let Some((mc_t2, _, ref t2_fit, _)) = t2_results {
+    if let Some((mc_t2, _, ref t2_fit, _, ref t2_rigid)) = t2_results {
+        let t2_reg_note = t2_rigid
+            .as_ref()
+            .map(|r| {
+                format!(
+                    " [rigid T=({:.1},{:.1},{:.1})mm R=({:.1},{:.1},{:.1})deg NCC={:.3}]",
+                    r.transform.translation_mm[0],
+                    r.transform.translation_mm[1],
+                    r.transform.translation_mm[2],
+                    r.transform.rotation_deg[0],
+                    r.transform.rotation_deg[1],
+                    r.transform.rotation_deg[2],
+                    r.ncc_after
+                )
+            })
+            .unwrap_or_default();
         let t2_slope = parse_output_fixed_slope(t2_spec)?;
         let t2_mode = DerivedOutputMode::QuantitativeMap {
             series_description: t2_spec
                 .map(|s| s.series_description.clone())
                 .unwrap_or_else(|| "MAPSS T2 (ms)".to_string()),
             image_type: T2_IMAGE_TYPE.to_string(),
-            derivation_description: T2_DERIVATION.to_string(),
+            derivation_description: format!("{T2_DERIVATION}{t2_reg_note}"),
             rescale_type: "MS".to_string(),
             lut_label: "T2_MS".to_string(),
             lut_explanation: "Cartilage T2 relaxation time in milliseconds".to_string(),
@@ -723,12 +819,14 @@ pub fn run_with_segmenter(
             fixed_rescale: Some((t2_slope, 0.0)),
             window: Some(("40".to_string(), "80".to_string())),
         };
-        write_cell_exact_classic_series(
+        let t2_ref_frames = mc_t2.earliest_contrast_frames();
+        write_cell_exact_classic_series_from_frames(
             &t2_fit.t_map_ms,
-            &mc_t2.earliest_contrast_slice_paths,
+            &t2_ref_frames,
             &ctx.workspace.derived_dir,
             SERIES_IDX_T2,
             &t2_mode,
+            allow_enhanced_mr,
         )
         .context("writing S03 MAPSS T2 DICOM series")?;
     }
@@ -738,16 +836,20 @@ pub fn run_with_segmenter(
             .map(|s| s.series_description.clone())
             .unwrap_or_else(|| "QIBA MSK QC Report".to_string()),
         image_type: QC_IMAGE_TYPE.to_string(),
-        derivation_description: QC_DERIVATION.to_string(),
+        derivation_description: format!("{QC_DERIVATION}{reg_note}"),
     };
-    write_burned_in_classic_report(
+    let (qc_ref_path, qc_ref_frame) = t1rho_ref_frames
+        .first()
+        .ok_or_else(|| anyhow::anyhow!("MAPSS T1rho series has no reference frames"))?;
+    write_burned_in_classic_report_from_frame(
         &qc_pixels,
         REPORT_HEIGHT,
         REPORT_WIDTH,
-        &t1rho_mc.earliest_contrast_slice_paths[0],
+        (qc_ref_path.as_path(), *qc_ref_frame),
         &ctx.workspace.derived_dir,
         SERIES_IDX_QC_REPORT,
         &qc_mode,
+        allow_enhanced_mr,
     )
     .context("writing S04 QIBA MSK burned-in QC report DICOM")?;
 
@@ -780,6 +882,50 @@ pub fn run_with_segmenter(
         "registration".to_string(),
         serde_json::json!(registration_raw),
     );
+    if let Some(ref reg) = t1rho_rigid {
+        metrics.insert(
+            "rigid_ncc_before".to_string(),
+            serde_json::json!(reg.ncc_before),
+        );
+        metrics.insert(
+            "rigid_ncc_after".to_string(),
+            serde_json::json!(reg.ncc_after),
+        );
+        metrics.insert(
+            "rigid_overlap_fraction".to_string(),
+            serde_json::json!(reg.overlap_fraction),
+        );
+        metrics.insert(
+            "rigid_translation_mm".to_string(),
+            serde_json::json!(reg.transform.translation_mm),
+        );
+        metrics.insert(
+            "rigid_rotation_deg".to_string(),
+            serde_json::json!(reg.transform.rotation_deg),
+        );
+    }
+    if let Some((_, _, _, _, Some(ref reg))) = t2_results {
+        metrics.insert(
+            "t2_rigid_ncc_before".to_string(),
+            serde_json::json!(reg.ncc_before),
+        );
+        metrics.insert(
+            "t2_rigid_ncc_after".to_string(),
+            serde_json::json!(reg.ncc_after),
+        );
+        metrics.insert(
+            "t2_rigid_overlap_fraction".to_string(),
+            serde_json::json!(reg.overlap_fraction),
+        );
+        metrics.insert(
+            "t2_rigid_translation_mm".to_string(),
+            serde_json::json!(reg.transform.translation_mm),
+        );
+        metrics.insert(
+            "t2_rigid_rotation_deg".to_string(),
+            serde_json::json!(reg.transform.rotation_deg),
+        );
+    }
     metrics.insert(
         "t1rho_roi_voxels".to_string(),
         serde_json::json!(t1rho_fit.roi_voxels),
@@ -788,7 +934,7 @@ pub fn run_with_segmenter(
         "t1rho_valid_fit_voxels".to_string(),
         serde_json::json!(t1rho_fit.valid_fit_voxels),
     );
-    if let Some((_, _, ref t2_fit, _)) = t2_results {
+    if let Some((_, _, ref t2_fit, _, _)) = t2_results {
         metrics.insert(
             "t2_roi_voxels".to_string(),
             serde_json::json!(t2_fit.roi_voxels),
@@ -1428,7 +1574,7 @@ mod tests {
         fs::create_dir_all(&exp).unwrap();
         build_synthetic_qiba_fixture(&exp, false, "2.25.4444", "2.25.4444", false);
         let (cat, _) = probe_directory(&exp, false).unwrap();
-        let dess = assemble_dess_rss_volume(&cat.series["2.25.9501"]).unwrap();
+        let dess = assemble_dess_rss_volume_opts(&cat.series["2.25.9501"], false).unwrap();
         let affine = dess.geometry.voxel_to_ras_affine_mm();
 
         // Asymmetric label at a single corner (col=1, row=2, slice=3) so flips/translations change location.
@@ -1480,7 +1626,7 @@ mod tests {
 
         build_synthetic_qiba_fixture(&exp, false, "2.25.5555", "2.25.5555", false);
         let (cat, _) = probe_directory(&exp, false).unwrap();
-        let dess = assemble_dess_rss_volume(&cat.series["2.25.9501"]).unwrap();
+        let dess = assemble_dess_rss_volume_opts(&cat.series["2.25.9501"], false).unwrap();
         let affine = dess.geometry.voxel_to_ras_affine_mm();
 
         let mut asym = Array3::<f32>::zeros(dess.geometry.shape());
@@ -1724,5 +1870,513 @@ mod tests {
             "unexpected error for zero valid fits: {err2:#}"
         );
         assert_eq!(fs::read_dir(&ws2.output_dir).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn qiba_msk_rigid_registration_and_enhanced_mr_e2e() {
+        use dicom::core::value::DataSetSequence;
+        use dicom::core::{DataElement, PrimitiveValue, Tag, VR};
+        use dicom::dictionary_std::{tags, uids};
+        use dicom::object::{open_file, FileMetaTableBuilder, InMemDicomObject};
+        use pride_core::args::JobInvocation;
+        use pride_core::paths::{JobWorkspace, PrideEnvironment};
+        use pride_dicom::philips::{
+            private_tag, PHILIPS_MR_GROUP, PHILIPS_MR_IMAGING_DD_001, PHILIPS_MR_SCALE_INTERCEPT,
+            PHILIPS_MR_SCALE_SLOPE,
+        };
+        use pride_dicom::probe::probe_directory;
+        use pride_dicom::{CLASSIC_MR_IMAGE_STORAGE, ENHANCED_MR_IMAGE_STORAGE};
+
+        fn put_s(obj: &mut InMemDicomObject, tag: Tag, vr: VR, val: impl Into<String>) {
+            obj.put_element(DataElement::new(tag, vr, PrimitiveValue::from(val.into())));
+        }
+
+        type EnhancedFrameSpec = (
+            [f64; 3],
+            Option<f64>,
+            Option<i64>,
+            Option<f64>,
+            f64,
+            Vec<u16>,
+        );
+
+        // Write a multi-frame Enhanced MR file with Philips per-frame ScaleSlope & explicit timing.
+        #[allow(clippy::too_many_arguments)]
+        fn write_enhanced_series(
+            path: &Path,
+            study_uid: &str,
+            series_uid: &str,
+            for_uid: &str,
+            sop_uid: &str,
+            series_desc: &str,
+            dims: (usize, usize),
+            spacing_mm: [f64; 2],
+            slice_thickness_mm: f64,
+            frames_spec: &[EnhancedFrameSpec],
+        ) {
+            let (nx, ny) = dims;
+            let mut obj = InMemDicomObject::new_empty();
+            put_s(
+                &mut obj,
+                tags::SOP_CLASS_UID,
+                VR::UI,
+                ENHANCED_MR_IMAGE_STORAGE,
+            );
+            put_s(&mut obj, tags::SOP_INSTANCE_UID, VR::UI, sop_uid);
+            put_s(&mut obj, tags::STUDY_INSTANCE_UID, VR::UI, study_uid);
+            put_s(&mut obj, tags::SERIES_INSTANCE_UID, VR::UI, series_uid);
+            put_s(&mut obj, tags::FRAME_OF_REFERENCE_UID, VR::UI, for_uid);
+            put_s(&mut obj, tags::MODALITY, VR::CS, "MR");
+            put_s(&mut obj, tags::PATIENT_ID, VR::LO, "QIBA_ENH_01");
+            put_s(&mut obj, tags::PATIENT_NAME, VR::PN, "QIBA^ENHANCED");
+            put_s(&mut obj, tags::SERIES_DESCRIPTION, VR::LO, series_desc);
+            put_s(&mut obj, tags::IMAGE_LATERALITY, VR::CS, "L");
+            put_s(
+                &mut obj,
+                tags::IMAGE_TYPE,
+                VR::CS,
+                "ORIGINAL\\PRIMARY\\M_FFE\\NONE",
+            );
+            put_s(&mut obj, tags::SCANNING_SEQUENCE, VR::CS, "GR");
+            put_s(&mut obj, tags::SEQUENCE_VARIANT, VR::CS, "SP");
+            put_s(&mut obj, tags::SCAN_OPTIONS, VR::CS, "");
+            put_s(&mut obj, tags::MR_ACQUISITION_TYPE, VR::CS, "3D");
+            put_s(
+                &mut obj,
+                tags::NUMBER_OF_FRAMES,
+                VR::IS,
+                frames_spec.len().to_string(),
+            );
+            for (tag, val) in [
+                (tags::ROWS, ny as u16),
+                (tags::COLUMNS, nx as u16),
+                (tags::SAMPLES_PER_PIXEL, 1_u16),
+                (tags::BITS_ALLOCATED, 16_u16),
+                (tags::BITS_STORED, 16_u16),
+                (tags::HIGH_BIT, 15_u16),
+                (tags::PIXEL_REPRESENTATION, 0_u16),
+            ] {
+                obj.put_element(DataElement::new(tag, VR::US, PrimitiveValue::from(val)));
+            }
+            put_s(
+                &mut obj,
+                tags::PHOTOMETRIC_INTERPRETATION,
+                VR::CS,
+                "MONOCHROME2",
+            );
+
+            let mut shared = InMemDicomObject::new_empty();
+            let mut ori = InMemDicomObject::new_empty();
+            put_s(
+                &mut ori,
+                tags::IMAGE_ORIENTATION_PATIENT,
+                VR::DS,
+                "1\\0\\0\\0\\1\\0",
+            );
+            shared.put_element(DataElement::new(
+                tags::PLANE_ORIENTATION_SEQUENCE,
+                VR::SQ,
+                DataSetSequence::from(vec![ori]),
+            ));
+            let mut pm = InMemDicomObject::new_empty();
+            put_s(
+                &mut pm,
+                tags::PIXEL_SPACING,
+                VR::DS,
+                format!("{}\\{}", spacing_mm[0], spacing_mm[1]),
+            );
+            put_s(
+                &mut pm,
+                tags::SLICE_THICKNESS,
+                VR::DS,
+                slice_thickness_mm.to_string(),
+            );
+            shared.put_element(DataElement::new(
+                tags::PIXEL_MEASURES_SEQUENCE,
+                VR::SQ,
+                DataSetSequence::from(vec![pm]),
+            ));
+            let mut timing = InMemDicomObject::new_empty();
+            timing.put_element(DataElement::new(
+                tags::REPETITION_TIME,
+                VR::FD,
+                PrimitiveValue::from(10.0_f64),
+            ));
+            timing.put_element(DataElement::new(
+                tags::ECHO_TRAIN_LENGTH,
+                VR::US,
+                PrimitiveValue::from(1_u16),
+            ));
+            shared.put_element(DataElement::new(
+                tags::MR_TIMING_AND_RELATED_PARAMETERS_SEQUENCE,
+                VR::SQ,
+                DataSetSequence::from(vec![timing]),
+            ));
+            obj.put_element(DataElement::new(
+                tags::SHARED_FUNCTIONAL_GROUPS_SEQUENCE,
+                VR::SQ,
+                DataSetSequence::from(vec![shared]),
+            ));
+
+            let mut all_pixels: Vec<u16> = Vec::with_capacity(nx * ny * frames_spec.len());
+            let mut per_frames = Vec::with_capacity(frames_spec.len());
+            for (ipp, te, echo_num, tsl, ss, pix) in frames_spec {
+                all_pixels.extend_from_slice(pix);
+                let mut pf = InMemDicomObject::new_empty();
+                let mut pos = InMemDicomObject::new_empty();
+                put_s(
+                    &mut pos,
+                    tags::IMAGE_POSITION_PATIENT,
+                    VR::DS,
+                    format!("{}\\{}\\{}", ipp[0], ipp[1], ipp[2]),
+                );
+                pf.put_element(DataElement::new(
+                    tags::PLANE_POSITION_SEQUENCE,
+                    VR::SQ,
+                    DataSetSequence::from(vec![pos]),
+                ));
+                if te.is_some() || echo_num.is_some() {
+                    let mut me = InMemDicomObject::new_empty();
+                    if let Some(te_val) = te {
+                        me.put_element(DataElement::new(
+                            tags::EFFECTIVE_ECHO_TIME,
+                            VR::FD,
+                            PrimitiveValue::from(*te_val),
+                        ));
+                    }
+                    if let Some(en) = echo_num {
+                        put_s(&mut me, tags::ECHO_NUMBERS, VR::IS, en.to_string());
+                    }
+                    pf.put_element(DataElement::new(
+                        tags::MR_ECHO_SEQUENCE,
+                        VR::SQ,
+                        DataSetSequence::from(vec![me]),
+                    ));
+                }
+                if let Some(tsl_val) = tsl {
+                    let mut cs = InMemDicomObject::new_empty();
+                    cs.put_element(DataElement::new(
+                        tags::NOMINAL_CARDIAC_TRIGGER_DELAY_TIME,
+                        VR::FD,
+                        PrimitiveValue::from(*tsl_val),
+                    ));
+                    pf.put_element(DataElement::new(
+                        tags::CARDIAC_SYNCHRONIZATION_SEQUENCE,
+                        VR::SQ,
+                        DataSetSequence::from(vec![cs]),
+                    ));
+                }
+                let mut xform = InMemDicomObject::new_empty();
+                put_s(&mut xform, tags::RESCALE_SLOPE, VR::DS, "1");
+                put_s(&mut xform, tags::RESCALE_INTERCEPT, VR::DS, "0");
+                put_s(&mut xform, tags::RESCALE_TYPE, VR::LO, "US");
+                pf.put_element(DataElement::new(
+                    tags::PIXEL_VALUE_TRANSFORMATION_SEQUENCE,
+                    VR::SQ,
+                    DataSetSequence::from(vec![xform]),
+                ));
+                // Philips private per-frame ScaleSlope & ScaleIntercept in block 0x10.
+                put_s(
+                    &mut pf,
+                    Tag(PHILIPS_MR_GROUP, 0x0010),
+                    VR::LO,
+                    PHILIPS_MR_IMAGING_DD_001,
+                );
+                pf.put_element(DataElement::new(
+                    private_tag(PHILIPS_MR_GROUP, 0x10, PHILIPS_MR_SCALE_INTERCEPT),
+                    VR::FL,
+                    PrimitiveValue::from(0.0_f32),
+                ));
+                pf.put_element(DataElement::new(
+                    private_tag(PHILIPS_MR_GROUP, 0x10, PHILIPS_MR_SCALE_SLOPE),
+                    VR::FL,
+                    PrimitiveValue::from(*ss as f32),
+                ));
+                per_frames.push(pf);
+            }
+            obj.put_element(DataElement::new(
+                tags::PER_FRAME_FUNCTIONAL_GROUPS_SEQUENCE,
+                VR::SQ,
+                DataSetSequence::from(per_frames),
+            ));
+            obj.put_element(DataElement::new(
+                tags::PIXEL_DATA,
+                VR::OW,
+                PrimitiveValue::U16(all_pixels.into()),
+            ));
+            obj.with_meta(
+                FileMetaTableBuilder::new()
+                    .transfer_syntax(uids::EXPLICIT_VR_LITTLE_ENDIAN)
+                    .media_storage_sop_class_uid(ENHANCED_MR_IMAGE_STORAGE)
+                    .media_storage_sop_instance_uid(sop_uid),
+            )
+            .unwrap()
+            .write_to_file(path)
+            .unwrap();
+        }
+
+        // Build asymmetric knee anatomy shifted by (+3.0, -2.0, +1.0) mm between DESS and MAPSS
+        // with DIFFERENT FrameOfReferenceUIDs!
+        let shift = [3.0_f64, -2.0, 1.0];
+        let nx = 20usize;
+        let ny = 20usize;
+        let nz_dess = 10usize;
+        let nz_mapss = 5usize;
+        let anatomy = |p: [f64; 3]| -> f64 {
+            let d1 = ((p[0] - 10.0) / 5.0).powi(2)
+                + ((p[1] - 9.0) / 4.0).powi(2)
+                + ((p[2] - 7.5) / 4.5).powi(2);
+            let d2 = ((p[0] - 13.0) / 2.5).powi(2)
+                + ((p[1] - 12.0) / 2.5).powi(2)
+                + ((p[2] - 8.0) / 3.0).powi(2);
+            900.0 * (-1.6 * d1).exp() + 500.0 * (-2.2 * d2).exp()
+        };
+        let is_cartilage = |p: [f64; 3]| -> bool {
+            let d = ((p[0] - 13.0) / 3.5).powi(2)
+                + ((p[1] - 12.0) / 3.5).powi(2)
+                + ((p[2] - 8.0) / 4.0).powi(2);
+            d <= 1.0
+        };
+
+        let temp = tempfile::tempdir().unwrap();
+        let exp = temp.path().join("DICOM_ENH");
+        fs::create_dir_all(&exp).unwrap();
+
+        let mut dess_frames = Vec::new();
+        for &(echo_num, te, scale_slope, weight) in &[
+            (1_i64, 5.0_f64, 1.25_f64, 0.8_f64),
+            (2_i64, 24.0, 0.75, 0.6),
+        ] {
+            for k in 0..nz_dess {
+                let z = k as f64 * 1.5;
+                let mut pix = Vec::with_capacity(nx * ny);
+                for r in 0..ny {
+                    for c in 0..nx {
+                        let fp = anatomy([c as f64, r as f64, z]) * weight;
+                        let sv = (fp * scale_slope).round().clamp(0.0, 65535.0) as u16;
+                        pix.push(sv);
+                    }
+                }
+                dess_frames.push((
+                    [0.0, 0.0, z],
+                    Some(te),
+                    Some(echo_num),
+                    None,
+                    scale_slope,
+                    pix,
+                ));
+            }
+        }
+        write_enhanced_series(
+            &exp.join("dess_enh.dcm"),
+            "2.25.7700",
+            "2.25.7701",
+            "2.25.7710",
+            "2.25.7701.1",
+            "3D_qDESS_sag",
+            (nx, ny),
+            [1.0, 1.0],
+            1.5,
+            &dess_frames,
+        );
+
+        let tsls = [0.0_f64, 10.0, 40.0, 80.0];
+        let mapss_slopes = [1.5_f64, 2.0, 2.5, 3.0];
+        let true_t1rho = 45.0_f64;
+        let mut mapss_frames = Vec::new();
+        for (&tsl, &ss) in tsls.iter().zip(mapss_slopes.iter()) {
+            for k in 0..nz_mapss {
+                let z = 0.75 + k as f64 * 3.0;
+                let mut pix = Vec::with_capacity(nx * ny);
+                for r in 0..ny {
+                    for c in 0..nx {
+                        // MAPSS voxel at (c, r, z) corresponds to DESS anatomy at (c+shift[0], r+shift[1], z+shift[2]).
+                        let p_dess = [c as f64 + shift[0], r as f64 + shift[1], z + shift[2]];
+                        let base = anatomy(p_dess);
+                        let decay = if is_cartilage(p_dess) {
+                            (-tsl / true_t1rho).exp()
+                        } else {
+                            (-tsl / 65.0).exp()
+                        };
+                        let fp = base * decay;
+                        let sv = (fp * ss).round().clamp(0.0, 65535.0) as u16;
+                        pix.push(sv);
+                    }
+                }
+                mapss_frames.push(([0.0, 0.0, z], Some(3.0), None, Some(tsl), ss, pix));
+            }
+        }
+        let mapss_sop = "2.25.7702.1";
+        write_enhanced_series(
+            &exp.join("mapss_t1rho_enh.dcm"),
+            "2.25.7700",
+            "2.25.7702",
+            "2.25.7720",
+            mapss_sop,
+            "MAPSS_T1rho_sag",
+            (nx, ny),
+            [1.0, 1.0],
+            3.0,
+            &mapss_frames,
+        );
+
+        let dess_labels = Array3::from_shape_fn((nx, ny, nz_dess), |(c, r, k)| {
+            let p = [c as f64, r as f64, k as f64 * 1.5];
+            if is_cartilage(p) {
+                2
+            } else {
+                0
+            }
+        });
+        let manifest_path =
+            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../apps/qiba-msk/app.toml");
+        let manifest = AppManifest::load(&manifest_path).unwrap();
+        let (cat, rep) = probe_directory(&exp, false).unwrap();
+
+        // 1. Default registration=for-identity must fail closed on differing FrameOfReferenceUIDs.
+        {
+            let env = PrideEnvironment {
+                input_root: temp.path().join("in_for"),
+                output_root: temp.path().join("out_for"),
+                exporter: temp.path().join("unused"),
+            };
+            fs::create_dir_all(&env.input_root).unwrap();
+            fs::create_dir_all(&env.output_root).unwrap();
+            let ws = JobWorkspace::prepare(&env, "qiba-enh-for", "qiba-msk-work").unwrap();
+            let inv = JobInvocation::parse("qiba-enh-for", "2.25.7701,2.25.7702", &[]).unwrap();
+            let opts = manifest.resolve_options(&inv).unwrap();
+            let role_override_applied = std::sync::atomic::AtomicBool::new(false);
+            let ctx = EngineContext {
+                manifest: &manifest,
+                bundle_dir: temp.path(),
+                workspace: &ws,
+                export_dir: &exp,
+                catalog: &cat,
+                probe_report: &rep,
+                invocation: &inv,
+                resolved_options: &opts,
+                role_override_applied: &role_override_applied,
+            };
+            let err = run_with_segmenter(
+                &ctx,
+                &StaticSegmenter {
+                    labels: dess_labels.clone(),
+                },
+            )
+            .unwrap_err();
+            assert!(
+                format!("{err:#}").contains("FrameOfReferenceUID mismatch"),
+                "expected FrameOfReferenceUID mismatch, got: {err:#}"
+            );
+        }
+
+        // 2. registration=rigid must recover the shift on Enhanced MR inputs and publish accurate T1rho!
+        {
+            let env = PrideEnvironment {
+                input_root: temp.path().join("in_rigid"),
+                output_root: temp.path().join("out_rigid"),
+                exporter: temp.path().join("unused"),
+            };
+            fs::create_dir_all(&env.input_root).unwrap();
+            fs::create_dir_all(&env.output_root).unwrap();
+            let ws = JobWorkspace::prepare(&env, "qiba-enh-rigid", "qiba-msk-work").unwrap();
+            let inv = JobInvocation::parse(
+                "qiba-enh-rigid",
+                "2.25.7701,2.25.7702",
+                &["registration=rigid".to_string()],
+            )
+            .unwrap();
+            let opts = manifest.resolve_options(&inv).unwrap();
+            let role_override_applied = std::sync::atomic::AtomicBool::new(false);
+            let ctx = EngineContext {
+                manifest: &manifest,
+                bundle_dir: temp.path(),
+                workspace: &ws,
+                export_dir: &exp,
+                catalog: &cat,
+                probe_report: &rep,
+                invocation: &inv,
+                resolved_options: &opts,
+                role_override_applied: &role_override_applied,
+            };
+            let outcome = run_with_segmenter(
+                &ctx,
+                &StaticSegmenter {
+                    labels: dess_labels,
+                },
+            )
+            .unwrap();
+            // 5 label slices + 5 T1rho slices + 1 QC report = 11 published Classic MR DICOMs.
+            assert_eq!(outcome.published.len(), 11);
+            assert_eq!(outcome.metrics["registration"], serde_json::json!("rigid"));
+
+            let metrics_json: serde_json::Value = serde_json::from_str(
+                &fs::read_to_string(ws.work_dir.join("qiba-msk-metrics.json")).unwrap(),
+            )
+            .unwrap();
+            assert!(
+                metrics_json["rigid_registration"]["ncc_after"]
+                    .as_f64()
+                    .unwrap()
+                    > 0.95
+            );
+            let whole = metrics_json["t1rho_compartments"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|c| c["name"] == "Whole Cartilage")
+                .unwrap();
+            let mean_t1rho = whole["mean_ms"].as_f64().unwrap();
+            assert!(
+                (mean_t1rho - true_t1rho).abs() < 2.0,
+                "expected recovered T1rho near {true_t1rho} ms after rigid registration, got {mean_t1rho:.2} ms"
+            );
+
+            // Verify S02 derived Classic MR references Enhanced MR MAPSS contrast-0 frame 1..5.
+            let s02_1 = open_file(ws.output_dir.join("S02_IM_0001.dcm")).unwrap();
+            assert_eq!(
+                s02_1
+                    .element(tags::SOP_CLASS_UID)
+                    .unwrap()
+                    .to_str()
+                    .unwrap()
+                    .trim_end_matches('\0'),
+                CLASSIC_MR_IMAGE_STORAGE
+            );
+            let src_item = s02_1
+                .element(tags::SOURCE_IMAGE_SEQUENCE)
+                .unwrap()
+                .items()
+                .unwrap()
+                .first()
+                .unwrap();
+            assert_eq!(
+                src_item
+                    .element(Tag(0x0008, 0x1150))
+                    .unwrap()
+                    .to_str()
+                    .unwrap()
+                    .trim_end_matches('\0'),
+                ENHANCED_MR_IMAGE_STORAGE
+            );
+            assert_eq!(
+                src_item
+                    .element(Tag(0x0008, 0x1155))
+                    .unwrap()
+                    .to_str()
+                    .unwrap()
+                    .trim_end_matches('\0'),
+                mapss_sop
+            );
+            assert_eq!(
+                src_item
+                    .element(tags::REFERENCED_FRAME_NUMBER)
+                    .unwrap()
+                    .to_str()
+                    .unwrap()
+                    .trim(),
+                "1"
+            );
+        }
     }
 }

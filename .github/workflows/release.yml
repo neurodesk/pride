@@ -112,7 +112,7 @@ jobs:
         shell: pwsh
         run: ./scripts/export-vc-runtime.ps1 -FromPinnedRedist -OutDir dist\vc-runtime -Force
 
-      - name: Assemble and verify offline Windows bundles (probe, qsmxt, synthseg, synthsr, flames, brain-extraction, musclemap, totalsegmentator, tumour-report, bison, n4, brainchop, degibbs)
+      - name: Assemble and verify offline Windows bundles (probe, qsmxt, synthseg, synthsr, flames, brain-extraction, musclemap, totalsegmentator, tumour-report, bison, n4, brainchop, degibbs, dwidenoise)
         shell: pwsh
         env:
           BUNDLE_TAG: ${{ needs.resolve-target.outputs.bundle_tag }}
@@ -172,7 +172,7 @@ jobs:
               Expand-Archive -LiteralPath $AppZip -DestinationPath "C:\e2e\$WebappApp-bundle" -Force
               ./scripts/verify-bundle.ps1 -Bundle "C:\e2e\$WebappApp-bundle" -ExpectedManifest "apps\$WebappApp\app.toml"
           }
-          foreach ($WasmApp in @('n4', 'brainchop', 'degibbs')) {
+          foreach ($WasmApp in @('n4', 'brainchop', 'degibbs', 'dwidenoise')) {
               $WasmZip = "dist\release\neurodesk-pride-$WasmApp-$Tag-windows-x64.zip"
               ./scripts/build-bundle.ps1 -App $WasmApp -OutDir "dist\$WasmApp" `
                   -DownloadCacheDir $DownloadCache -SkipRamCheck -Zip $WasmZip -Force
@@ -227,6 +227,14 @@ jobs:
               --dims 32x32x32 --spacing 1.0x1.0x1.0 --origin -16.0,-16.0,-16.0
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
+          # 8-volume 4D DWI Classic MR phantom (2x b=0 + 6x b=1000, 16x16x8 @ 2 mm) for dwidenoise replay.
+          & C:\e2e\tools\make_phantom.exe `
+              --dwi `
+              --output-dir C:\e2e\phantoms\dwi-8vol `
+              --series-description DWI_4D_PHANTOM `
+              --dims 16x16x8 --spacing 2.0x2.0x2.0 --origin -16.0,-16.0,-8.0
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
           # Pinned Apache-2.0 real abdominal MRI reference volume (117x91x20 @ 3 mm) for
           # TotalSegmentator MRI container replay (guarantees deterministic non-empty anatomy).
           $AbdomenNifti = 'C:\e2e\abdomen_mr_sm.nii.gz'
@@ -267,6 +275,7 @@ jobs:
               @{ App = 'n4';               Runtimes = @('none', 'vc2019') }
               @{ App = 'brainchop';        Runtimes = @('none', 'vc2019') }
               @{ App = 'degibbs';          Runtimes = @('none', 'vc2019') }
+              @{ App = 'dwidenoise';       Runtimes = @('none', 'vc2019') }
               @{ App = 'brain-extraction'; Runtimes = @('none', 'vc2019') }
               @{ App = 'synthseg';         Runtimes = @('none', 'vc2019') }
               @{ App = 'flames';           Runtimes = @('none', 'vc2019') }

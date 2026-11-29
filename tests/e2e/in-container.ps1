@@ -27,7 +27,7 @@ Philips PRIDE scanner host with no VC++ runtime or with Visual C++ 2015-2019 14.
   `dcm2niix.exe -v`, and `qsmxt.exe` subcommand CLI contract checks.
 #>
 param(
-    [ValidateSet('synthseg', 'qsmxt', 'synthsr', 'flames', 'n4', 'brainchop', 'totalsegmentator', 'degibbs', 'brain-extraction', 'musclemap', 'tumour-report', 'bison')]
+    [ValidateSet('synthseg', 'qsmxt', 'synthsr', 'flames', 'n4', 'brainchop', 'totalsegmentator', 'degibbs', 'dwidenoise', 'brain-extraction', 'musclemap', 'tumour-report', 'bison')]
     [string]$App = 'synthseg',
     [ValidateSet('none', 'vc2019')]
     [string]$SystemRuntime = 'none',
@@ -80,6 +80,7 @@ $PackageDirMap = @{
     'brainchop'        = 'inlineBrainchopPride'
     'totalsegmentator' = 'inlineTotalSegmentatorPride'
     'degibbs'          = 'inlineDegibbsPride'
+    'dwidenoise'       = 'inlineDwiDenoisePride'
     'brain-extraction' = 'inlineBrainExtractionPride'
     'musclemap'        = 'inlineMuscleMapPride'
     'tumour-report'    = 'inlineTumourReportPride'
@@ -232,7 +233,7 @@ if ($App -ne 'qsmxt') {
 }
 'Bundled dcm2niix.exe smoke check passed (exit 3).'
 
-if ($App -in @('synthseg', 'synthsr', 'flames', 'n4', 'brainchop', 'totalsegmentator', 'degibbs', 'brain-extraction', 'musclemap', 'tumour-report', 'bison')) {
+if ($App -in @('synthseg', 'synthsr', 'flames', 'n4', 'brainchop', 'totalsegmentator', 'degibbs', 'brain-extraction', 'musclemap', 'tumour-report', 'bison', 'dwidenoise')) {
     $DefaultPhantomMap = @{
         'synthseg'         = 'C:\e2e\phantoms\brain-160mm'
         'n4'               = 'C:\e2e\phantoms\brain-160mm'
@@ -241,6 +242,7 @@ if ($App -in @('synthseg', 'synthsr', 'flames', 'n4', 'brainchop', 'totalsegment
         'brain-extraction' = 'C:\e2e\phantoms\brain-160mm'
         'tumour-report'    = 'C:\e2e\phantoms\brain-160mm'
         'bison'            = 'C:\e2e\phantoms\brain-160mm'
+        'dwidenoise'       = 'C:\e2e\phantoms\dwi-8vol'
         'flames'           = 'C:\e2e\phantoms\flair-160mm'
         'synthsr'          = 'C:\e2e\phantoms\t1w-32mm'
         'totalsegmentator' = 'C:\e2e\phantoms\abdomen-mr'
@@ -358,6 +360,11 @@ if ($App -in @('synthseg', 'synthsr', 'flames', 'n4', 'brainchop', 'totalsegment
     if ($App -in @('tumour-report', 'bison')) {
         if ([int]$Summary.metrics.output_series_count -ne 3 -or [int]$Summary.metrics.extra_brain_mask_nonzero_voxels -le 0 -or [string]::IsNullOrWhiteSpace($Summary.metrics.qc_report_series_uid)) {
             throw "Expected $App 3-series summary with brain_mask and burned-in QC report: $($Summary.metrics | ConvertTo-Json -Compress)"
+        }
+    }
+    if ($App -eq 'dwidenoise') {
+        if ([int]$Summary.metrics.dwi_volume_count -ne 8) {
+            throw "Expected dwidenoise 8-volume 4D DWI summary (dwi_volume_count=8): $($Summary.metrics | ConvertTo-Json -Compress)"
         }
     }
 

@@ -9,12 +9,13 @@ use std::error::Error;
 use std::fs;
 use std::path::{Path, PathBuf};
 
+use dicom::core::value::DataSetSequence;
 use dicom::core::{DataElement, PrimitiveValue, Tag, VR};
 use dicom::dictionary_std::{tags, uids};
 use dicom::object::{open_file, FileMetaTableBuilder, InMemDicomObject};
 use pride_dicom::encode::{format_ds, QuantitativeRescale};
 use pride_dicom::grid::{cross, dot, norm, NiftiVolume};
-use pride_dicom::CLASSIC_MR_IMAGE_STORAGE;
+use pride_dicom::{CLASSIC_MR_IMAGE_STORAGE, ENHANCED_MR_IMAGE_STORAGE};
 
 fn read_trimmed_str(object: &InMemDicomObject, tag: Tag) -> Option<String> {
     let raw = object.element(tag).ok()?.to_str().ok()?;
@@ -52,6 +53,8 @@ struct GenerateArgs {
     dims: [usize; 3],
     spacing_mm: [f64; 3],
     origin_lps_mm: [f64; 3],
+    enhanced_mr: bool,
+    dwi: bool,
 }
 
 fn parse_triple_usize(raw: &str) -> Result<[usize; 3], String> {
@@ -145,6 +148,16 @@ fn generate_phantom(cfg: &GenerateArgs) -> Result<(), Box<dyn Error>> {
 
     let pixel_spacing_str = format!("{}\\{}", format_ds(dy), format_ds(dx));
     let slice_thickness_str = format_ds(dz);
+    let mut enhanced_pixels: Vec<u16> = if cfg.enhanced_mr {
+        Vec::with_capacity(nx * ny * nz)
+    } else {
+        Vec::new()
+    };
+    let mut enhanced_per_frame: Vec<InMemDicomObject> = if cfg.enhanced_mr {
+        Vec::with_capacity(nz)
+    } else {
+        Vec::new()
+    };
 
     for k in 0..nz {
         let mut pixels = Vec::with_capacity(nx * ny);
@@ -208,6 +221,47 @@ fn generate_phantom(cfg: &GenerateArgs) -> Result<(), Box<dyn Error>> {
                 }
                 pixels.push(val);
             }
+        }
+
+        if cfg.enhanced_mr {
+            enhanced_pixels.extend_from_slice(&pixels);
+            let mut pf = InMemDicomObject::new_empty();
+            let mut pos_item = InMemDicomObject::new_empty();
+            put_str(
+                &mut pos_item,
+                tags::IMAGE_POSITION_PATIENT,
+                VR::DS,
+                format!(
+                    "{}\\{}\\{}",
+                    format_ds(cfg.origin_lps_mm[0]),
+                    format_ds(cfg.origin_lps_mm[1]),
+                    format_ds(z_lps)
+                ),
+            );
+            pf.put_element(DataElement::new(
+                tags::PLANE_POSITION_SEQUENCE,
+                VR::SQ,
+                DataSetSequence::from(vec![pos_item]),
+            ));
+            let mut fc_item = InMemDicomObject::new_empty();
+            put_str(&mut fc_item, tags::STACK_ID, VR::SH, "1");
+            fc_item.put_element(DataElement::new(
+                tags::IN_STACK_POSITION_NUMBER,
+                VR::UL,
+                PrimitiveValue::from((k + 1) as u32),
+            ));
+            fc_item.put_element(DataElement::new(
+                tags::TEMPORAL_POSITION_INDEX,
+                VR::UL,
+                PrimitiveValue::from(1_u32),
+            ));
+            pf.put_element(DataElement::new(
+                tags::FRAME_CONTENT_SEQUENCE,
+                VR::SQ,
+                DataSetSequence::from(vec![fc_item]),
+            ));
+            enhanced_per_frame.push(pf);
+            continue;
         }
 
         let sop_uid = format!("{}.{}", cfg.series_uid, k + 1);
@@ -330,6 +384,169 @@ fn generate_phantom(cfg: &GenerateArgs) -> Result<(), Box<dyn Error>> {
         .write_to_file(&out_path)?;
     }
 
+    if cfg.enhanced_mr {
+        let sop_uid = format!("{}.1", cfg.series_uid);
+        let mut obj = InMemDicomObject::new_empty();
+        put_str(
+            &mut obj,
+            tags::SOP_CLASS_UID,
+            VR::UI,
+            ENHANCED_MR_IMAGE_STORAGE,
+        );
+        put_str(&mut obj, tags::SOP_INSTANCE_UID, VR::UI, &sop_uid);
+        put_str(&mut obj, tags::STUDY_INSTANCE_UID, VR::UI, &cfg.study_uid);
+        put_str(&mut obj, tags::SERIES_INSTANCE_UID, VR::UI, &cfg.series_uid);
+        put_str(
+            &mut obj,
+            tags::FRAME_OF_REFERENCE_UID,
+            VR::UI,
+            &cfg.frame_uid,
+        );
+        put_str(&mut obj, tags::MODALITY, VR::CS, "MR");
+        put_str(&mut obj, tags::PATIENT_ID, VR::LO, "PHANTOM_01");
+        put_str(&mut obj, tags::PATIENT_NAME, VR::PN, "PHANTOM^ASYMMETRIC");
+        put_str(&mut obj, tags::PATIENT_BIRTH_DATE, VR::DA, "");
+        put_str(&mut obj, tags::PATIENT_SEX, VR::CS, "O");
+        put_str(&mut obj, tags::PATIENT_POSITION, VR::CS, "HFS");
+        put_str(&mut obj, tags::STUDY_DATE, VR::DA, "20260101");
+        put_str(&mut obj, tags::STUDY_TIME, VR::TM, "120000");
+        put_str(&mut obj, tags::STUDY_ID, VR::SH, "PHANTOM01");
+        put_str(&mut obj, tags::ACCESSION_NUMBER, VR::SH, "");
+        put_str(&mut obj, tags::REFERRING_PHYSICIAN_NAME, VR::PN, "");
+        put_str(
+            &mut obj,
+            tags::IMAGE_TYPE,
+            VR::CS,
+            "ORIGINAL\\PRIMARY\\M_FFE\\NONE",
+        );
+        put_str(&mut obj, tags::SCANNING_SEQUENCE, VR::CS, "GR");
+        put_str(&mut obj, tags::SEQUENCE_VARIANT, VR::CS, "SP");
+        put_str(&mut obj, tags::SCAN_OPTIONS, VR::CS, "");
+        put_str(&mut obj, tags::MR_ACQUISITION_TYPE, VR::CS, "3D");
+        put_str(
+            &mut obj,
+            tags::SERIES_DESCRIPTION,
+            VR::LO,
+            &cfg.series_description,
+        );
+        put_str(
+            &mut obj,
+            tags::PROTOCOL_NAME,
+            VR::LO,
+            &cfg.series_description,
+        );
+        put_str(&mut obj, tags::SERIES_NUMBER, VR::IS, "1");
+        put_str(&mut obj, tags::INSTANCE_NUMBER, VR::IS, "1");
+        put_str(&mut obj, tags::NUMBER_OF_FRAMES, VR::IS, nz.to_string());
+        put_u16(&mut obj, tags::ROWS, rows_u16);
+        put_u16(&mut obj, tags::COLUMNS, cols_u16);
+        put_u16(&mut obj, tags::SAMPLES_PER_PIXEL, 1);
+        put_u16(&mut obj, tags::BITS_ALLOCATED, 16);
+        put_u16(&mut obj, tags::BITS_STORED, 16);
+        put_u16(&mut obj, tags::HIGH_BIT, 15);
+        put_u16(&mut obj, tags::PIXEL_REPRESENTATION, 0);
+        put_str(
+            &mut obj,
+            tags::PHOTOMETRIC_INTERPRETATION,
+            VR::CS,
+            "MONOCHROME2",
+        );
+
+        let mut shared = InMemDicomObject::new_empty();
+        let mut ori_item = InMemDicomObject::new_empty();
+        put_str(
+            &mut ori_item,
+            tags::IMAGE_ORIENTATION_PATIENT,
+            VR::DS,
+            "1\\0\\0\\0\\1\\0",
+        );
+        shared.put_element(DataElement::new(
+            tags::PLANE_ORIENTATION_SEQUENCE,
+            VR::SQ,
+            DataSetSequence::from(vec![ori_item]),
+        ));
+        let mut pm_item = InMemDicomObject::new_empty();
+        put_str(
+            &mut pm_item,
+            tags::PIXEL_SPACING,
+            VR::DS,
+            &pixel_spacing_str,
+        );
+        put_str(
+            &mut pm_item,
+            tags::SLICE_THICKNESS,
+            VR::DS,
+            &slice_thickness_str,
+        );
+        put_str(
+            &mut pm_item,
+            tags::SPACING_BETWEEN_SLICES,
+            VR::DS,
+            &slice_thickness_str,
+        );
+        shared.put_element(DataElement::new(
+            tags::PIXEL_MEASURES_SEQUENCE,
+            VR::SQ,
+            DataSetSequence::from(vec![pm_item]),
+        ));
+        let mut echo_item = InMemDicomObject::new_empty();
+        echo_item.put_element(DataElement::new(
+            tags::EFFECTIVE_ECHO_TIME,
+            VR::FD,
+            PrimitiveValue::from(3.7_f64),
+        ));
+        shared.put_element(DataElement::new(
+            tags::MR_ECHO_SEQUENCE,
+            VR::SQ,
+            DataSetSequence::from(vec![echo_item]),
+        ));
+        let mut timing_item = InMemDicomObject::new_empty();
+        timing_item.put_element(DataElement::new(
+            tags::REPETITION_TIME,
+            VR::FD,
+            PrimitiveValue::from(8.0_f64),
+        ));
+        put_u16(&mut timing_item, tags::ECHO_TRAIN_LENGTH, 1);
+        shared.put_element(DataElement::new(
+            tags::MR_TIMING_AND_RELATED_PARAMETERS_SEQUENCE,
+            VR::SQ,
+            DataSetSequence::from(vec![timing_item]),
+        ));
+        let mut xform_item = InMemDicomObject::new_empty();
+        put_str(&mut xform_item, tags::RESCALE_SLOPE, VR::DS, "1");
+        put_str(&mut xform_item, tags::RESCALE_INTERCEPT, VR::DS, "0");
+        put_str(&mut xform_item, tags::RESCALE_TYPE, VR::LO, "US");
+        shared.put_element(DataElement::new(
+            tags::PIXEL_VALUE_TRANSFORMATION_SEQUENCE,
+            VR::SQ,
+            DataSetSequence::from(vec![xform_item]),
+        ));
+        obj.put_element(DataElement::new(
+            tags::SHARED_FUNCTIONAL_GROUPS_SEQUENCE,
+            VR::SQ,
+            DataSetSequence::from(vec![shared]),
+        ));
+        obj.put_element(DataElement::new(
+            tags::PER_FRAME_FUNCTIONAL_GROUPS_SEQUENCE,
+            VR::SQ,
+            DataSetSequence::from(enhanced_per_frame),
+        ));
+        obj.put_element(DataElement::new(
+            tags::PIXEL_DATA,
+            VR::OW,
+            PrimitiveValue::U16(enhanced_pixels.into()),
+        ));
+
+        let out_path = cfg.output_dir.join("ENHANCED_0001.dcm");
+        obj.with_meta(
+            FileMetaTableBuilder::new()
+                .transfer_syntax(uids::EXPLICIT_VR_LITTLE_ENDIAN)
+                .media_storage_sop_class_uid(ENHANCED_MR_IMAGE_STORAGE)
+                .media_storage_sop_instance_uid(&sop_uid),
+        )?
+        .write_to_file(&out_path)?;
+    }
+
     let centroid = if weight_sum > 0.0 {
         [
             centroid_num[0] / weight_sum,
@@ -349,6 +566,253 @@ fn generate_phantom(cfg: &GenerateArgs) -> Result<(), Box<dyn Error>> {
         "centroid_lps_mm": centroid,
     });
     println!("{}", serde_json::to_string_pretty(&summary)?);
+    Ok(())
+}
+
+fn generate_dwi_phantom(cfg: &GenerateArgs) -> Result<(), Box<dyn Error>> {
+    let [nx, ny, nz] = cfg.dims;
+    let [dx, dy, dz] = cfg.spacing_mm;
+    if dx <= 0.0 || dy <= 0.0 || dz <= 0.0 {
+        return Err("spacing values must be positive".into());
+    }
+    let rows_u16 = u16::try_from(ny).map_err(|_| "rows exceed u16::MAX")?;
+    let cols_u16 = u16::try_from(nx).map_err(|_| "columns exceed u16::MAX")?;
+
+    fs::create_dir_all(&cfg.output_dir)?;
+
+    let s = std::f64::consts::FRAC_1_SQRT_2;
+    let directions: [(f64, [f64; 3]); 8] = [
+        (0.0, [0.0, 0.0, 0.0]),
+        (0.0, [0.0, 0.0, 0.0]),
+        (1000.0, [1.0, 0.0, 0.0]),
+        (1000.0, [0.0, 1.0, 0.0]),
+        (1000.0, [0.0, 0.0, 1.0]),
+        (1000.0, [s, s, 0.0]),
+        (1000.0, [s, 0.0, s]),
+        (1000.0, [0.0, s, s]),
+    ];
+
+    let cx = 0.5 * (nx as f64 - 1.0);
+    let cy = 0.5 * (ny as f64 - 1.0);
+    let cz = 0.5 * (nz as f64 - 1.0);
+    let rx = (0.38 * nx as f64).max(2.0);
+    let ry = (0.42 * ny as f64).max(2.0);
+    let rz = (0.38 * nz as f64).max(2.0);
+
+    let pixel_spacing_str = format!("{}\\{}", format_ds(dy), format_ds(dx));
+    let slice_thickness_str = format_ds(dz);
+    let mut inst = 1usize;
+
+    for (t, &(bval, grad)) in directions.iter().enumerate() {
+        for k in 0..nz {
+            let z_lps = cfg.origin_lps_mm[2] + (k as f64) * dz;
+            let mut pixels = Vec::with_capacity(nx * ny);
+            for r in 0..ny {
+                for c in 0..nx {
+                    let ex = (c as f64 - cx) / rx;
+                    let ey = (r as f64 - cy) / ry;
+                    let ez = (k as f64 - cz) / rz;
+                    let r2 = ex * ex + ey * ey + ez * ez;
+                    let val: u16 = if r2 <= 1.0 {
+                        let s0 = if r2 <= 0.55 { 1200.0 } else { 850.0 };
+                        let (d_xx, d_yy, d_zz, d_xy, d_xz, d_yz) = if ex >= 0.0 {
+                            (1.6e-3, 0.5e-3, 0.6e-3, 0.25e-3, -0.15e-3, 0.1e-3)
+                        } else if ey >= 0.0 {
+                            (0.5e-3, 1.5e-3, 0.6e-3, -0.2e-3, 0.1e-3, 0.25e-3)
+                        } else {
+                            (0.6e-3, 0.5e-3, 1.7e-3, 0.1e-3, 0.25e-3, -0.2e-3)
+                        };
+                        let adc = d_xx * grad[0] * grad[0]
+                            + d_yy * grad[1] * grad[1]
+                            + d_zz * grad[2] * grad[2]
+                            + 2.0 * d_xy * grad[0] * grad[1]
+                            + 2.0 * d_xz * grad[0] * grad[2]
+                            + 2.0 * d_yz * grad[1] * grad[2];
+                        let atten = (-bval * adc).exp();
+                        let hash = ((c as u64).wrapping_mul(73856093)
+                            ^ (r as u64).wrapping_mul(19349663)
+                            ^ (k as u64).wrapping_mul(83492791)
+                            ^ ((t + 1) as u64).wrapping_mul(2654435761))
+                            % 25;
+                        let noise = (hash as f64) - 12.0;
+                        (s0 * atten + noise).clamp(20.0, 4000.0).round() as u16
+                    } else {
+                        0
+                    };
+                    pixels.push(val);
+                }
+            }
+
+            let sop_uid = format!("{}.{}.{}", cfg.series_uid, t + 1, k + 1);
+            let mut obj = InMemDicomObject::new_empty();
+            put_str(
+                &mut obj,
+                tags::SOP_CLASS_UID,
+                VR::UI,
+                CLASSIC_MR_IMAGE_STORAGE,
+            );
+            put_str(&mut obj, tags::SOP_INSTANCE_UID, VR::UI, &sop_uid);
+            put_str(&mut obj, tags::STUDY_INSTANCE_UID, VR::UI, &cfg.study_uid);
+            put_str(&mut obj, tags::SERIES_INSTANCE_UID, VR::UI, &cfg.series_uid);
+            put_str(
+                &mut obj,
+                tags::FRAME_OF_REFERENCE_UID,
+                VR::UI,
+                &cfg.frame_uid,
+            );
+            put_str(&mut obj, tags::MODALITY, VR::CS, "MR");
+            put_str(&mut obj, tags::PATIENT_ID, VR::LO, "PHANTOM_DWI");
+            put_str(&mut obj, tags::PATIENT_NAME, VR::PN, "PHANTOM^DWI");
+            put_str(&mut obj, tags::PATIENT_BIRTH_DATE, VR::DA, "");
+            put_str(&mut obj, tags::PATIENT_SEX, VR::CS, "O");
+            put_str(&mut obj, tags::PATIENT_POSITION, VR::CS, "HFS");
+            put_str(&mut obj, tags::STUDY_DATE, VR::DA, "20260101");
+            put_str(&mut obj, tags::STUDY_TIME, VR::TM, "120000");
+            put_str(&mut obj, tags::STUDY_ID, VR::SH, "PHANTOMDWI");
+            put_str(&mut obj, tags::ACCESSION_NUMBER, VR::SH, "");
+            put_str(&mut obj, tags::REFERRING_PHYSICIAN_NAME, VR::PN, "");
+            put_str(&mut obj, tags::MANUFACTURER, VR::LO, "Philips");
+            put_str(
+                &mut obj,
+                tags::IMAGE_TYPE,
+                VR::CS,
+                "ORIGINAL\\PRIMARY\\DIFFUSION",
+            );
+            put_str(&mut obj, tags::SCANNING_SEQUENCE, VR::CS, "EP");
+            put_str(&mut obj, tags::SEQUENCE_VARIANT, VR::CS, "SK");
+            put_str(&mut obj, tags::SCAN_OPTIONS, VR::CS, "");
+            put_str(&mut obj, tags::MR_ACQUISITION_TYPE, VR::CS, "2D");
+            put_str(&mut obj, tags::REPETITION_TIME, VR::DS, "4500");
+            put_str(&mut obj, tags::ECHO_TIME, VR::DS, "82");
+            put_str(&mut obj, tags::ECHO_TRAIN_LENGTH, VR::IS, "1");
+            put_str(
+                &mut obj,
+                tags::SERIES_DESCRIPTION,
+                VR::LO,
+                &cfg.series_description,
+            );
+            put_str(
+                &mut obj,
+                tags::PROTOCOL_NAME,
+                VR::LO,
+                &cfg.series_description,
+            );
+            put_str(&mut obj, tags::SERIES_NUMBER, VR::IS, "1");
+            put_str(&mut obj, tags::INSTANCE_NUMBER, VR::IS, inst.to_string());
+            put_str(
+                &mut obj,
+                tags::TEMPORAL_POSITION_IDENTIFIER,
+                VR::IS,
+                (t + 1).to_string(),
+            );
+            put_str(
+                &mut obj,
+                tags::NUMBER_OF_TEMPORAL_POSITIONS,
+                VR::IS,
+                directions.len().to_string(),
+            );
+            put_str(
+                &mut obj,
+                tags::ACQUISITION_NUMBER,
+                VR::IS,
+                (t + 1).to_string(),
+            );
+            obj.put_element(DataElement::new(
+                tags::DIFFUSION_B_VALUE,
+                VR::FD,
+                PrimitiveValue::from(bval),
+            ));
+            put_str(
+                &mut obj,
+                tags::DIFFUSION_DIRECTIONALITY,
+                VR::CS,
+                if bval == 0.0 { "NONE" } else { "DIRECTIONAL" },
+            );
+            obj.put_element(DataElement::new(
+                tags::DIFFUSION_GRADIENT_ORIENTATION,
+                VR::FD,
+                PrimitiveValue::F64(grad.to_vec().into()),
+            ));
+            put_str(
+                &mut obj,
+                tags::IMAGE_POSITION_PATIENT,
+                VR::DS,
+                format!(
+                    "{}\\{}\\{}",
+                    format_ds(cfg.origin_lps_mm[0]),
+                    format_ds(cfg.origin_lps_mm[1]),
+                    format_ds(z_lps)
+                ),
+            );
+            put_str(
+                &mut obj,
+                tags::IMAGE_ORIENTATION_PATIENT,
+                VR::DS,
+                "1\\0\\0\\0\\1\\0",
+            );
+            put_str(&mut obj, tags::SLICE_LOCATION, VR::DS, format_ds(z_lps));
+            put_str(&mut obj, tags::PIXEL_SPACING, VR::DS, &pixel_spacing_str);
+            put_str(
+                &mut obj,
+                tags::SLICE_THICKNESS,
+                VR::DS,
+                &slice_thickness_str,
+            );
+            put_str(
+                &mut obj,
+                tags::SPACING_BETWEEN_SLICES,
+                VR::DS,
+                &slice_thickness_str,
+            );
+            put_u16(&mut obj, tags::ROWS, rows_u16);
+            put_u16(&mut obj, tags::COLUMNS, cols_u16);
+            put_u16(&mut obj, tags::SAMPLES_PER_PIXEL, 1);
+            put_u16(&mut obj, tags::BITS_ALLOCATED, 16);
+            put_u16(&mut obj, tags::BITS_STORED, 16);
+            put_u16(&mut obj, tags::HIGH_BIT, 15);
+            put_u16(&mut obj, tags::PIXEL_REPRESENTATION, 0);
+            put_str(
+                &mut obj,
+                tags::PHOTOMETRIC_INTERPRETATION,
+                VR::CS,
+                "MONOCHROME2",
+            );
+            put_str(&mut obj, tags::RESCALE_SLOPE, VR::DS, "1");
+            put_str(&mut obj, tags::RESCALE_INTERCEPT, VR::DS, "0");
+            put_str(&mut obj, tags::RESCALE_TYPE, VR::LO, "US");
+            put_str(&mut obj, tags::WINDOW_CENTER, VR::DS, "600");
+            put_str(&mut obj, tags::WINDOW_WIDTH, VR::DS, "1200");
+            obj.put_element(DataElement::new(
+                tags::PIXEL_DATA,
+                VR::OW,
+                PrimitiveValue::U16(pixels.into()),
+            ));
+
+            let out_path = cfg.output_dir.join(format!("IM_{inst:04}.dcm"));
+            obj.with_meta(
+                FileMetaTableBuilder::new()
+                    .transfer_syntax(uids::EXPLICIT_VR_LITTLE_ENDIAN)
+                    .media_storage_sop_class_uid(CLASSIC_MR_IMAGE_STORAGE)
+                    .media_storage_sop_instance_uid(&sop_uid),
+            )?
+            .write_to_file(&out_path)?;
+            inst += 1;
+        }
+    }
+
+    println!(
+        "Generated 4D DWI Classic MR phantom ({} volumes x {} slices = {} files, {}x{}x{}, spacing={}x{}x{} mm) in {}",
+        directions.len(),
+        nz,
+        directions.len() * nz,
+        nx,
+        ny,
+        nz,
+        dx,
+        dy,
+        dz,
+        cfg.output_dir.display()
+    );
     Ok(())
 }
 
@@ -822,11 +1286,25 @@ fn main() -> Result<(), Box<dyn Error>> {
     let mut dims = [32usize, 32, 32];
     let mut spacing_mm = [1.0_f64, 1.0, 1.0];
     let mut origin_lps_mm = [-16.0_f64, -16.0, -16.0];
+    let mut enhanced_mr = false;
+    let mut dwi = false;
     let mut generator_flags_used = false;
 
     let mut i = 0usize;
     while i < args.len() {
         let flag = args[i].as_str();
+        if flag == "--enhanced-mr" {
+            enhanced_mr = true;
+            generator_flags_used = true;
+            i += 1;
+            continue;
+        }
+        if flag == "--dwi" {
+            dwi = true;
+            generator_flags_used = true;
+            i += 1;
+            continue;
+        }
         let next = args
             .get(i + 1)
             .ok_or_else(|| format!("missing value for {flag}"))?;
@@ -860,7 +1338,8 @@ fn main() -> Result<(), Box<dyn Error>> {
     if let Some(nifti_path) = from_nifti {
         if generator_flags_used {
             return Err(
-                "--dims, --spacing, and --origin cannot be combined with --from-nifti".into(),
+                "--dims, --spacing, --origin, --enhanced-mr, and --dwi cannot be combined with --from-nifti"
+                    .into(),
             );
         }
         return generate_from_nifti(
@@ -872,6 +1351,9 @@ fn main() -> Result<(), Box<dyn Error>> {
             &frame_uid,
         );
     }
+    if dwi && enhanced_mr {
+        return Err("--dwi and --enhanced-mr cannot be combined".into());
+    }
     let cfg = GenerateArgs {
         output_dir,
         series_description,
@@ -881,8 +1363,14 @@ fn main() -> Result<(), Box<dyn Error>> {
         dims,
         spacing_mm,
         origin_lps_mm,
+        enhanced_mr,
+        dwi,
     };
-    generate_phantom(&cfg)
+    if cfg.dwi {
+        generate_dwi_phantom(&cfg)
+    } else {
+        generate_phantom(&cfg)
+    }
 }
 
 #[cfg(test)]
@@ -902,6 +1390,8 @@ mod tests {
             dims: [32, 32, 32],
             spacing_mm: [5.0, 5.0, 5.0],
             origin_lps_mm: [-80.0, -80.0, -80.0],
+            enhanced_mr: false,
+            dwi: false,
         };
         generate_phantom(&cfg).unwrap();
 
@@ -1094,5 +1584,78 @@ mod tests {
         )
         .unwrap_err();
         assert!(err.to_string().contains("non-finite"), "got: {err}");
+    }
+
+    #[test]
+    fn generate_enhanced_mr_phantom_passes_catalog_and_stack_validation() {
+        let dir = tempfile::tempdir().unwrap();
+        let out_dir = dir.path().join("enhanced");
+        let cfg = GenerateArgs {
+            output_dir: out_dir.clone(),
+            series_description: "T1W_ENHANCED_PHANTOM".to_string(),
+            study_uid: "2.25.2000000000000000000000000000000000001".to_string(),
+            series_uid: "2.25.2000000000000000000000000000000000002".to_string(),
+            frame_uid: "2.25.2000000000000000000000000000000000003".to_string(),
+            dims: [12, 12, 6],
+            spacing_mm: [1.5, 1.5, 2.0],
+            origin_lps_mm: [-9.0, -9.0, -6.0],
+            enhanced_mr: true,
+            dwi: false,
+        };
+        generate_phantom(&cfg).unwrap();
+
+        let summary = pride_dicom::provenance::check_source_directory(&out_dir, true).unwrap();
+        assert_eq!(summary.classic_mr_count, 0);
+        assert_eq!(summary.enhanced_mr_count, 1);
+
+        let catalog = pride_dicom::catalog::DicomCatalog::scan(&out_dir).unwrap();
+        assert_eq!(catalog.series.len(), 1);
+        let frames = catalog.series.values().next().unwrap();
+        assert_eq!(frames.len(), 6);
+        let path = out_dir.join("ENHANCED_0001.dcm");
+        let validated = pride_dicom::writer::validate_reference_stack(&[path], true).unwrap();
+        assert_eq!(validated, 6);
+    }
+
+    #[test]
+    fn generate_dwi_phantom_passes_4d_validation_and_commissioning_ready() {
+        let dir = tempfile::tempdir().unwrap();
+        let out_dir = dir.path().join("dwi");
+        let cfg = GenerateArgs {
+            output_dir: out_dir.clone(),
+            series_description: "DWI_4D_PHANTOM".to_string(),
+            study_uid: "2.25.3000000000000000000000000000000000001".to_string(),
+            series_uid: "2.25.3000000000000000000000000000000000002".to_string(),
+            frame_uid: "2.25.3000000000000000000000000000000000003".to_string(),
+            dims: [12, 12, 6],
+            spacing_mm: [2.0, 2.0, 2.0],
+            origin_lps_mm: [-12.0, -12.0, -6.0],
+            enhanced_mr: false,
+            dwi: true,
+        };
+        generate_dwi_phantom(&cfg).unwrap();
+
+        let summary = pride_dicom::provenance::check_source_directory(&out_dir, false).unwrap();
+        assert_eq!(summary.classic_mr_count, 48);
+
+        let mut paths: Vec<PathBuf> = fs::read_dir(&out_dir)
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .collect();
+        paths.sort();
+        let (nz, nt) = pride_dicom::writer::validate_reference_4d_dwi_stack(&paths, false).unwrap();
+        assert_eq!((nz, nt), (6, 8));
+
+        let (_, probe) = pride_dicom::probe::probe_directory(&out_dir, false).unwrap();
+        let comm = pride_dicom::commission::analyze_probe_report(&probe);
+        let dwi_compat = comm
+            .app_compatibility
+            .iter()
+            .find(|a| a.app_id == "dwidenoise")
+            .unwrap();
+        assert_eq!(
+            dwi_compat.status,
+            pride_dicom::commission::CommissioningStatus::Ready
+        );
     }
 }

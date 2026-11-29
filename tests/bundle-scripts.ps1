@@ -366,9 +366,9 @@ required_notices = ["NOTICE\U0000002C2026.txt"]
     }
 
     # 7. -ShowPins must resolve single-source pins, layouts, and [packaging] flags dynamically from app.toml
-    #    for both existing and newly onboarded apps (degibbs, brain-extraction, musclemap, tumour-report, bison).
+    #    for both existing and newly onboarded apps (degibbs, dwidenoise, brain-extraction, musclemap, tumour-report, bison).
     $Utf8NoBom = New-Object 'System.Text.UTF8Encoding' $false
-    foreach ($CheckApp in @('totalsegmentator', 'degibbs', 'brain-extraction', 'musclemap', 'tumour-report', 'bison')) {
+    foreach ($CheckApp in @('totalsegmentator', 'degibbs', 'dwidenoise', 'brain-extraction', 'musclemap', 'tumour-report', 'bison')) {
         $AppManifestPath = Join-Path $RepoRoot (Join-Path 'apps' (Join-Path $CheckApp 'app.toml'))
         $AppManifest = (& $RunnerFull validate-manifest --manifest $AppManifestPath --json | Out-String) | ConvertFrom-Json
         $AppCli = @($AppManifest.assets | Where-Object { $_.id -eq $AppManifest.webapp.cli_asset_id })[0]

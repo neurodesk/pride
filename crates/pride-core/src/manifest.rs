@@ -131,7 +131,10 @@ pub struct WebappExtraOutputSpec {
     pub require_nonzero_voxels: bool,
 }
 
-/// Declarative single-series `dcm2niix` -> NIfTI CLI -> Classic MR DICOM pipeline (`[webapp]`).
+/// Declarative `dcm2niix` -> NIfTI CLI -> Classic MR DICOM pipeline (`[webapp]`).
+///
+/// Supports single-series 3D inputs, multi-series/multi-contrast 3D inputs via `[[inputs.roles]]`
+/// + `optional_role_args`, and 4D diffusion MRI inputs via `allow_4d_dwi = true`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct WebappPipelineSpec {
@@ -141,8 +144,14 @@ pub struct WebappPipelineSpec {
     #[serde(default = "default_dcm2niix_asset_id")]
     pub dcm2niix_asset_id: String,
     /// Direct argument vector template; placeholders MUST be whole arguments (`{input}`,
-    /// `{output_dir}`, `{output_file}`, or `{opt:<option_name>}`).
+    /// `{input:<role_id>}`, `{input_bval}` when `allow_4d_dwi = true`, `{output_dir}`,
+    /// `{output_file}`, or `{opt:<option_name>}`).
     pub args: Vec<String>,
+    /// Optional argument templates appended in declared `[[inputs.roles]]` order whenever a
+    /// matching `required = false` role is present in a multi-series export
+    /// (e.g., `flair = ["--flair", "{input:flair}"]`).
+    #[serde(default)]
+    pub optional_role_args: BTreeMap<String, Vec<String>>,
     /// Deterministic primary output target and filename selector (mapped to `[[outputs]][0]` / `S01`).
     pub output: WebappOutputSpec,
     /// Optional additional outputs produced in `{output_dir}` by the same CLI invocation
@@ -189,6 +198,10 @@ pub struct WebappPipelineSpec {
     /// one trailing `encoding = "burned-in-report"` entry.
     #[serde(default)]
     pub emit_qc_report: bool,
+    /// Opt-in flag enabling 4D diffusion MRI (`(nx, ny, nz, nt)` NIfTI + `.bval` sidecar) input
+    /// and multi-volume derived Classic MR output (e.g., Patch2Self `dwidenoise`).
+    #[serde(default)]
+    pub allow_4d_dwi: bool,
 }
 
 /// Declarative offline Windows bundle packaging and verification policy (`[packaging]`).
@@ -878,11 +891,67 @@ impl AppManifest {
             reason,
         };
 
-        if self.inputs.min_series != 1 || self.inputs.max_series != 1 {
-            return Err(fail(
-                "webapp pipeline requires inputs.min_series == 1 and inputs.max_series == 1"
-                    .to_string(),
-            ));
+        let required_roles: Vec<&InputRoleSpec> =
+            self.inputs.roles.iter().filter(|r| r.required).collect();
+        let optional_roles: BTreeSet<&str> = self
+            .inputs
+            .roles
+            .iter()
+            .filter(|r| !r.required)
+            .map(|r| r.id.as_str())
+            .collect();
+        let required_role_ids: BTreeSet<&str> =
+            required_roles.iter().map(|r| r.id.as_str()).collect();
+
+        if self.inputs.max_series > 1 {
+            if self.inputs.roles.is_empty() {
+                return Err(fail(
+                    "multi-series webapp pipeline (inputs.max_series > 1) requires declared [[inputs.roles]]"
+                        .to_string(),
+                ));
+            }
+            if required_roles.is_empty() {
+                return Err(fail(
+                    "multi-series webapp pipeline requires at least one required [[inputs.roles]] entry"
+                        .to_string(),
+                ));
+            }
+            if self.inputs.min_series < required_roles.len() {
+                return Err(fail(format!(
+                    "inputs.min_series ({}) must be >= required [[inputs.roles]] count ({})",
+                    self.inputs.min_series,
+                    required_roles.len()
+                )));
+            }
+            if self.inputs.max_series > self.inputs.roles.len() {
+                return Err(fail(format!(
+                    "inputs.max_series ({}) must be <= total declared [[inputs.roles]] count ({})",
+                    self.inputs.max_series,
+                    self.inputs.roles.len()
+                )));
+            }
+        }
+        if webapp.allow_4d_dwi {
+            if self.inputs.min_series != 1 || self.inputs.max_series != 1 {
+                return Err(fail(
+                    "webapp.allow_4d_dwi = true requires inputs.min_series == 1 and inputs.max_series == 1"
+                        .to_string(),
+                ));
+            }
+            if webapp.grid_mode != WebappGridMode::SourceSlices
+                || webapp.grid_check != WebappGridCheck::ExactInput
+            {
+                return Err(fail(
+                    "webapp.allow_4d_dwi = true requires grid_mode = \"source-slices\" and grid_check = \"exact-input\""
+                        .to_string(),
+                ));
+            }
+            if webapp.emit_qc_report {
+                return Err(fail(
+                    "webapp.allow_4d_dwi = true does not support webapp.emit_qc_report = true"
+                        .to_string(),
+                ));
+            }
         }
         let volume_output_count = 1 + webapp.extra_outputs.len();
         let expected_outputs = volume_output_count + usize::from(webapp.emit_qc_report);
@@ -901,7 +970,15 @@ impl AppManifest {
         let mut has_label_map_output = false;
         for output in &self.outputs[..volume_output_count] {
             match output.encoding {
-                OutputEncodingKind::LabelMap => has_label_map_output = true,
+                OutputEncodingKind::LabelMap => {
+                    if webapp.allow_4d_dwi {
+                        return Err(fail(format!(
+                            "webapp.allow_4d_dwi = true supports only intensity-image outputs, got label-map for '{}'",
+                            output.id
+                        )));
+                    }
+                    has_label_map_output = true;
+                }
                 OutputEncodingKind::IntensityImage => {}
                 other => {
                     return Err(fail(format!(
@@ -1021,7 +1098,37 @@ impl AppManifest {
             )?;
         }
 
-        let mut saw_input = false;
+        let validate_opt_placeholder = |arg: &str, context: &str| -> Result<()> {
+            let Some(opt_name) = arg
+                .strip_prefix("{opt:")
+                .and_then(|rest| rest.strip_suffix('}'))
+            else {
+                return Err(fail(format!(
+                    "malformed option placeholder '{arg}' in {context}"
+                )));
+            };
+            let Some(opt) = self.options.iter().find(|o| o.name == opt_name) else {
+                return Err(fail(format!(
+                    "{context} references undeclared option '{opt_name}'"
+                )));
+            };
+            if opt.allowed_values.is_empty() {
+                return Err(fail(format!(
+                    "option '{opt_name}' interpolated in {context} must define a non-empty allowed_values whitelist"
+                )));
+            }
+            for val in &opt.allowed_values {
+                if val.starts_with('-') {
+                    return Err(fail(format!(
+                        "option '{opt_name}' interpolated in {context} must not allow flag-like value '{val}'"
+                    )));
+                }
+            }
+            Ok(())
+        };
+
+        let mut saw_generic_input = false;
+        let mut saw_input_roles: BTreeSet<&str> = BTreeSet::new();
         let mut saw_output_dir = false;
         let mut saw_output_file = false;
         for arg in &webapp.args {
@@ -1031,44 +1138,101 @@ impl AppManifest {
                 ));
             }
             if arg == "{input}" {
-                saw_input = true;
+                saw_generic_input = true;
+            } else if arg == "{input_bval}" {
+                if !webapp.allow_4d_dwi {
+                    return Err(fail(
+                        "{input_bval} placeholder requires webapp.allow_4d_dwi = true".to_string(),
+                    ));
+                }
+            } else if let Some(rest) = arg.strip_prefix("{input:") {
+                let Some(role_id) = rest.strip_suffix('}') else {
+                    return Err(fail(format!(
+                        "malformed input role placeholder '{arg}' in webapp.args"
+                    )));
+                };
+                if !required_role_ids.contains(role_id) {
+                    return Err(fail(format!(
+                        "webapp.args placeholder '{arg}' must reference a declared required [[inputs.roles]] entry"
+                    )));
+                }
+                saw_input_roles.insert(role_id);
             } else if arg == "{output_dir}" {
                 saw_output_dir = true;
             } else if arg == "{output_file}" {
                 saw_output_file = true;
-            } else if let Some(rest) = arg.strip_prefix("{opt:") {
-                let Some(opt_name) = rest.strip_suffix('}') else {
-                    return Err(fail(format!(
-                        "malformed option placeholder '{arg}' in webapp.args"
-                    )));
-                };
-                let Some(opt) = self.options.iter().find(|o| o.name == opt_name) else {
-                    return Err(fail(format!(
-                        "webapp.args references undeclared option '{opt_name}'"
-                    )));
-                };
-                if opt.allowed_values.is_empty() {
-                    return Err(fail(format!(
-                        "option '{opt_name}' interpolated in webapp.args must define a non-empty allowed_values whitelist"
-                    )));
-                }
-                for val in &opt.allowed_values {
-                    if val.starts_with('-') {
-                        return Err(fail(format!(
-                            "option '{opt_name}' interpolated in webapp.args must not allow flag-like value '{val}'"
-                        )));
-                    }
-                }
+            } else if arg.starts_with("{opt:") {
+                validate_opt_placeholder(arg, "webapp.args")?;
             } else if arg.contains('{') || arg.contains('}') {
                 return Err(fail(format!(
-                    "unsupported or partial placeholder '{arg}' in webapp.args (only whole-argument {{input}}, {{output_dir}}, {{output_file}}, {{opt:<name>}} are permitted)"
+                    "unsupported or partial placeholder '{arg}' in webapp.args (only whole-argument {{input}}, {{input:<role>}}, {{input_bval}}, {{output_dir}}, {{output_file}}, {{opt:<name>}} are permitted)"
                 )));
             }
         }
-        if !saw_input {
+        if !saw_generic_input && saw_input_roles.is_empty() {
             return Err(fail(
-                "webapp.args must contain the {input} placeholder".to_string(),
+                "webapp.args must contain {input} or {input:<role>} placeholder(s)".to_string(),
             ));
+        }
+        if self.inputs.max_series > 1 {
+            if required_roles.len() > 1 && saw_generic_input {
+                return Err(fail(
+                    "multi-series webapp manifests with multiple required roles must use explicit {input:<role>} placeholders rather than {input}"
+                        .to_string(),
+                ));
+            }
+            for req in &required_roles {
+                let covered_by_generic = required_roles.len() == 1 && saw_generic_input;
+                if !covered_by_generic && !saw_input_roles.contains(req.id.as_str()) {
+                    return Err(fail(format!(
+                        "required input role '{}' is not referenced by {{input:{}}} in webapp.args",
+                        req.id, req.id
+                    )));
+                }
+            }
+        }
+        for (opt_role_id, role_args) in &webapp.optional_role_args {
+            if !optional_roles.contains(opt_role_id.as_str()) {
+                return Err(fail(format!(
+                    "webapp.optional_role_args key '{opt_role_id}' must match a declared optional (required = false) [[inputs.roles]] entry"
+                )));
+            }
+            if role_args.is_empty() {
+                return Err(fail(format!(
+                    "webapp.optional_role_args['{opt_role_id}'] must not be empty"
+                )));
+            }
+            let expected_placeholder = format!("{{input:{opt_role_id}}}");
+            let mut saw_role_input = false;
+            let ctx_name = format!("webapp.optional_role_args['{opt_role_id}']");
+            for arg in role_args {
+                if arg.is_empty() {
+                    return Err(fail(format!("{ctx_name} must not contain empty strings")));
+                }
+                if arg == &expected_placeholder {
+                    saw_role_input = true;
+                } else if arg.starts_with("{opt:") {
+                    validate_opt_placeholder(arg, &ctx_name)?;
+                } else if arg.contains('{') || arg.contains('}') {
+                    return Err(fail(format!(
+                        "unsupported placeholder '{arg}' in {ctx_name} (only '{expected_placeholder}' and {{opt:<name>}} are permitted)"
+                    )));
+                }
+            }
+            if !saw_role_input {
+                return Err(fail(format!(
+                    "{ctx_name} must include the '{expected_placeholder}' placeholder"
+                )));
+            }
+        }
+        if self.inputs.max_series > 1 {
+            for opt_role in &optional_roles {
+                if !webapp.optional_role_args.contains_key(*opt_role) {
+                    return Err(fail(format!(
+                        "optional input role '{opt_role}' in multi-series webapp manifest must declare webapp.optional_role_args.{opt_role}"
+                    )));
+                }
+            }
         }
         if expects_file {
             if !saw_output_file || saw_output_dir {
@@ -1110,9 +1274,14 @@ impl AppManifest {
                 )));
             }
             let forbidden_arg = format!("{{opt:{override_opt}}}");
-            if webapp.args.iter().any(|arg| arg == &forbidden_arg) {
+            if webapp.args.iter().any(|arg| arg == &forbidden_arg)
+                || webapp
+                    .optional_role_args
+                    .values()
+                    .any(|args| args.iter().any(|arg| arg == &forbidden_arg))
+            {
                 return Err(fail(format!(
-                    "webapp.role_override_option '{override_opt}' must not be interpolated into webapp.args"
+                    "webapp.role_override_option '{override_opt}' must not be interpolated into webapp.args or webapp.optional_role_args"
                 )));
             }
         }
@@ -2290,5 +2459,162 @@ relative_path = "dcm2niix.exe"
         // BurnedInReport output without emit_qc_report = true must fail.
         m.webapp.as_mut().unwrap().emit_qc_report = false;
         assert!(m.validate(Path::new("app.toml")).is_err());
+    }
+
+    #[test]
+    fn validates_multi_series_and_4d_dwi_webapp_manifests() {
+        let multi: AppManifest = toml::from_str(
+            r#"
+id = "bison"
+version = "0.1.0"
+runtime_tier = "portable-onnx"
+
+[pride]
+package_name = "Inline BISON Pride"
+install_dir = "inlineBisonPride"
+work_dir_name = "bison-work"
+
+[inputs]
+min_series = 1
+max_series = 2
+allow_enhanced_mr = true
+
+[[inputs.roles]]
+id = "t1"
+required = true
+exclude_hints = ["flair"]
+
+[[inputs.roles]]
+id = "flair"
+required = false
+description_hints = ["flair"]
+exclude_hints = ["t1"]
+
+[[outputs]]
+id = "tissue_labels"
+series_description = "BISON Tissue Labels"
+encoding = "label-map"
+
+[webapp]
+cli_asset_id = "bison-cli"
+args = ["--t1", "{input:t1}", "--output", "{output_dir}", "--offline"]
+image_type = "DERIVED\\PRIMARY\\OTHER\\SEGMENTATION"
+derivation_description = "BISON segmentation"
+
+[webapp.optional_role_args]
+flair = ["--flair", "{input:flair}"]
+
+[webapp.output]
+kind = "directory-stem-suffix"
+suffix = "_bison-labels.nii.gz"
+
+[packaging]
+requires_vc_runtime = true
+allowed_native_subtree = "bison"
+required_notices = ["dcm2niix.LICENSE", "bison/LICENSE"]
+
+[[assets]]
+id = "bison-cli"
+relative_path = "bison/bison.exe"
+
+[[assets]]
+id = "dcm2niix"
+relative_path = "dcm2niix.exe"
+"#,
+        )
+        .unwrap();
+        multi.validate(Path::new("app.toml")).unwrap();
+
+        // Optional role referenced directly in webapp.args must fail.
+        let mut opt_in_args = multi.clone();
+        opt_in_args
+            .webapp
+            .as_mut()
+            .unwrap()
+            .args
+            .push("{input:flair}".to_string());
+        assert!(opt_in_args.validate(Path::new("app.toml")).is_err());
+
+        // Missing optional_role_args entry for declared optional role must fail.
+        let mut missing_opt_args = multi.clone();
+        missing_opt_args
+            .webapp
+            .as_mut()
+            .unwrap()
+            .optional_role_args
+            .clear();
+        assert!(missing_opt_args.validate(Path::new("app.toml")).is_err());
+
+        // Multi-series manifest without roles must fail.
+        let mut no_roles = multi.clone();
+        no_roles.inputs.roles.clear();
+        assert!(no_roles.validate(Path::new("app.toml")).is_err());
+
+        // Valid 4D DWI manifest.
+        let dwi: AppManifest = toml::from_str(
+            r#"
+id = "dwidenoise"
+version = "0.1.0"
+runtime_tier = "portable-onnx"
+
+[pride]
+package_name = "Inline DWI Denoise Pride"
+install_dir = "inlineDwiDenoisePride"
+work_dir_name = "dwidenoise-work"
+
+[inputs]
+min_series = 1
+max_series = 1
+allow_enhanced_mr = true
+
+[[outputs]]
+id = "dwi_denoised"
+series_description = "DWI Patch2Self Denoised"
+encoding = "intensity-image"
+
+[webapp]
+cli_asset_id = "dwidenoise-cli"
+args = ["{input}", "{output_dir}", "--bval", "{input_bval}"]
+grid_mode = "source-slices"
+grid_check = "exact-input"
+image_type = "DERIVED\\PRIMARY\\DIFFUSION\\DENOISED"
+derivation_description = "Patch2Self DWI denoising"
+allow_4d_dwi = true
+
+[webapp.output]
+kind = "directory-bids-derivative"
+desc = "denoised"
+
+[packaging]
+requires_vc_runtime = false
+disallow_native_libs = true
+required_notices = ["dcm2niix.LICENSE", "dwidenoise/LICENSE"]
+
+[[assets]]
+id = "dwidenoise-cli"
+relative_path = "dwidenoise/dwidenoise.exe"
+
+[[assets]]
+id = "dcm2niix"
+relative_path = "dcm2niix.exe"
+"#,
+        )
+        .unwrap();
+        dwi.validate(Path::new("app.toml")).unwrap();
+
+        // {input_bval} without allow_4d_dwi = true must fail.
+        let mut bval_without_flag = dwi.clone();
+        bval_without_flag.webapp.as_mut().unwrap().allow_4d_dwi = false;
+        assert!(bval_without_flag.validate(Path::new("app.toml")).is_err());
+
+        // allow_4d_dwi = true with label-map output must fail.
+        let mut dwi_label = dwi.clone();
+        dwi_label.outputs[0].encoding = OutputEncodingKind::LabelMap;
+        assert!(dwi_label.validate(Path::new("app.toml")).is_err());
+
+        // allow_4d_dwi = true with nifti-grid must fail.
+        let mut dwi_nifti_grid = dwi;
+        dwi_nifti_grid.webapp.as_mut().unwrap().grid_mode = WebappGridMode::NiftiGrid;
+        assert!(dwi_nifti_grid.validate(Path::new("app.toml")).is_err());
     }
 }

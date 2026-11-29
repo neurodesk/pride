@@ -5,7 +5,7 @@ use std::io::{BufReader, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 
 use flate2::bufread::MultiGzDecoder;
-use ndarray::Array3;
+use ndarray::{Array3, Array4};
 use nifti::{InMemNiftiObject, IntoNdArray, NiftiHeader, NiftiObject, ReaderOptions};
 
 use crate::{DicomError, Result};
@@ -110,70 +110,7 @@ impl NiftiVolume {
     /// # Errors
     /// Returns [`DicomError::SymlinkRefused`], [`DicomError::Io`], or [`DicomError::Nifti`].
     pub fn read_confined_single_file(confined_root: &Path, path: &Path) -> Result<Self> {
-        // Open the staging root with platform-appropriate directory + no-follow flags so its
-        // kernel identity/path is anchored before opening the leaf file.
-        let root_handle = open_dir_nofollow(confined_root)?;
-        let rel = path
-            .strip_prefix(confined_root)
-            .map_err(|_| DicomError::Nifti {
-                path: path.to_path_buf(),
-                detail: format!("path escapes confined root '{}'", confined_root.display()),
-            })?;
-        let mut cur = confined_root.to_path_buf();
-        for comp in rel.components() {
-            match comp {
-                std::path::Component::Normal(seg) => {
-                    cur.push(seg);
-                    let meta = fs::symlink_metadata(&cur).map_err(|source| DicomError::Io {
-                        action: "inspecting NIfTI path component",
-                        path: cur.clone(),
-                        source,
-                    })?;
-                    if meta.file_type().is_symlink() {
-                        return Err(DicomError::SymlinkRefused { path: cur });
-                    }
-                }
-                _ => {
-                    return Err(DicomError::Nifti {
-                        path: path.to_path_buf(),
-                        detail: "refusing non-normal path component in confined NIfTI path"
-                            .to_string(),
-                    });
-                }
-            }
-        }
-        let mut file = open_regular_nofollow(path)?;
-
-        // Verify confinement directly from the TWO ALREADY-OPENED kernel handles (staging root
-        // directory handle and leaf file handle) without re-resolving paths on disk.
-        verify_handle_confined_within(&root_handle, &file, confined_root, path)?;
-        drop(root_handle);
-
-        let mut magic = [0_u8; 2];
-        file.read_exact(&mut magic)
-            .map_err(|source| DicomError::Io {
-                action: "reading NIfTI magic bytes",
-                path: path.to_path_buf(),
-                source,
-            })?;
-        file.seek(SeekFrom::Start(0))
-            .map_err(|source| DicomError::Io {
-                action: "rewinding NIfTI file",
-                path: path.to_path_buf(),
-                source,
-            })?;
-
-        let reader = BufReader::new(file);
-        let object = if magic == [0x1f, 0x8b] {
-            InMemNiftiObject::from_reader(MultiGzDecoder::new(reader))
-        } else {
-            InMemNiftiObject::from_reader(reader)
-        }
-        .map_err(|err| DicomError::Nifti {
-            path: path.to_path_buf(),
-            detail: format!("decoding single-file NIfTI stream: {err}"),
-        })?;
-
+        let object = read_confined_nifti_object(confined_root, path)?;
         let affine = extract_validated_nifti_affine_mm(object.header(), path)?;
         let inv_affine = invert_4x4(affine).ok_or_else(|| DicomError::Nifti {
             path: path.to_path_buf(),
@@ -370,6 +307,238 @@ impl NiftiVolume {
         }
         Some(acc as f32)
     }
+}
+
+/// 4D NIfTI volume (e.g., multi-volume diffusion MRI) with its spatial RAS affine and inverse
+/// affine in millimeters.
+#[derive(Debug, Clone)]
+pub struct NiftiVolume4d {
+    data: Array4<f32>,
+    affine: [[f64; 4]; 4],
+    inv_affine: [[f64; 4]; 4],
+}
+
+impl NiftiVolume4d {
+    /// Read a confined single-file 4D NIfTI volume (`.nii` or `.nii.gz`) strictly from an
+    /// already-verified file handle under `confined_root`.
+    ///
+    /// Rejects symbolic links / junctions, detached `.hdr`/`.img` headers, non-4D arrays, and
+    /// singular or uncoded spatial affines.
+    ///
+    /// # Errors
+    /// Returns [`DicomError::SymlinkRefused`], [`DicomError::Io`], or [`DicomError::Nifti`].
+    pub fn read_confined_single_file(confined_root: &Path, path: &Path) -> Result<Self> {
+        let object = read_confined_nifti_object(confined_root, path)?;
+        let affine = extract_validated_nifti_affine_mm(object.header(), path)?;
+        let inv_affine = invert_4x4(affine).ok_or_else(|| DicomError::Nifti {
+            path: path.to_path_buf(),
+            detail: "NIfTI affine matrix is singular".to_string(),
+        })?;
+        let dyn_vol =
+            object
+                .into_volume()
+                .into_ndarray::<f32>()
+                .map_err(|err| DicomError::Nifti {
+                    path: path.to_path_buf(),
+                    detail: err.to_string(),
+                })?;
+        let data = dyn_vol
+            .into_dimensionality::<ndarray::Ix4>()
+            .map_err(|err| DicomError::Nifti {
+                path: path.to_path_buf(),
+                detail: format!("expected 4D NIfTI volume: {err}"),
+            })?;
+        let (nx, ny, nz, nt) = data.dim();
+        if nx == 0 || ny == 0 || nz == 0 || nt < 2 {
+            return Err(DicomError::Nifti {
+                path: path.to_path_buf(),
+                detail: format!(
+                    "expected 4D NIfTI volume with non-empty spatial dims and >= 2 volumes, got ({nx}, {ny}, {nz}, {nt})"
+                ),
+            });
+        }
+        Ok(Self {
+            data,
+            affine,
+            inv_affine,
+        })
+    }
+
+    /// Construct from an in-memory 4D array `(nx, ny, nz, nt)` and a 4x4 voxel-to-RAS affine in mm.
+    ///
+    /// # Errors
+    /// Returns [`DicomError::Nifti`] if `affine` is singular or dimensions are invalid.
+    pub fn from_array(data: Array4<f32>, affine: [[f64; 4]; 4]) -> Result<Self> {
+        let (nx, ny, nz, nt) = data.dim();
+        if nx == 0 || ny == 0 || nz == 0 || nt < 2 {
+            return Err(DicomError::Nifti {
+                path: PathBuf::from("<memory>"),
+                detail: format!(
+                    "expected 4D NIfTI array with non-empty spatial dims and >= 2 volumes, got ({nx}, {ny}, {nz}, {nt})"
+                ),
+            });
+        }
+        let inv_affine = invert_4x4(affine).ok_or_else(|| DicomError::Nifti {
+            path: PathBuf::from("<memory>"),
+            detail: "affine matrix is singular".to_string(),
+        })?;
+        Ok(Self {
+            data,
+            affine,
+            inv_affine,
+        })
+    }
+
+    /// Write a 4D `f32` volume `(nx, ny, nz, nt)` to a `.nii` or `.nii.gz` file with an explicit
+    /// coded sform RAS affine in millimeters.
+    ///
+    /// # Errors
+    /// Returns [`DicomError::Nifti`] if the affine contains non-finite values or writing fails.
+    pub fn write_f32(path: &Path, data: &Array4<f32>, affine_ras_mm: [[f64; 4]; 4]) -> Result<()> {
+        if affine_ras_mm.iter().flatten().any(|v| !v.is_finite()) {
+            return Err(DicomError::Nifti {
+                path: path.to_path_buf(),
+                detail: "cannot write 4D NIfTI with non-finite affine entries".to_string(),
+            });
+        }
+        let col_step = [
+            affine_ras_mm[0][0],
+            affine_ras_mm[1][0],
+            affine_ras_mm[2][0],
+        ];
+        let row_step = [
+            affine_ras_mm[0][1],
+            affine_ras_mm[1][1],
+            affine_ras_mm[2][1],
+        ];
+        let slice_step = [
+            affine_ras_mm[0][2],
+            affine_ras_mm[1][2],
+            affine_ras_mm[2][2],
+        ];
+        let header = NiftiHeader {
+            xyzt_units: NIFTI_UNITS_MM,
+            sform_code: 1,
+            qform_code: 0,
+            pixdim: [
+                1.0,
+                norm(col_step) as f32,
+                norm(row_step) as f32,
+                norm(slice_step) as f32,
+                1.0,
+                0.0,
+                0.0,
+                0.0,
+            ],
+            srow_x: affine_ras_mm[0].map(|v| v as f32),
+            srow_y: affine_ras_mm[1].map(|v| v as f32),
+            srow_z: affine_ras_mm[2].map(|v| v as f32),
+            ..Default::default()
+        };
+        nifti::writer::WriterOptions::new(path)
+            .reference_header(&header)
+            .write_nifti(data)
+            .map_err(|err| DicomError::Nifti {
+                path: path.to_path_buf(),
+                detail: err.to_string(),
+            })
+    }
+
+    /// 4D voxel dimensions `(nx, ny, nz, nt)`.
+    pub fn shape(&self) -> (usize, usize, usize, usize) {
+        self.data.dim()
+    }
+
+    /// 4x4 voxel-to-RAS spatial affine in millimeters.
+    pub fn affine_ras_mm(&self) -> [[f64; 4]; 4] {
+        self.affine
+    }
+
+    /// Read one voxel value at `(i, j, k, t)`, returning `None` if out of bounds.
+    pub fn voxel(&self, i: usize, j: usize, k: usize, t: usize) -> Option<f32> {
+        self.data.get((i, j, k, t)).copied()
+    }
+
+    /// Extract volume index `t` as a 3D [`NiftiVolume`] sharing the validated spatial affine.
+    ///
+    /// # Errors
+    /// Returns [`DicomError::Nifti`] if `t` is out of bounds.
+    pub fn volume(&self, t: usize) -> Result<NiftiVolume> {
+        let (_, _, _, nt) = self.data.dim();
+        if t >= nt {
+            return Err(DicomError::Nifti {
+                path: PathBuf::from("<memory>"),
+                detail: format!("4D volume index {t} out of range (nt={nt})"),
+            });
+        }
+        let vol3 = self.data.index_axis(ndarray::Axis(3), t).to_owned();
+        Ok(NiftiVolume {
+            data: vol3,
+            affine: self.affine,
+            inv_affine: self.inv_affine,
+        })
+    }
+}
+
+fn read_confined_nifti_object(confined_root: &Path, path: &Path) -> Result<InMemNiftiObject> {
+    let root_handle = open_dir_nofollow(confined_root)?;
+    let rel = path
+        .strip_prefix(confined_root)
+        .map_err(|_| DicomError::Nifti {
+            path: path.to_path_buf(),
+            detail: format!("path escapes confined root '{}'", confined_root.display()),
+        })?;
+    let mut cur = confined_root.to_path_buf();
+    for comp in rel.components() {
+        match comp {
+            std::path::Component::Normal(seg) => {
+                cur.push(seg);
+                let meta = fs::symlink_metadata(&cur).map_err(|source| DicomError::Io {
+                    action: "inspecting NIfTI path component",
+                    path: cur.clone(),
+                    source,
+                })?;
+                if meta.file_type().is_symlink() {
+                    return Err(DicomError::SymlinkRefused { path: cur });
+                }
+            }
+            _ => {
+                return Err(DicomError::Nifti {
+                    path: path.to_path_buf(),
+                    detail: "refusing non-normal path component in confined NIfTI path".to_string(),
+                });
+            }
+        }
+    }
+    let mut file = open_regular_nofollow(path)?;
+
+    verify_handle_confined_within(&root_handle, &file, confined_root, path)?;
+    drop(root_handle);
+
+    let mut magic = [0_u8; 2];
+    file.read_exact(&mut magic)
+        .map_err(|source| DicomError::Io {
+            action: "reading NIfTI magic bytes",
+            path: path.to_path_buf(),
+            source,
+        })?;
+    file.seek(SeekFrom::Start(0))
+        .map_err(|source| DicomError::Io {
+            action: "rewinding NIfTI file",
+            path: path.to_path_buf(),
+            source,
+        })?;
+
+    let reader = BufReader::new(file);
+    if magic == [0x1f, 0x8b] {
+        InMemNiftiObject::from_reader(MultiGzDecoder::new(reader))
+    } else {
+        InMemNiftiObject::from_reader(reader)
+    }
+    .map_err(|err| DicomError::Nifti {
+        path: path.to_path_buf(),
+        detail: format!("decoding single-file NIfTI stream: {err}"),
+    })
 }
 
 /// Extract a validated voxel-to-RAS affine in millimeters from a NIfTI header without invoking

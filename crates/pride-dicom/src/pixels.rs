@@ -6,7 +6,7 @@ use std::path::PathBuf;
 
 use dicom::core::PrimitiveValue;
 use dicom::dictionary_std::tags;
-use dicom::object::InMemDicomObject;
+use dicom::object::{DefaultDicomObject, InMemDicomObject};
 use ndarray::Array3;
 use pride_core::manifest::TimingSource;
 
@@ -311,10 +311,25 @@ pub struct SingleVolume {
     pub geometry: StackGeometry,
     /// Decoded Philips Floating-Point signal volume with shape `(columns, rows, slices)`.
     pub data: Array3<f32>,
-    /// Ordered Classic MR source slice paths (one per slice from the first echo).
+    /// Ordered source slice paths (one per slice from the first echo).
     pub reference_slice_paths: Vec<PathBuf>,
+    /// Optional 0-based Enhanced MR frame indices aligned with `reference_slice_paths`
+    /// (`None` for Classic MR, `Some(frame_idx)` for Enhanced MR).
+    pub reference_frame_indices: Vec<Option<usize>>,
     /// Number of echoes combined (`1` for single-echo, `2` for 2-echo RSS).
     pub echo_count: usize,
+}
+
+impl SingleVolume {
+    /// Paired `(path, optional_0_based_frame_index)` selectors ordered ascending along the slice
+    /// normal for cell-exact Classic MR derivation from either Classic or Enhanced MR sources.
+    pub fn reference_frames(&self) -> Vec<(PathBuf, Option<usize>)> {
+        self.reference_slice_paths
+            .iter()
+            .cloned()
+            .zip(self.reference_frame_indices.iter().copied())
+            .collect()
+    }
 }
 
 /// Decoded multi-contrast 4D Philips FP stack (e.g. MAPSS T1rho or MAPSS T2).
@@ -326,8 +341,23 @@ pub struct MultiContrastVolume {
     pub times_ms: Vec<f64>,
     /// Per-contrast Philips Floating-Point signal volumes, each `(columns, rows, slices)`.
     pub volumes: Vec<Array3<f32>>,
-    /// Ordered Classic MR reference slice paths from the earliest contrast (`times_ms[0]`).
+    /// Ordered reference slice paths from the earliest contrast (`times_ms[0]`).
     pub earliest_contrast_slice_paths: Vec<PathBuf>,
+    /// Optional 0-based Enhanced MR frame indices aligned with `earliest_contrast_slice_paths`
+    /// (`None` for Classic MR, `Some(frame_idx)` for Enhanced MR).
+    pub earliest_contrast_frame_indices: Vec<Option<usize>>,
+}
+
+impl MultiContrastVolume {
+    /// Paired `(path, optional_0_based_frame_index)` selectors for the earliest contrast
+    /// (`times_ms[0]`), ordered ascending along the slice normal.
+    pub fn earliest_contrast_frames(&self) -> Vec<(PathBuf, Option<usize>)> {
+        self.earliest_contrast_slice_paths
+            .iter()
+            .cloned()
+            .zip(self.earliest_contrast_frame_indices.iter().copied())
+            .collect()
+    }
 }
 
 /// Estimate the contrast/echo count of a series by order-independent single-linkage clustering of
@@ -403,7 +433,28 @@ pub fn decode_classic_frame_fp(frame: &FrameRecord) -> Result<Vec<f32>> {
             sop_class: frame.sop_class_uid.clone(),
         });
     }
+    decode_frame_fp(frame)
+}
+
+/// Decode one uncompressed Classic MR or Enhanced MR frame from disk into Philips Floating-Point
+/// (FP) signal space, honoring `BitsAllocated`, `BitsStored`, `HighBit`, `PixelRepresentation`,
+/// transfer syntax endianness, `NumberOfFrames` / `frame.frame_index`, and per-frame
+/// [`crate::philips::PhilipsIntensityScaling::decode_floating_point`].
+///
+/// Returned pixels are in row-major order (`row * columns + col`) of length `rows * columns`.
+///
+/// # Errors
+/// Returns [`DicomError`] if the frame uses a compressed transfer syntax, has unsupported bit
+/// depth, out-of-range `frame_index`, truncated pixel data, or invalid scaling parameters.
+pub fn decode_frame_fp(frame: &FrameRecord) -> Result<Vec<f32>> {
     let object = open_dicom_file(&frame.path)?;
+    decode_frame_fp_from_object(frame, &object)
+}
+
+fn decode_frame_fp_from_object(
+    frame: &FrameRecord,
+    object: &DefaultDicomObject,
+) -> Result<Vec<f32>> {
     let ts_uid = object
         .meta()
         .transfer_syntax()
@@ -418,7 +469,7 @@ pub fn decode_classic_frame_fp(frame: &FrameRecord) -> Result<Vec<f32>> {
         });
     }
     let big_endian = ts_uid == EXPLICIT_VR_BIG_ENDIAN_RETIRED;
-    decode_uncompressed_pixels_fp(frame, &object, big_endian)
+    decode_uncompressed_pixels_fp(frame, object, big_endian)
 }
 
 fn decode_uncompressed_pixels_fp(
@@ -483,17 +534,77 @@ fn decode_uncompressed_pixels_fp(
         });
     }
 
+    let num_frames: usize = match frame.storage_kind {
+        MrStorageKind::ClassicMr => {
+            if frame.frame_index != 0 {
+                return Err(DicomError::InvalidAttribute {
+                    path: frame.path.clone(),
+                    attribute: "NumberOfFrames",
+                    detail: format!(
+                        "Classic MR frame_index must be 0, got {}",
+                        frame.frame_index
+                    ),
+                });
+            }
+            1
+        }
+        MrStorageKind::EnhancedMr => {
+            let nf = object
+                .element(tags::NUMBER_OF_FRAMES)
+                .ok()
+                .and_then(|el| {
+                    el.to_int::<u32>()
+                        .ok()
+                        .and_then(|v| usize::try_from(v).ok())
+                        .or_else(|| {
+                            el.to_str()
+                                .ok()
+                                .and_then(|s| s.trim().parse::<usize>().ok())
+                        })
+                })
+                .filter(|&n| n > 0)
+                .ok_or_else(|| DicomError::InvalidAttribute {
+                    path: frame.path.clone(),
+                    attribute: "NumberOfFrames",
+                    detail: "Enhanced MR image missing positive NumberOfFrames".to_string(),
+                })?;
+            if frame.frame_index >= nf {
+                return Err(DicomError::InvalidAttribute {
+                    path: frame.path.clone(),
+                    attribute: "NumberOfFrames",
+                    detail: format!(
+                        "frame_index {} out of bounds for NumberOfFrames={nf}",
+                        frame.frame_index
+                    ),
+                });
+            }
+            nf
+        }
+    };
+
     let pixel_count = usize::from(rows)
         .checked_mul(usize::from(cols))
         .ok_or_else(|| DicomError::InvalidGeometry {
             reason: format!("pixel count overflow ({rows}x{cols})"),
         })?;
+    let total_pixel_count =
+        pixel_count
+            .checked_mul(num_frames)
+            .ok_or_else(|| DicomError::InvalidGeometry {
+                reason: format!("total pixel count overflow ({rows}x{cols}x{num_frames})"),
+            })?;
     let bytes_per_sample = usize::from(bits_allocated / 8);
-    let expected_bytes =
+    let frame_bytes =
         pixel_count
             .checked_mul(bytes_per_sample)
             .ok_or_else(|| DicomError::InvalidGeometry {
                 reason: "pixel byte length overflow".to_string(),
+            })?;
+    let expected_total_bytes =
+        frame_bytes
+            .checked_mul(num_frames)
+            .ok_or_else(|| DicomError::InvalidGeometry {
+                reason: "total pixel byte length overflow".to_string(),
             })?;
 
     let pixel_el = object
@@ -529,6 +640,11 @@ fn decode_uncompressed_pixels_fp(
         Ok(fp32)
     };
 
+    let word_start = frame.frame_index * pixel_count;
+    let word_end = word_start + pixel_count;
+    let byte_start = frame.frame_index * frame_bytes;
+    let byte_end = byte_start + frame_bytes;
+
     if bits_allocated == 16 {
         // dicom-rs already decodes `VR::OW` PixelData into native-endian `PrimitiveValue::U16`
         // words even for Explicit VR Big Endian transfer syntaxes; only raw byte buffers (`VR::OB`
@@ -536,41 +652,44 @@ fn decode_uncompressed_pixels_fp(
         // Always validate payload length BEFORE reserving output memory for `pixel_count`.
         match pixel_el.value().primitive() {
             Some(PrimitiveValue::U16(words)) => {
-                if words.len() != pixel_count {
+                if words.len() != total_pixel_count {
                     return Err(DicomError::InvalidAttribute {
                         path: frame.path.clone(),
                         attribute: "PixelData",
                         detail: format!(
-                            "PixelData u16 word count {} does not match {}x{} ({pixel_count})",
+                            "PixelData u16 word count {} does not match {}x{}x{} ({total_pixel_count})",
                             words.len(),
                             rows,
-                            cols
+                            cols,
+                            num_frames
                         ),
                     });
                 }
                 let mut out = Vec::with_capacity(pixel_count);
-                for &word in words {
+                for &word in &words[word_start..word_end] {
                     out.push(decode_sample(u32::from(word))?);
                 }
                 Ok(out)
             }
             Some(PrimitiveValue::U8(raw_bytes)) => {
-                if raw_bytes.len() < expected_bytes || raw_bytes.len() > expected_bytes + 1 {
+                if raw_bytes.len() < expected_total_bytes
+                    || raw_bytes.len() > expected_total_bytes + 1
+                {
                     return Err(DicomError::InvalidAttribute {
                         path: frame.path.clone(),
                         attribute: "PixelData",
                         detail: format!(
-                            "PixelData byte length {} does not match {}x{}x{} ({} bytes)",
+                            "PixelData byte length {} does not match {}x{}x{}x{} ({expected_total_bytes} bytes)",
                             raw_bytes.len(),
                             rows,
                             cols,
                             bytes_per_sample,
-                            expected_bytes
+                            num_frames
                         ),
                     });
                 }
                 let mut out = Vec::with_capacity(pixel_count);
-                for &[b0, b1] in raw_bytes[..expected_bytes].as_chunks::<2>().0 {
+                for &[b0, b1] in raw_bytes[byte_start..byte_end].as_chunks::<2>().0 {
                     let raw_u16 = if big_endian {
                         u16::from_be_bytes([b0, b1])
                     } else {
@@ -594,22 +713,22 @@ fn decode_uncompressed_pixels_fp(
                 attribute: "PixelData",
                 detail: format!("cannot read uncompressed 8-bit PixelData bytes: {err}"),
             })?;
-        if raw_bytes.len() < expected_bytes || raw_bytes.len() > expected_bytes + 1 {
+        if raw_bytes.len() < expected_total_bytes || raw_bytes.len() > expected_total_bytes + 1 {
             return Err(DicomError::InvalidAttribute {
                 path: frame.path.clone(),
                 attribute: "PixelData",
                 detail: format!(
-                    "PixelData byte length {} does not match {}x{}x{} ({} bytes)",
+                    "PixelData byte length {} does not match {}x{}x{}x{} ({expected_total_bytes} bytes)",
                     raw_bytes.len(),
                     rows,
                     cols,
                     bytes_per_sample,
-                    expected_bytes
+                    num_frames
                 ),
             });
         }
         let mut out = Vec::with_capacity(pixel_count);
-        for &byte in &raw_bytes[..expected_bytes] {
+        for &byte in &raw_bytes[byte_start..byte_end] {
             out.push(decode_sample(u32::from(byte))?);
         }
         Ok(out)
@@ -619,13 +738,6 @@ fn decode_uncompressed_pixels_fp(
 /// Assemble a multi-contrast 4D Philips FP volume from Classic MR frames using an explicit
 /// [`TimingSource`] (never guessing or falling back between tags).
 ///
-/// Validates that:
-/// - every frame is Classic MR and carries a finite non-negative timing value (`0.0` allowed),
-/// - at least `min_contrasts` distinct timing groups exist,
-/// - every contrast group has identical slice geometry (rows, columns, orientation, spacing,
-///   `FrameOfReferenceUID`, and per-slice `ImagePositionPatient` within `0.05 mm`), and
-/// - no duplicate slice positions exist within a single contrast (rejects interleaved series).
-///
 /// # Errors
 /// Returns [`DicomError`] on missing timing, too few contrasts, geometry mismatch, or decode failure.
 pub fn assemble_multi_contrast_volume(
@@ -633,19 +745,35 @@ pub fn assemble_multi_contrast_volume(
     timing_source: TimingSource,
     min_contrasts: usize,
 ) -> Result<MultiContrastVolume> {
+    assemble_multi_contrast_volume_opts(frames, timing_source, min_contrasts, false)
+}
+
+/// Assemble a multi-contrast 4D Philips FP volume from Classic MR frames or (when
+/// `allow_enhanced_mr` is `true`) Enhanced MR multi-frame objects using an explicit
+/// [`TimingSource`] (never guessing or falling back between tags).
+///
+/// Validates that:
+/// - every frame uses the same allowed storage class (no Classic/Enhanced mixing),
+/// - every frame carries a finite non-negative timing value (`0.0` allowed),
+/// - at least `min_contrasts` distinct timing groups exist,
+/// - every contrast group has identical slice geometry (rows, columns, orientation, spacing,
+///   `FrameOfReferenceUID`, and per-slice `ImagePositionPatient` within `0.05 mm`), and
+/// - no duplicate slice positions exist within a single contrast (rejects interleaved series).
+///
+/// # Errors
+/// Returns [`DicomError`] on missing timing, too few contrasts, geometry mismatch, or decode failure.
+pub fn assemble_multi_contrast_volume_opts(
+    frames: &[FrameRecord],
+    timing_source: TimingSource,
+    min_contrasts: usize,
+    allow_enhanced_mr: bool,
+) -> Result<MultiContrastVolume> {
     if frames.is_empty() {
         return Err(DicomError::InvalidGeometry {
             reason: "multi-contrast series contains no frames".to_string(),
         });
     }
-    for frame in frames {
-        if frame.storage_kind != MrStorageKind::ClassicMr {
-            return Err(DicomError::UnsupportedSopClass {
-                path: frame.path.clone(),
-                sop_class: frame.sop_class_uid.clone(),
-            });
-        }
-    }
+    validate_homogeneous_storage_kind(frames, allow_enhanced_mr)?;
 
     let mut groups: BTreeMap<i64, Vec<(f64, &FrameRecord)>> = BTreeMap::new();
     for frame in frames {
@@ -666,8 +794,10 @@ pub fn assemble_multi_contrast_volume(
 
     let mut reference_geom: Option<StackGeometry> = None;
     let mut earliest_paths: Vec<PathBuf> = Vec::new();
+    let mut earliest_frame_indices: Vec<Option<usize>> = Vec::new();
     let mut times_ms = Vec::with_capacity(groups.len());
     let mut volumes = Vec::with_capacity(groups.len());
+    let mut file_cache: BTreeMap<PathBuf, DefaultDicomObject> = BTreeMap::new();
 
     for (group_idx, (_, entries)) in groups.into_iter().enumerate() {
         let t_min = entries
@@ -695,6 +825,10 @@ pub fn assemble_multi_contrast_volume(
         match reference_geom {
             None => {
                 earliest_paths = ordered.iter().map(|f| f.path.clone()).collect();
+                earliest_frame_indices = ordered
+                    .iter()
+                    .map(|f| (f.storage_kind == MrStorageKind::EnhancedMr).then_some(f.frame_index))
+                    .collect();
                 reference_geom = Some(geom);
             }
             Some(ref expected) => {
@@ -702,7 +836,7 @@ pub fn assemble_multi_contrast_volume(
             }
         }
 
-        let vol = decode_ordered_stack_to_array3(&ordered)?;
+        let vol = decode_ordered_stack_to_array3(&ordered, &mut file_cache)?;
         times_ms.push(t_mean);
         volumes.push(vol);
     }
@@ -718,31 +852,38 @@ pub fn assemble_multi_contrast_volume(
         times_ms,
         volumes,
         earliest_contrast_slice_paths: earliest_paths,
+        earliest_contrast_frame_indices: earliest_frame_indices,
     })
 }
 
 /// Assemble a 1-echo or 2-echo Classic MR DESS series in Philips FP signal space.
 ///
-/// When 2 echoes are present (standard 3D qDESS E1 + E2), computes the root-sum-of-squares
-/// `sqrt(e1^2 + e2^2)` voxel-wise after decoding each echo with its own Philips `ScaleSlope`.
-///
 /// # Errors
 /// Returns [`DicomError`] if the series is empty, non-Classic MR, has more than 2 echoes, or has
 /// mismatched geometry between echoes.
 pub fn assemble_dess_rss_volume(frames: &[FrameRecord]) -> Result<SingleVolume> {
+    assemble_dess_rss_volume_opts(frames, false)
+}
+
+/// Assemble a 1-echo or 2-echo Classic MR or (when `allow_enhanced_mr` is `true`) Enhanced MR DESS
+/// series in Philips FP signal space.
+///
+/// When 2 echoes are present (standard 3D qDESS E1 + E2), computes the root-sum-of-squares
+/// `sqrt(e1^2 + e2^2)` voxel-wise after decoding each echo with its own Philips `ScaleSlope`.
+///
+/// # Errors
+/// Returns [`DicomError`] if the series is empty, uses a disallowed/mixed storage class, has more
+/// than 2 echoes, or has mismatched geometry between echoes.
+pub fn assemble_dess_rss_volume_opts(
+    frames: &[FrameRecord],
+    allow_enhanced_mr: bool,
+) -> Result<SingleVolume> {
     if frames.is_empty() {
         return Err(DicomError::InvalidGeometry {
             reason: "DESS series contains no frames".to_string(),
         });
     }
-    for frame in frames {
-        if frame.storage_kind != MrStorageKind::ClassicMr {
-            return Err(DicomError::UnsupportedSopClass {
-                path: frame.path.clone(),
-                sop_class: frame.sop_class_uid.clone(),
-            });
-        }
-    }
+    validate_homogeneous_storage_kind(frames, allow_enhanced_mr)?;
 
     let grouped = split_dess_echo_groups(frames)?;
     if grouped.is_empty() || grouped.len() > 2 {
@@ -754,17 +895,23 @@ pub fn assemble_dess_rss_volume(frames: &[FrameRecord]) -> Result<SingleVolume> 
         });
     }
 
+    let mut file_cache: BTreeMap<PathBuf, DefaultDicomObject> = BTreeMap::new();
     let first_ordered = sort_frames_along_normal(&grouped[0])?;
     let geometry = StackGeometry::from_ordered_frames(&first_ordered)?;
     let reference_slice_paths: Vec<PathBuf> =
         first_ordered.iter().map(|f| f.path.clone()).collect();
-    let echo1 = decode_ordered_stack_to_array3(&first_ordered)?;
+    let reference_frame_indices: Vec<Option<usize>> = first_ordered
+        .iter()
+        .map(|f| (f.storage_kind == MrStorageKind::EnhancedMr).then_some(f.frame_index))
+        .collect();
+    let echo1 = decode_ordered_stack_to_array3(&first_ordered, &mut file_cache)?;
 
     if grouped.len() == 1 {
         return Ok(SingleVolume {
             geometry,
             data: echo1,
             reference_slice_paths,
+            reference_frame_indices,
             echo_count: 1,
         });
     }
@@ -772,7 +919,7 @@ pub fn assemble_dess_rss_volume(frames: &[FrameRecord]) -> Result<SingleVolume> 
     let second_ordered = sort_frames_along_normal(&grouped[1])?;
     let second_geom = StackGeometry::from_ordered_frames(&second_ordered)?;
     verify_matching_stack_geometry(&geometry, &second_geom, 1)?;
-    let echo2 = decode_ordered_stack_to_array3(&second_ordered)?;
+    let echo2 = decode_ordered_stack_to_array3(&second_ordered, &mut file_cache)?;
 
     let (nx, ny, nz) = echo1.dim();
     let rss = Array3::from_shape_fn((nx, ny, nz), |(c, r, k)| {
@@ -785,8 +932,37 @@ pub fn assemble_dess_rss_volume(frames: &[FrameRecord]) -> Result<SingleVolume> 
         geometry,
         data: rss,
         reference_slice_paths,
+        reference_frame_indices,
         echo_count: 2,
     })
+}
+
+fn validate_homogeneous_storage_kind(
+    frames: &[FrameRecord],
+    allow_enhanced_mr: bool,
+) -> Result<()> {
+    let mut saw_classic = false;
+    let mut saw_enhanced = false;
+    for frame in frames {
+        match frame.storage_kind {
+            MrStorageKind::ClassicMr => saw_classic = true,
+            MrStorageKind::EnhancedMr => {
+                if !allow_enhanced_mr {
+                    return Err(DicomError::UnsupportedSopClass {
+                        path: frame.path.clone(),
+                        sop_class: frame.sop_class_uid.clone(),
+                    });
+                }
+                saw_enhanced = true;
+            }
+        }
+    }
+    if saw_classic && saw_enhanced {
+        return Err(DicomError::InvalidGeometry {
+            reason: "series mixes Classic MR and Enhanced MR storage objects".to_string(),
+        });
+    }
+    Ok(())
 }
 
 fn split_dess_echo_groups(frames: &[FrameRecord]) -> Result<Vec<Vec<&FrameRecord>>> {
@@ -889,11 +1065,18 @@ fn sort_frames_along_normal<'a>(frames: &[&'a FrameRecord]) -> Result<Vec<&'a Fr
         }
         keyed.push((proj, frame));
     }
-    keyed.sort_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.path.cmp(&b.1.path)));
+    keyed.sort_by(|a, b| {
+        a.0.total_cmp(&b.0)
+            .then_with(|| a.1.path.cmp(&b.1.path))
+            .then_with(|| a.1.frame_index.cmp(&b.1.frame_index))
+    });
     Ok(keyed.into_iter().map(|(_, f)| f).collect())
 }
 
-fn decode_ordered_stack_to_array3(ordered: &[&FrameRecord]) -> Result<Array3<f32>> {
+fn decode_ordered_stack_to_array3(
+    ordered: &[&FrameRecord],
+    file_cache: &mut BTreeMap<PathBuf, DefaultDicomObject>,
+) -> Result<Array3<f32>> {
     let Some(first) = ordered.first() else {
         return Err(DicomError::InvalidGeometry {
             reason: "cannot decode empty slice stack".to_string(),
@@ -908,7 +1091,20 @@ fn decode_ordered_stack_to_array3(ordered: &[&FrameRecord]) -> Result<Array3<f32
     let slices = ordered.len();
     let mut data = Array3::<f32>::zeros((cols, rows, slices));
     for (k, frame) in ordered.iter().enumerate() {
-        let pixels = decode_classic_frame_fp(frame)?;
+        let pixels = if frame.storage_kind == MrStorageKind::EnhancedMr {
+            if !file_cache.contains_key(&frame.path) {
+                let obj = open_dicom_file(&frame.path)?;
+                file_cache.insert(frame.path.clone(), obj);
+            }
+            let obj = file_cache
+                .get(&frame.path)
+                .ok_or_else(|| DicomError::InvalidGeometry {
+                    reason: format!("missing cached Enhanced MR '{}'", frame.path.display()),
+                })?;
+            decode_frame_fp_from_object(frame, obj)?
+        } else {
+            decode_frame_fp(frame)?
+        };
         if pixels.len() != rows * cols {
             return Err(DicomError::InvalidGeometry {
                 reason: format!(
@@ -1492,7 +1688,10 @@ mod tests {
                     trigger_time_ms: None,
                     inversion_time_ms: None,
                     temporal_position: None,
+                    acquisition_number: None,
                     in_stack_position_number: None,
+                    diffusion_b_value: None,
+                    diffusion_gradient_orientation: None,
                     intensity_scaling: PhilipsIntensityScaling {
                         rescale_slope: 1.0,
                         rescale_intercept: 0.0,
@@ -1538,7 +1737,10 @@ mod tests {
             trigger_time_ms: Some((i as f64) * 10.0),
             inversion_time_ms: None,
             temporal_position: None,
+            acquisition_number: None,
             in_stack_position_number: None,
+            diffusion_b_value: None,
+            diffusion_gradient_orientation: None,
             intensity_scaling: PhilipsIntensityScaling {
                 rescale_slope: 1.0,
                 rescale_intercept: 0.0,
@@ -1679,7 +1881,10 @@ mod tests {
             trigger_time_ms: None,
             inversion_time_ms: None,
             temporal_position: None,
+            acquisition_number: None,
             in_stack_position_number: None,
+            diffusion_b_value: None,
+            diffusion_gradient_orientation: None,
             intensity_scaling: crate::philips::PhilipsIntensityScaling {
                 rescale_slope: 1.0,
                 rescale_intercept: 0.0,

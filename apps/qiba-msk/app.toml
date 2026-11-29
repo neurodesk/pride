@@ -11,9 +11,8 @@ work_dir_name = "qiba-msk-work"
 [inputs]
 min_series = 2
 max_series = 3
-# Classic MR Image Storage only for Phase 2; Enhanced MR input requires a dedicated Enhanced
-# reference writer and Phase 0 scanner verification before enabling.
-allow_enhanced_mr = false
+# Classic MR and multi-frame Enhanced MR Image Storage (per-frame Philips FP decoding + Classic MR output).
+allow_enhanced_mr = true
 
 [[inputs.roles]]
 id = "dess"
@@ -53,9 +52,9 @@ description = "DOSMA 2D U-Net segmentation checkpoint (ONNX CPU)"
 [[options]]
 name = "registration"
 default = "for-identity"
-allowed_values = ["for-identity"]
+allowed_values = ["for-identity", "rigid"]
 expose_in_xml = true
-description = "DESS-to-MAPSS alignment mode (QIBA MSK §3.7 aligns to first T1rho volume)"
+description = "DESS-to-MAPSS alignment mode (for-identity requires shared FrameOfReferenceUID; rigid runs bounded 6-DOF NCC registration)"
 
 [[options]]
 name = "laterality"

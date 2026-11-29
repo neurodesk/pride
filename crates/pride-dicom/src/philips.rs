@@ -37,6 +37,8 @@ pub const PHILIPS_MR_IMAGING_DD_005: &str = "Philips MR Imaging DD 005";
 /// Philips MR/PART private creator identifier.
 pub const PHILIPS_MR_PART: &str = "Philips MR/PART";
 
+/// Offset for `Diffusion B-Factor` (`2001,xx03`) in `Philips Imaging DD 001`.
+pub const PHILIPS_IMAGING_DIFFUSION_B_FACTOR: u8 = 0x03;
 /// Offset for `Slice Number MR` in `Philips Imaging DD 001`.
 pub const PHILIPS_IMAGING_SLICE_NUMBER: u8 = 0x0a;
 /// Offset for `Slice Orientation` in `Philips Imaging DD 001`.
@@ -52,6 +54,12 @@ pub const PHILIPS_MR_SCALE_SLOPE: u8 = 0x0e;
 pub const PHILIPS_MR_WINDOW_CENTER: u8 = 0x0f;
 /// Offset for private `Window Width` (`2005,xx10`) in `Philips MR Imaging DD 001`.
 pub const PHILIPS_MR_WINDOW_WIDTH: u8 = 0x10;
+/// Offset for `Diffusion Direction RL` (`2005,xxB0`) in `Philips MR Imaging DD 001`.
+pub const PHILIPS_MR_DIFFUSION_DIR_RL: u8 = 0xb0;
+/// Offset for `Diffusion Direction AP` (`2005,xxB1`) in `Philips MR Imaging DD 001`.
+pub const PHILIPS_MR_DIFFUSION_DIR_AP: u8 = 0xb1;
+/// Offset for `Diffusion Direction FH` (`2005,xxB2`) in `Philips MR Imaging DD 001`.
+pub const PHILIPS_MR_DIFFUSION_DIR_FH: u8 = 0xb2;
 
 /// Offsets in `Philips MR Imaging DD 005`: duplicate rescale (`0x09`/`0x0A`) and
 /// per-frame `MR Image Attributes Sequence` (`0x0F`).

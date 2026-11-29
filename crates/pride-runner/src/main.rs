@@ -24,7 +24,8 @@ use pride_core::process::{
 };
 use pride_core::{PrideError, DEFAULT_PRIDE_INPUT_ROOT};
 use pride_dicom::catalog::DicomCatalog;
-use pride_dicom::probe::probe_directory;
+use pride_dicom::commission::{analyze_probe_report, render_commissioning_summary};
+use pride_dicom::probe::{probe_directory, ProbeReport};
 use pride_dicom::provenance::check_source_directory;
 use sysinfo::{MemoryRefreshKind, RefreshKind, System};
 
@@ -115,6 +116,21 @@ enum Command {
         #[arg(long)]
         output: Option<PathBuf>,
         /// Include verbatim SeriesDescription and ProtocolName free text (OFF by default to prevent PHI leakage).
+        #[arg(long, default_value_t = false)]
+        include_free_text: bool,
+    },
+
+    /// Analyze a saved Phase 0 dicom-probe.json file OR a live exported DICOM directory and emit
+    /// an actionable scanner commissioning report (Classic vs Enhanced MR, Philips ScaleSlope,
+    /// qiba-msk timing/registration recommendations, 4D DWI readiness, and per-app matrix).
+    Commission {
+        /// Path to either a saved dicom-probe.json file or an exported DICOM_<id> directory.
+        input: PathBuf,
+        /// Optional path to write the structured JSON commissioning report.
+        #[arg(long)]
+        output: Option<PathBuf>,
+        /// When inspecting a live DICOM directory, include free-text SeriesDescription/ProtocolName
+        /// during internal role inference (OFF by default to prevent PHI leakage).
         #[arg(long, default_value_t = false)]
         include_free_text: bool,
     },
@@ -307,6 +323,57 @@ fn main() -> Result<()> {
                     );
                 }
                 None => println!("{json}"),
+            }
+        }
+        Command::Commission {
+            input,
+            output,
+            include_free_text,
+        } => {
+            let norm_input: PathBuf = input.components().collect();
+            let check_target = if norm_input.as_os_str().is_empty() {
+                input.as_path()
+            } else {
+                norm_input.as_path()
+            };
+            let meta = fs::symlink_metadata(check_target)
+                .with_context(|| format!("inspecting commissioning input {}", input.display()))?;
+            if meta.file_type().is_symlink() {
+                bail!(
+                    "refusing symbolic link commissioning input: {}",
+                    input.display()
+                );
+            }
+            let probe_report = if meta.is_dir() {
+                let (_, report) =
+                    probe_directory(&input, include_free_text).with_context(|| {
+                        format!(
+                            "probing DICOM directory {} for commissioning",
+                            input.display()
+                        )
+                    })?;
+                report
+            } else if meta.is_file() {
+                let raw = fs::read_to_string(&input)
+                    .with_context(|| format!("reading probe JSON report {}", input.display()))?;
+                serde_json::from_str::<ProbeReport>(&raw)
+                    .with_context(|| format!("parsing ProbeReport JSON from {}", input.display()))?
+            } else {
+                bail!(
+                    "commissioning input {} must be a regular JSON file or DICOM directory",
+                    input.display()
+                );
+            };
+            let commissioning = analyze_probe_report(&probe_report);
+            print!("{}", render_commissioning_summary(&commissioning));
+            if let Some(out_path) = output {
+                let json = serde_json::to_string_pretty(&commissioning)
+                    .context("serializing commissioning report to JSON")?;
+                write_new_file_no_overwrite(&out_path, format!("{json}\n").as_bytes())
+                    .with_context(|| {
+                        format!("writing commissioning report to {}", out_path.display())
+                    })?;
+                println!("Wrote commissioning report JSON -> {}", out_path.display());
             }
         }
         Command::Run {
@@ -1575,6 +1642,33 @@ fn elapsed_ms(start: Instant) -> u64 {
     u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX)
 }
 
+fn write_new_file_no_overwrite(path: &Path, content: &[u8]) -> Result<()> {
+    reject_if_symlink(path)?;
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            fs::create_dir_all(parent)
+                .with_context(|| format!("creating parent directory for {}", path.display()))?;
+        }
+    }
+    let mut file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(path)
+        .map_err(|err| {
+            if err.kind() == std::io::ErrorKind::AlreadyExists {
+                anyhow!(
+                    "refusing to overwrite existing output file {}",
+                    path.display()
+                )
+            } else {
+                anyhow!("creating output file {}: {err}", path.display())
+            }
+        })?;
+    std::io::Write::write_all(&mut file, content)
+        .with_context(|| format!("writing output file {}", path.display()))?;
+    Ok(())
+}
+
 fn append_log_tail_to_error(err: anyhow::Error, log_path: &Path) -> anyhow::Error {
     if let Ok(text) = fs::read_to_string(log_path) {
         let trimmed = text.trim();
@@ -2470,7 +2564,10 @@ mod tests {
             trigger_time_ms: None,
             inversion_time_ms: None,
             temporal_position: None,
+            acquisition_number: None,
             in_stack_position_number: None,
+            diffusion_b_value: None,
+            diffusion_gradient_orientation: None,
             intensity_scaling: pride_dicom::philips::PhilipsIntensityScaling {
                 rescale_slope: 1.0,
                 rescale_intercept: 0.0,
@@ -2584,5 +2681,107 @@ mod tests {
 
         // Once exclusive lock is released, job launches succeed again.
         let _g3 = LifecycleReadGuard::acquire(&bundle_dir).unwrap();
+    }
+
+    #[test]
+    fn commission_analyzes_probe_json_and_live_dicom_dir_identically() {
+        use dicom::core::{DataElement, PrimitiveValue, VR};
+        use dicom::dictionary_std::{tags, uids};
+        use dicom::object::{FileMetaTableBuilder, InMemDicomObject};
+        use pride_dicom::CLASSIC_MR_IMAGE_STORAGE;
+
+        let temp = tempfile::tempdir().unwrap();
+        let dcm_dir = temp.path().join("DICOM_COMM");
+        fs::create_dir_all(&dcm_dir).unwrap();
+        for (idx, z) in [0.0_f64, 2.0].iter().enumerate() {
+            let sop = format!("2.25.8801.{}", idx + 1);
+            let mut obj = InMemDicomObject::new_empty();
+            for (tag, vr, val) in [
+                (tags::SOP_CLASS_UID, VR::UI, CLASSIC_MR_IMAGE_STORAGE),
+                (tags::SOP_INSTANCE_UID, VR::UI, sop.as_str()),
+                (tags::STUDY_INSTANCE_UID, VR::UI, "2.25.8800"),
+                (tags::SERIES_INSTANCE_UID, VR::UI, "2.25.8801"),
+                (tags::FRAME_OF_REFERENCE_UID, VR::UI, "2.25.8802"),
+                (tags::MODALITY, VR::CS, "MR"),
+                (tags::PATIENT_ID, VR::LO, "COMM_01"),
+                (tags::PATIENT_NAME, VR::PN, "COMM^TEST"),
+                (tags::SERIES_DESCRIPTION, VR::LO, "3D_T1_TFE"),
+                (tags::IMAGE_TYPE, VR::CS, "ORIGINAL\\PRIMARY\\M_FFE"),
+                (tags::SCANNING_SEQUENCE, VR::CS, "GR"),
+                (tags::SEQUENCE_VARIANT, VR::CS, "SP"),
+                (tags::SCAN_OPTIONS, VR::CS, ""),
+                (tags::MR_ACQUISITION_TYPE, VR::CS, "3D"),
+                (tags::REPETITION_TIME, VR::DS, "8.0"),
+                (tags::ECHO_TIME, VR::DS, "3.5"),
+                (tags::ECHO_TRAIN_LENGTH, VR::IS, "1"),
+                (tags::IMAGE_ORIENTATION_PATIENT, VR::DS, "1\\0\\0\\0\\1\\0"),
+                (tags::PIXEL_SPACING, VR::DS, "1.0\\1.0"),
+                (tags::SLICE_THICKNESS, VR::DS, "2.0"),
+                (tags::PHOTOMETRIC_INTERPRETATION, VR::CS, "MONOCHROME2"),
+                (tags::RESCALE_SLOPE, VR::DS, "1"),
+                (tags::RESCALE_INTERCEPT, VR::DS, "0"),
+                (tags::RESCALE_TYPE, VR::LO, "US"),
+            ] {
+                obj.put_element(DataElement::new(tag, vr, PrimitiveValue::from(val)));
+            }
+            obj.put_element(DataElement::new(
+                tags::IMAGE_POSITION_PATIENT,
+                VR::DS,
+                PrimitiveValue::from(format!("0\\0\\{z}")),
+            ));
+            for (tag, val) in [
+                (tags::ROWS, 4_u16),
+                (tags::COLUMNS, 4_u16),
+                (tags::SAMPLES_PER_PIXEL, 1_u16),
+                (tags::BITS_ALLOCATED, 16_u16),
+                (tags::BITS_STORED, 16_u16),
+                (tags::HIGH_BIT, 15_u16),
+                (tags::PIXEL_REPRESENTATION, 0_u16),
+            ] {
+                obj.put_element(DataElement::new(tag, VR::US, PrimitiveValue::from(val)));
+            }
+            obj.put_element(DataElement::new(
+                tags::PIXEL_DATA,
+                VR::OW,
+                PrimitiveValue::U16(vec![400_u16; 16].into()),
+            ));
+            obj.with_meta(
+                FileMetaTableBuilder::new()
+                    .transfer_syntax(uids::EXPLICIT_VR_LITTLE_ENDIAN)
+                    .media_storage_sop_class_uid(CLASSIC_MR_IMAGE_STORAGE)
+                    .media_storage_sop_instance_uid(&sop),
+            )
+            .unwrap()
+            .write_to_file(dcm_dir.join(format!("IM_{:04}.dcm", idx + 1)))
+            .unwrap();
+        }
+
+        let (_, probe_report) = probe_directory(&dcm_dir, false).unwrap();
+        let probe_json = temp.path().join("dicom-probe.json");
+        fs::write(
+            &probe_json,
+            serde_json::to_string_pretty(&probe_report).unwrap(),
+        )
+        .unwrap();
+
+        let from_dir = analyze_probe_report(&probe_report);
+        let reparsed: ProbeReport =
+            serde_json::from_str(&fs::read_to_string(&probe_json).unwrap()).unwrap();
+        let from_json = analyze_probe_report(&reparsed);
+        assert_eq!(from_dir, from_json);
+        assert_eq!(from_json.schema_version, 1);
+        assert!(from_json.shared_frame_of_reference);
+        assert_eq!(from_json.recommended_qiba_registration, "for-identity");
+        let summary = render_commissioning_summary(&from_json);
+        assert!(summary.contains("[READY  ] bison"));
+
+        // Verify commissioning JSON output refuses to overwrite an existing file.
+        let comm_out = temp.path().join("commissioning.json");
+        write_new_file_no_overwrite(&comm_out, b"{}\n").unwrap();
+        let err = write_new_file_no_overwrite(&comm_out, b"{}\n").unwrap_err();
+        assert!(
+            format!("{err:#}").contains("refusing to overwrite"),
+            "expected overwrite refusal, got: {err:#}"
+        );
     }
 }

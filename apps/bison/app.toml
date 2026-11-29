@@ -10,13 +10,33 @@ work_dir_name = "bison-work"
 
 [inputs]
 min_series = 1
-max_series = 1
+max_series = 2
 allow_enhanced_mr = true
+
+[[inputs.roles]]
+id = "t1"
+required = true
+exclude_hints = ["flair", "t2_flair", "dark_fluid", "dark-fluid", "t2w"]
+min_contrasts = 1
+
+[[inputs.roles]]
+id = "flair"
+required = false
+description_hints = ["flair", "t2_flair", "dark_fluid", "dark-fluid"]
+exclude_hints = ["t1", "t1w", "mprage", "t1_tfe", "t1_ffe", "t1_flair"]
+min_contrasts = 1
 
 [self_check]
 command = "bison/bison.exe"
 args = ["self-check"]
 min_free_ram_mib = 6144
+
+[[options]]
+name = "allow_any_series_description"
+default = "false"
+allowed_values = ["false", "true"]
+expose_in_xml = false
+description = "Bypass SeriesDescription/ProtocolName role hints for single-series non-standard site naming"
 
 [[outputs]]
 id = "tissue_labels"
@@ -36,16 +56,20 @@ encoding = "burned-in-report"
 [webapp]
 cli_asset_id = "bison-cli"
 dcm2niix_asset_id = "dcm2niix"
-args = ["--t1", "{input}", "--output", "{output_dir}", "--offline"]
+args = ["--t1", "{input:t1}", "--output", "{output_dir}", "--offline"]
 grid_mode = "source-slices"
 grid_check = "exact-input"
 image_type = "DERIVED\\PRIMARY\\OTHER\\SEGMENTATION"
-derivation_description = "Derived from Neurodesk BISON (T1w 8-class brain tissue segmentation); unsigned 16-bit label map"
+derivation_description = "Derived from Neurodesk BISON (T1w 8-class / T1w+FLAIR 9-class WMH brain tissue segmentation); unsigned 16-bit label map"
 min_in_bounds_percent = 50
 require_nonzero_voxels = true
 timeout_secs = 3600
 archive_layout = "single-top-dir"
+role_override_option = "allow_any_series_description"
 emit_qc_report = true
+
+[webapp.optional_role_args]
+flair = ["--flair", "{input:flair}"]
 
 [webapp.output]
 kind = "directory-stem-suffix"

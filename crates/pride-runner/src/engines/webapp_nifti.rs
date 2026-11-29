@@ -14,7 +14,7 @@ use std::time::Duration;
 
 use anyhow::{bail, Context, Result};
 use pride_core::manifest::{
-    expand_derivation_description, is_safe_nifti_filename, strip_nifti_extension_ci,
+    expand_derivation_description, is_safe_nifti_filename, strip_nifti_extension_ci, InputRoleSpec,
     OutputEncodingKind, WebappGridCheck, WebappGridMode, WebappOutputSpec, WebappPipelineSpec,
 };
 use pride_core::paths::strip_windows_verbatim;
@@ -27,14 +27,16 @@ use pride_core::roles::{
     assign_input_roles, assign_input_roles_ignoring_description_hints, SeriesRoleCandidate,
 };
 use pride_dicom::catalog::MrStorageKind;
-use pride_dicom::grid::{norm, NiftiVolume};
+use pride_dicom::grid::{norm, NiftiVolume, NiftiVolume4d};
+use pride_dicom::pixels::estimate_series_contrast_count;
 use pride_dicom::qc_report::{
     render_segmentation_qc_report_512, summarize_label_volume, QC_REPORT_HEIGHT, QC_REPORT_WIDTH,
 };
 use pride_dicom::writer::{
-    validate_derived_classic_mr_files_for_mode, validate_reference_stack,
-    write_burned_in_classic_report_with_uid, write_derived_classic_series_with_report_opts,
-    write_nifti_grid_classic_series_aligned_opts, DerivedOutputMode,
+    validate_derived_classic_mr_files_for_mode, validate_reference_4d_dwi_stack,
+    validate_reference_stack, write_burned_in_classic_report_with_uid,
+    write_derived_4d_dwi_classic_series_with_report, write_derived_classic_series_with_report_opts,
+    write_nifti_grid_classic_series_aligned_opts, DerivedOutputMode, DwiVolumeMatchSpec,
 };
 
 use super::{resolve_bundled_asset, EngineContext, EngineOutcome};
@@ -73,106 +75,211 @@ pub fn run(ctx: &EngineContext<'_>) -> Result<EngineOutcome> {
         &webapp.dcm2niix_asset_id,
     )?);
 
-    if ctx.catalog.series.len() != 1 {
+    let series_count = ctx.catalog.series.len();
+    if series_count < ctx.manifest.inputs.min_series
+        || series_count > ctx.manifest.inputs.max_series
+    {
         bail!(
-            "app '{}' expects exactly 1 exported Classic MR series; found {}",
+            "app '{}' expects {}..={} exported MR series; found {series_count}",
             ctx.manifest.id,
-            ctx.catalog.series.len()
+            ctx.manifest.inputs.min_series,
+            ctx.manifest.inputs.max_series
         );
     }
-    let Some((series_uid, frames)) = ctx.catalog.series.iter().next() else {
-        bail!(
-            "app '{}' export catalog contains no MR series",
-            ctx.manifest.id
-        );
-    };
     let role_override_active = webapp.role_override_option.as_deref().filter(|opt_name| {
         ctx.resolved_options
             .get(*opt_name)
             .is_some_and(|v| v == "true")
     });
-    if !ctx.manifest.inputs.roles.is_empty() {
-        let first = frames.first();
-        let candidate = SeriesRoleCandidate {
-            series_uid: series_uid.clone(),
-            series_description: first.and_then(|f| f.series_description.clone()),
-            protocol_name: first.and_then(|f| f.protocol_name.clone()),
-            contrast_count: 1,
-        };
-        if let Some(opt_name) = role_override_active {
-            assign_input_roles_ignoring_description_hints(
+
+    // Assign exported series to declared [[inputs.roles]] (or sole implicit primary series).
+    let (primary_role_id, assigned_role_order): (String, Vec<(String, String)>) = if !ctx
+        .manifest
+        .inputs
+        .roles
+        .is_empty()
+    {
+        let candidates: Vec<SeriesRoleCandidate> = ctx
+            .catalog
+            .series
+            .iter()
+            .map(|(uid, frames)| {
+                let first = frames.first();
+                SeriesRoleCandidate {
+                    series_uid: uid.clone(),
+                    series_description: first.and_then(|f| f.series_description.clone()),
+                    protocol_name: first.and_then(|f| f.protocol_name.clone()),
+                    contrast_count: estimate_series_contrast_count(frames).max(1),
+                }
+            })
+            .collect();
+        let assigned_map = if let Some(opt_name) = role_override_active {
+            let map = assign_input_roles_ignoring_description_hints(
                 &ctx.manifest.inputs.roles,
-                &[candidate],
+                &candidates,
             )
             .with_context(|| {
                 format!(
-                    "matching structural [[inputs.roles]] requirements for series '{}' in app '{}' (with {}=true)",
-                    series_uid, ctx.manifest.id, opt_name
+                    "matching structural [[inputs.roles]] requirements for app '{}' (with {}=true)",
+                    ctx.manifest.id, opt_name
                 )
             })?;
             ctx.role_override_applied.store(true, Ordering::Relaxed);
             eprintln!(
-                "WARNING: app '{}' bypassed [[inputs.roles]] description/protocol hint matching for series '{}' because {}=true was explicitly set",
-                ctx.manifest.id, series_uid, opt_name
-            );
+                    "WARNING: app '{}' bypassed [[inputs.roles]] description/protocol hint matching because {}=true was explicitly set",
+                    ctx.manifest.id, opt_name
+                );
+            map
         } else {
-            assign_input_roles(&ctx.manifest.inputs.roles, &[candidate]).with_context(|| {
+            assign_input_roles(&ctx.manifest.inputs.roles, &candidates).with_context(|| {
                 format!(
-                    "matching exported series '{}' against declared [[inputs.roles]] for app '{}'",
-                    series_uid, ctx.manifest.id
+                    "matching exported series against declared [[inputs.roles]] for app '{}'",
+                    ctx.manifest.id
+                )
+            })?
+        };
+        let primary = ctx
+            .manifest
+            .inputs
+            .roles
+            .iter()
+            .find(|r| r.required)
+            .map(|r| r.id.clone())
+            .ok_or_else(|| {
+                anyhow::anyhow!(
+                    "app '{}' declares [[inputs.roles]] with no required primary role",
+                    ctx.manifest.id
+                )
+            })?;
+        let ordered: Vec<(String, String)> = ctx
+            .manifest
+            .inputs
+            .roles
+            .iter()
+            .filter_map(|r| {
+                assigned_map
+                    .get(&r.id)
+                    .map(|uid| (r.id.clone(), uid.clone()))
+            })
+            .collect();
+        (primary, ordered)
+    } else {
+        let Some((series_uid, _)) = ctx.catalog.series.iter().next() else {
+            bail!(
+                "app '{}' export catalog contains no MR series",
+                ctx.manifest.id
+            );
+        };
+        (
+            "primary".to_string(),
+            vec![("primary".to_string(), series_uid.clone())],
+        )
+    };
+
+    let allow_enhanced_mr = ctx.manifest.inputs.allow_enhanced_mr;
+    let mut role_slices_map: BTreeMap<String, Vec<PathBuf>> = BTreeMap::new();
+    let mut role_storage_kinds: BTreeMap<String, &'static str> = BTreeMap::new();
+    let mut expected_study_uid: Option<String> = None;
+
+    for (role_id, series_uid) in &assigned_role_order {
+        let frames = ctx.catalog.series.get(series_uid).ok_or_else(|| {
+            anyhow::anyhow!(
+                "assigned series '{series_uid}' for role '{role_id}' missing from catalog"
+            )
+        })?;
+        if let Some(first) = frames.first() {
+            match &expected_study_uid {
+                Some(prev) if prev != &first.study_instance_uid => {
+                    bail!(
+                        "app '{}' exported series '{series_uid}' has conflicting StudyInstanceUID '{}' (expected '{prev}')",
+                        ctx.manifest.id,
+                        first.study_instance_uid
+                    );
+                }
+                None => expected_study_uid = Some(first.study_instance_uid.clone()),
+                _ => {}
+            }
+        }
+        let mut ref_slices = Vec::with_capacity(frames.len());
+        let mut seen_paths = BTreeSet::new();
+        let mut saw_classic = false;
+        let mut saw_enhanced = false;
+        for frame in frames {
+            match frame.storage_kind {
+                MrStorageKind::ClassicMr => saw_classic = true,
+                MrStorageKind::EnhancedMr => {
+                    if !allow_enhanced_mr {
+                        bail!(
+                            "app '{}' requires Classic MR Image Storage; found {:?} at {}",
+                            ctx.manifest.id,
+                            frame.storage_kind,
+                            frame.path.display()
+                        );
+                    }
+                    saw_enhanced = true;
+                }
+            }
+            if seen_paths.insert(frame.path.clone()) {
+                ref_slices.push(frame.path.clone());
+            }
+        }
+        if saw_classic && saw_enhanced {
+            bail!(
+                "app '{}' exported series '{}' (role '{}') mixes Classic MR and Enhanced MR storage objects",
+                ctx.manifest.id,
+                series_uid,
+                role_id
+            );
+        }
+        ref_slices.sort();
+        if ref_slices.is_empty() {
+            bail!(
+                "no MR reference files found for role '{}' in app '{}'",
+                role_id,
+                ctx.manifest.id
+            );
+        }
+        let kind_label = if saw_enhanced {
+            "enhanced-mr"
+        } else {
+            "classic-mr"
+        };
+
+        // Fail fast BEFORE invoking dcm2niix or long-running webapp inference.
+        if webapp.allow_4d_dwi {
+            validate_reference_4d_dwi_stack(&ref_slices, allow_enhanced_mr).with_context(|| {
+                format!(
+                    "validating 4D DWI reference {} stack before invoking dcm2niix / '{}'",
+                    kind_label, ctx.manifest.id
+                )
+            })?;
+        } else {
+            validate_reference_stack(&ref_slices, allow_enhanced_mr).with_context(|| {
+                format!(
+                    "validating reference {} stack for role '{}' before invoking dcm2niix / '{}'",
+                    kind_label, role_id, ctx.manifest.id
                 )
             })?;
         }
+        role_slices_map.insert(role_id.clone(), ref_slices);
+        role_storage_kinds.insert(role_id.clone(), kind_label);
     }
-    let allow_enhanced_mr = ctx.manifest.inputs.allow_enhanced_mr;
-    let mut reference_slices = Vec::with_capacity(frames.len());
-    let mut seen_paths = BTreeSet::new();
-    let mut saw_classic = false;
-    let mut saw_enhanced = false;
-    for frame in frames {
-        match frame.storage_kind {
-            MrStorageKind::ClassicMr => saw_classic = true,
-            MrStorageKind::EnhancedMr => {
-                if !allow_enhanced_mr {
-                    bail!(
-                        "app '{}' requires Classic MR Image Storage; found {:?} at {}",
-                        ctx.manifest.id,
-                        frame.storage_kind,
-                        frame.path.display()
-                    );
-                }
-                saw_enhanced = true;
-            }
-        }
-        if seen_paths.insert(frame.path.clone()) {
-            reference_slices.push(frame.path.clone());
-        }
-    }
-    if saw_classic && saw_enhanced {
-        bail!(
-            "app '{}' exported series '{}' mixes Classic MR and Enhanced MR storage objects",
-            ctx.manifest.id,
-            series_uid
-        );
-    }
-    reference_slices.sort();
-    if reference_slices.is_empty() {
-        bail!("no MR reference files found for app '{}'", ctx.manifest.id);
-    }
-    let input_storage_kind = if saw_enhanced {
-        "enhanced-mr"
-    } else {
-        "classic-mr"
-    };
 
-    // Fail fast BEFORE invoking dcm2niix or long-running webapp inference on multi-stack,
-    // multi-dynamic, mixed-echo, incomplete-concatenation, or geometrically invalid MR inputs.
-    validate_reference_stack(&reference_slices, allow_enhanced_mr).with_context(|| {
-        format!(
-            "validating reference {} stack before invoking dcm2niix / '{}'",
-            input_storage_kind, ctx.manifest.id
-        )
-    })?;
+    let expected_study_uid = expected_study_uid
+        .ok_or_else(|| anyhow::anyhow!("app '{}' input series has no frames", ctx.manifest.id))?;
+    let reference_slices = role_slices_map
+        .get(&primary_role_id)
+        .ok_or_else(|| {
+            anyhow::anyhow!(
+                "primary role '{primary_role_id}' reference slices missing for app '{}'",
+                ctx.manifest.id
+            )
+        })?
+        .clone();
+    let input_storage_kind = role_storage_kinds
+        .get(&primary_role_id)
+        .copied()
+        .unwrap_or("classic-mr");
 
     let child_tmp = ctx.workspace.work_dir.join("tmp");
     fs::create_dir(&child_tmp).with_context(|| {
@@ -189,58 +296,155 @@ pub fn run(ctx: &EngineContext<'_>) -> Result<EngineOutcome> {
         (OsStr::new("TMPDIR"), child_tmp_cli.as_os_str()),
     ];
 
-    let nifti_dir = ctx.workspace.work_dir.join("nifti");
-    fs::create_dir(&nifti_dir)
-        .with_context(|| format!("creating exclusive {}", nifti_dir.display()))?;
-    let nifti_dir_cli = strip_windows_verbatim(&nifti_dir);
-    let export_dir_cli = strip_windows_verbatim(ctx.export_dir);
-    let dcm2niix_log = ctx.workspace.work_dir.join("dcm2niix.log");
+    let nifti_root = ctx.workspace.work_dir.join("nifti");
+    fs::create_dir(&nifti_root)
+        .with_context(|| format!("creating exclusive {}", nifti_root.display()))?;
     // Ignore host dcm2niix defaults (-g i) and use built-in compression (-z i).
-    // For IntensityImage outputs (e.g. N4, SynthSR), disable Philips precise float scaling (-p n)
-    // so derived intensity ranges stay in native scanner display units rather than sub-unit FP
-    // values that compress against the DICOM WindowWidth >= 1 floor.
+    // For IntensityImage outputs (e.g. N4, SynthSR, dwidenoise), disable Philips precise float
+    // scaling (-p n) so derived intensity ranges stay in native scanner display units rather than
+    // sub-unit FP values that compress against the DICOM WindowWidth >= 1 floor.
     let philips_precise_flag = match output_spec.encoding {
         OutputEncodingKind::IntensityImage => "n",
         _ => "y",
     };
-    let dcm2niix_status = run_captured_status_with_env_and_timeout(
-        &dcm2niix_exe,
-        [
+
+    let mut role_niftis_cli: BTreeMap<String, PathBuf> = BTreeMap::new();
+    let mut primary_input_nifti: Option<PathBuf> = None;
+    let mut primary_input_3d: Option<NiftiVolume> = None;
+    let mut primary_input_4d: Option<NiftiVolume4d> = None;
+    let mut input_bval_cli: Option<PathBuf> = None;
+    let mut input_bvals: Option<Vec<f64>> = None;
+    let mut input_bvecs: Option<Vec<[f64; 3]>> = None;
+
+    let multi_series_mode = assigned_role_order.len() > 1;
+    let role_dicom_root = if multi_series_mode {
+        let dir = ctx.workspace.work_dir.join("role-dicom");
+        fs::create_dir(&dir).with_context(|| format!("creating exclusive {}", dir.display()))?;
+        Some(dir)
+    } else {
+        None
+    };
+
+    for (role_id, _) in &assigned_role_order {
+        let (role_dcm_dir, role_nifti_dir, dcm2niix_log) = if multi_series_mode {
+            let dcm_dir = role_dicom_root
+                .as_ref()
+                .ok_or_else(|| anyhow::anyhow!("missing role-dicom staging root"))?
+                .join(role_id);
+            fs::create_dir(&dcm_dir)
+                .with_context(|| format!("creating exclusive {}", dcm_dir.display()))?;
+            let slices = role_slices_map
+                .get(role_id)
+                .ok_or_else(|| anyhow::anyhow!("missing validated slices for role '{role_id}'"))?;
+            for (idx, src) in slices.iter().enumerate() {
+                let dst = dcm_dir.join(format!("F{:04}.dcm", idx + 1));
+                fs::copy(src, &dst).with_context(|| {
+                    format!(
+                        "staging DICOM '{}' for role '{}' into {}",
+                        src.display(),
+                        role_id,
+                        dst.display()
+                    )
+                })?;
+            }
+            let out_dir = nifti_root.join(role_id);
+            fs::create_dir(&out_dir)
+                .with_context(|| format!("creating exclusive {}", out_dir.display()))?;
+            let log = ctx
+                .workspace
+                .work_dir
+                .join(format!("dcm2niix-{role_id}.log"));
+            (dcm_dir, out_dir, log)
+        } else {
+            (
+                ctx.export_dir.to_path_buf(),
+                nifti_root.clone(),
+                ctx.workspace.work_dir.join("dcm2niix.log"),
+            )
+        };
+
+        let role_nifti_dir_cli = strip_windows_verbatim(&role_nifti_dir);
+        let role_dcm_dir_cli = strip_windows_verbatim(&role_dcm_dir);
+        let mut dcm_args: Vec<&OsStr> = vec![
             OsStr::new("-g"),
             OsStr::new("i"),
             OsStr::new("-z"),
             OsStr::new("i"),
             OsStr::new("-p"),
             OsStr::new(philips_precise_flag),
+        ];
+        if webapp.allow_4d_dwi {
+            dcm_args.push(OsStr::new("-b"));
+            dcm_args.push(OsStr::new("y"));
+        }
+        dcm_args.extend_from_slice(&[
             OsStr::new("-o"),
-            nifti_dir_cli.as_os_str(),
+            role_nifti_dir_cli.as_os_str(),
             OsStr::new("-f"),
             OsStr::new("input"),
-            export_dir_cli.as_os_str(),
-        ],
-        &child_envs,
-        CHILD_ENV_SCRUB_LIST,
-        &dcm2niix_log,
-        Some(DEFAULT_ENGINE_TIMEOUT),
-    )
-    .context("converting DICOM series to NIfTI with dcm2niix")?;
-    if !dcm2niix_status.success() {
-        bail!(
-            "dcm2niix failed with {dcm2niix_status}; see {}",
-            dcm2niix_log.display()
-        );
+            role_dcm_dir_cli.as_os_str(),
+        ]);
+
+        let dcm2niix_status = run_captured_status_with_env_and_timeout(
+            &dcm2niix_exe,
+            dcm_args,
+            &child_envs,
+            CHILD_ENV_SCRUB_LIST,
+            &dcm2niix_log,
+            Some(DEFAULT_ENGINE_TIMEOUT),
+        )
+        .with_context(|| format!("converting DICOM series for role '{role_id}' with dcm2niix"))?;
+        if !dcm2niix_status.success() {
+            bail!(
+                "dcm2niix failed for role '{role_id}' with {dcm2niix_status}; see {}",
+                dcm2niix_log.display()
+            );
+        }
+
+        let role_nifti = find_single_nifti(&role_nifti_dir)?;
+        if webapp.allow_4d_dwi {
+            let vol_4d = NiftiVolume4d::read_confined_single_file(&role_nifti_dir, &role_nifti)
+                .with_context(|| {
+                    format!(
+                        "validating 4D DWI dcm2niix NIfTI {} before invoking '{}'",
+                        role_nifti.display(),
+                        ctx.manifest.id
+                    )
+                })?;
+            let nt = vol_4d.shape().3;
+            let (bval_path, parsed_bvals) = find_and_parse_bval(&role_nifti_dir, &role_nifti, nt)?;
+            let parsed_bvecs = find_and_parse_optional_bvec(&role_nifti_dir, &role_nifti, nt)?;
+            input_bval_cli = Some(strip_windows_verbatim(&bval_path));
+            input_bvals = Some(parsed_bvals);
+            input_bvecs = parsed_bvecs;
+            primary_input_4d = Some(vol_4d);
+        } else {
+            let vol_3d = NiftiVolume::read_confined_single_file(&role_nifti_dir, &role_nifti)
+                .with_context(|| {
+                    format!(
+                        "validating dcm2niix NIfTI output {} for role '{}' before invoking '{}'",
+                        role_nifti.display(),
+                        role_id,
+                        ctx.manifest.id
+                    )
+                })?;
+            if role_id == &primary_role_id {
+                primary_input_3d = Some(vol_3d);
+            }
+        }
+        let role_nifti_cli = strip_windows_verbatim(&role_nifti);
+        role_niftis_cli.insert(role_id.clone(), role_nifti_cli);
+        if role_id == &primary_role_id {
+            primary_input_nifti = Some(role_nifti);
+        }
     }
 
-    let input_nifti = find_single_nifti(&nifti_dir)?;
-    // Validate converted 3D single-file NIfTI geometry and readability BEFORE invoking the webapp CLI.
-    let input_volume = NiftiVolume::read_confined_single_file(&nifti_dir, &input_nifti)
-        .with_context(|| {
-            format!(
-                "validating dcm2niix NIfTI output {} before invoking '{}'",
-                input_nifti.display(),
-                ctx.manifest.id
-            )
-        })?;
+    let input_nifti = primary_input_nifti.ok_or_else(|| {
+        anyhow::anyhow!(
+            "primary role '{primary_role_id}' did not produce a validated NIfTI for app '{}'",
+            ctx.manifest.id
+        )
+    })?;
 
     let webapp_out_dir = ctx.workspace.work_dir.join("webapp-output");
     fs::create_dir(&webapp_out_dir)
@@ -256,7 +460,10 @@ pub fn run(ctx: &EngineContext<'_>) -> Result<EngineOutcome> {
 
     let expanded_args = expand_webapp_args(
         webapp,
+        &ctx.manifest.inputs.roles,
         &input_nifti_cli,
+        &role_niftis_cli,
+        input_bval_cli.as_deref(),
         &webapp_out_dir_cli,
         output_file_cli.as_deref(),
         ctx.resolved_options,
@@ -423,16 +630,6 @@ pub fn run(ctx: &EngineContext<'_>) -> Result<EngineOutcome> {
             req_nonzero,
             ..
         } = job;
-        let output_volume = NiftiVolume::read_confined_single_file(&webapp_out_dir, &output_nifti)
-            .with_context(|| {
-                format!(
-                    "reading '{}' output '{}' ({})",
-                    ctx.manifest.id,
-                    out_spec.id,
-                    output_nifti.display()
-                )
-            })?;
-        verify_output_grid_against_input(&input_volume, &output_volume, webapp, &ctx.manifest.id)?;
 
         let mut derivation_description = expand_derivation_description(
             desc_template,
@@ -469,33 +666,105 @@ pub fn run(ctx: &EngineContext<'_>) -> Result<EngineOutcome> {
             ),
         };
 
-        let report = match webapp.grid_mode {
-            WebappGridMode::SourceSlices => write_derived_classic_series_with_report_opts(
-                &output_volume,
+        let (report, maybe_3d_output) = if webapp.allow_4d_dwi {
+            let input_4d = primary_input_4d.as_ref().ok_or_else(|| {
+                anyhow::anyhow!(
+                    "app '{}' missing validated 4D DWI input volume",
+                    ctx.manifest.id
+                )
+            })?;
+            let output_4d =
+                NiftiVolume4d::read_confined_single_file(&webapp_out_dir, &output_nifti)
+                    .with_context(|| {
+                        format!(
+                            "reading 4D DWI '{}' output '{}' ({})",
+                            ctx.manifest.id,
+                            out_spec.id,
+                            output_nifti.display()
+                        )
+                    })?;
+            verify_4d_output_grid_against_input(input_4d, &output_4d, &ctx.manifest.id)?;
+            let bvals = input_bvals.as_deref().ok_or_else(|| {
+                anyhow::anyhow!(
+                    "app '{}' missing validated 4D DWI .bval sidecar",
+                    ctx.manifest.id
+                )
+            })?;
+            let match_spec = DwiVolumeMatchSpec {
+                input_4d,
+                bvals,
+                bvecs: input_bvecs.as_deref(),
+            };
+            let rep = write_derived_4d_dwi_classic_series_with_report(
+                &output_4d,
                 &reference_slices,
+                &match_spec,
                 &ctx.workspace.derived_dir,
                 series_idx,
                 &mode,
                 allow_enhanced_mr,
-            ),
-            WebappGridMode::NiftiGrid => write_nifti_grid_classic_series_aligned_opts(
-                &output_volume,
-                &reference_slices,
-                &ctx.workspace.derived_dir,
-                series_idx,
-                &mode,
-                true,
-                allow_enhanced_mr,
-            ),
-        }
-        .with_context(|| {
-            format!(
-                "writing '{}' derived Classic MR DICOMs for '{}' from {}",
-                ctx.manifest.id,
-                out_spec.id,
-                output_nifti.display()
             )
-        })?;
+            .with_context(|| {
+                format!(
+                    "writing 4D DWI '{}' derived Classic MR DICOMs for '{}' from {}",
+                    ctx.manifest.id,
+                    out_spec.id,
+                    output_nifti.display()
+                )
+            })?;
+            (rep, None)
+        } else {
+            let input_volume = primary_input_3d.as_ref().ok_or_else(|| {
+                anyhow::anyhow!(
+                    "app '{}' missing validated 3D primary input volume",
+                    ctx.manifest.id
+                )
+            })?;
+            let output_volume =
+                NiftiVolume::read_confined_single_file(&webapp_out_dir, &output_nifti)
+                    .with_context(|| {
+                        format!(
+                            "reading '{}' output '{}' ({})",
+                            ctx.manifest.id,
+                            out_spec.id,
+                            output_nifti.display()
+                        )
+                    })?;
+            verify_output_grid_against_input(
+                input_volume,
+                &output_volume,
+                webapp,
+                &ctx.manifest.id,
+            )?;
+            let rep = match webapp.grid_mode {
+                WebappGridMode::SourceSlices => write_derived_classic_series_with_report_opts(
+                    &output_volume,
+                    &reference_slices,
+                    &ctx.workspace.derived_dir,
+                    series_idx,
+                    &mode,
+                    allow_enhanced_mr,
+                ),
+                WebappGridMode::NiftiGrid => write_nifti_grid_classic_series_aligned_opts(
+                    &output_volume,
+                    &reference_slices,
+                    &ctx.workspace.derived_dir,
+                    series_idx,
+                    &mode,
+                    true,
+                    allow_enhanced_mr,
+                ),
+            }
+            .with_context(|| {
+                format!(
+                    "writing '{}' derived Classic MR DICOMs for '{}' from {}",
+                    ctx.manifest.id,
+                    out_spec.id,
+                    output_nifti.display()
+                )
+            })?;
+            (rep, Some(output_volume))
+        };
 
         let coverage = report.in_bounds_fraction();
         if coverage < min_coverage {
@@ -544,7 +813,9 @@ pub fn run(ctx: &EngineContext<'_>) -> Result<EngineOutcome> {
             && qc_label_source.is_none()
             && out_spec.encoding == OutputEncodingKind::LabelMap
         {
-            qc_label_source = Some((out_spec.id.clone(), output_volume, coverage));
+            if let Some(output_volume) = maybe_3d_output {
+                qc_label_source = Some((out_spec.id.clone(), output_volume, coverage));
+            }
         }
 
         modes_by_prefix.insert(format!("S{series_idx:02}_"), mode);
@@ -618,11 +889,6 @@ pub fn run(ctx: &EngineContext<'_>) -> Result<EngineOutcome> {
         qc_report_info = Some((qc_series_uid, qc_summary));
     }
 
-    let expected_study_uid = frames
-        .first()
-        .map(|f| f.study_instance_uid.clone())
-        .ok_or_else(|| anyhow::anyhow!("app '{}' input series has no frames", ctx.manifest.id))?;
-
     let published = publish_derived_dicoms_with_validator(
         &ctx.workspace.derived_dir,
         &ctx.workspace.output_dir,
@@ -683,6 +949,23 @@ pub fn run(ctx: &EngineContext<'_>) -> Result<EngineOutcome> {
     );
 
     let mut metrics = BTreeMap::new();
+    metrics.insert(
+        "input_series_count".to_string(),
+        serde_json::json!(assigned_role_order.len()),
+    );
+    if !ctx.manifest.inputs.roles.is_empty() {
+        let role_names: Vec<&str> = assigned_role_order
+            .iter()
+            .map(|(role_id, _)| role_id.as_str())
+            .collect();
+        metrics.insert("assigned_roles".to_string(), serde_json::json!(role_names));
+    }
+    if let Some(ref bvals) = input_bvals {
+        metrics.insert(
+            "dwi_volume_count".to_string(),
+            serde_json::json!(bvals.len()),
+        );
+    }
     metrics.insert(
         "input_storage_kind".to_string(),
         serde_json::json!(input_storage_kind),
@@ -770,17 +1053,44 @@ pub fn run(ctx: &EngineContext<'_>) -> Result<EngineOutcome> {
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 fn expand_webapp_args(
     webapp: &WebappPipelineSpec,
+    declared_roles: &[InputRoleSpec],
     input_nifti: &Path,
+    role_niftis: &BTreeMap<String, PathBuf>,
+    input_bval: Option<&Path>,
     output_dir: &Path,
     output_file: Option<&Path>,
     resolved_options: &BTreeMap<String, String>,
 ) -> Result<Vec<OsString>> {
     let mut out = Vec::with_capacity(webapp.args.len());
+    let expand_opt = |opt_name: &str| -> Result<OsString> {
+        let value = resolved_options.get(opt_name).ok_or_else(|| {
+            anyhow::anyhow!("resolved options missing required webapp option '{opt_name}'")
+        })?;
+        if value.starts_with('-') {
+            bail!("refusing flag-like runtime option '{opt_name}={value}'");
+        }
+        Ok(OsString::from(value))
+    };
+
     for token in &webapp.args {
         if token == "{input}" {
             out.push(input_nifti.as_os_str().to_os_string());
+        } else if token == "{input_bval}" {
+            let bval = input_bval.ok_or_else(|| {
+                anyhow::anyhow!("webapp.args uses {{input_bval}} without a validated .bval sidecar")
+            })?;
+            out.push(bval.as_os_str().to_os_string());
+        } else if let Some(role_id) = token
+            .strip_prefix("{input:")
+            .and_then(|s| s.strip_suffix('}'))
+        {
+            let path = role_niftis.get(role_id).ok_or_else(|| {
+                anyhow::anyhow!("webapp.args references unassigned required input role '{role_id}'")
+            })?;
+            out.push(path.as_os_str().to_os_string());
         } else if token == "{output_dir}" {
             out.push(output_dir.as_os_str().to_os_string());
         } else if token == "{output_file}" {
@@ -792,18 +1102,191 @@ fn expand_webapp_args(
             .strip_prefix("{opt:")
             .and_then(|s| s.strip_suffix('}'))
         {
-            let value = resolved_options.get(opt_name).ok_or_else(|| {
-                anyhow::anyhow!("resolved options missing required webapp option '{opt_name}'")
-            })?;
-            if value.starts_with('-') {
-                bail!("refusing flag-like runtime option '{opt_name}={value}'");
-            }
-            out.push(OsString::from(value));
+            out.push(expand_opt(opt_name)?);
         } else {
             out.push(OsString::from(token));
         }
     }
+
+    // Append optional role arguments deterministically in declared [[inputs.roles]] order.
+    for role in declared_roles.iter().filter(|r| !r.required) {
+        if let Some(role_path) = role_niftis.get(&role.id) {
+            let Some(templates) = webapp.optional_role_args.get(&role.id) else {
+                bail!(
+                    "optional input role '{}' was matched but webapp.optional_role_args.{} is missing",
+                    role.id,
+                    role.id
+                );
+            };
+            let role_placeholder = format!("{{input:{}}}", role.id);
+            for token in templates {
+                if token == &role_placeholder {
+                    out.push(role_path.as_os_str().to_os_string());
+                } else if let Some(opt_name) = token
+                    .strip_prefix("{opt:")
+                    .and_then(|s| s.strip_suffix('}'))
+                {
+                    out.push(expand_opt(opt_name)?);
+                } else {
+                    out.push(OsString::from(token));
+                }
+            }
+        }
+    }
+
     Ok(out)
+}
+
+fn verify_4d_output_grid_against_input(
+    input: &NiftiVolume4d,
+    output: &NiftiVolume4d,
+    app_id: &str,
+) -> Result<()> {
+    const EXACT_AFFINE_TOLERANCE_MM: f64 = 1e-3;
+    let (inx, iny, inz, int) = input.shape();
+    let (onx, ony, onz, ont) = output.shape();
+    if int != ont {
+        bail!(
+            "app '{app_id}' 4D DWI output volume count ({ont}) disagrees with input volume count ({int})"
+        );
+    }
+    matches_exact_input_grid(
+        [inx, iny, inz],
+        [onx, ony, onz],
+        input.affine_ras_mm(),
+        output.affine_ras_mm(),
+        EXACT_AFFINE_TOLERANCE_MM,
+    )
+    .map_err(|detail| {
+        anyhow::anyhow!("app '{app_id}' 4D DWI exact-input grid check failed: {detail}")
+    })
+}
+
+fn find_and_parse_bval(
+    nifti_dir: &Path,
+    input_nifti: &Path,
+    expected_volumes: usize,
+) -> Result<(PathBuf, Vec<f64>)> {
+    let fname = input_nifti
+        .file_name()
+        .and_then(OsStr::to_str)
+        .ok_or_else(|| {
+            anyhow::anyhow!("non-UTF8 input NIfTI filename: {}", input_nifti.display())
+        })?;
+    let stem = strip_nifti_extension(fname);
+    let candidate = nifti_dir.join(format!("{stem}.bval"));
+    let meta = fs::symlink_metadata(&candidate).with_context(|| {
+        format!(
+            "missing required dcm2niix .bval sidecar '{}' beside 4D DWI input '{}'",
+            candidate.display(),
+            input_nifti.display()
+        )
+    })?;
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        bail!(
+            "refusing non-regular or symlinked .bval sidecar: {}",
+            candidate.display()
+        );
+    }
+    let raw = fs::read_to_string(&candidate)
+        .with_context(|| format!("reading .bval sidecar {}", candidate.display()))?;
+    let mut bvals = Vec::new();
+    for tok in raw.split_whitespace() {
+        let v: f64 = tok.parse().with_context(|| {
+            format!(
+                "invalid non-numeric b-value token '{tok}' in {}",
+                candidate.display()
+            )
+        })?;
+        if !v.is_finite() || v < 0.0 {
+            bail!(
+                "invalid b-value {v} in {} (must be finite and >= 0)",
+                candidate.display()
+            );
+        }
+        bvals.push(v);
+    }
+    if bvals.len() != expected_volumes {
+        bail!(
+            ".bval sidecar '{}' contains {} value(s), expected {} matching 4D NIfTI volume count",
+            candidate.display(),
+            bvals.len(),
+            expected_volumes
+        );
+    }
+    Ok((candidate, bvals))
+}
+
+fn find_and_parse_optional_bvec(
+    nifti_dir: &Path,
+    input_nifti: &Path,
+    expected_volumes: usize,
+) -> Result<Option<Vec<[f64; 3]>>> {
+    let fname = input_nifti
+        .file_name()
+        .and_then(OsStr::to_str)
+        .ok_or_else(|| {
+            anyhow::anyhow!("non-UTF8 input NIfTI filename: {}", input_nifti.display())
+        })?;
+    let stem = strip_nifti_extension(fname);
+    let candidate = nifti_dir.join(format!("{stem}.bvec"));
+    let meta = match fs::symlink_metadata(&candidate) {
+        Ok(m) => m,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(err) => {
+            return Err(err)
+                .with_context(|| format!("inspecting .bvec sidecar '{}'", candidate.display()));
+        }
+    };
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        bail!(
+            "refusing non-regular or symlinked .bvec sidecar: {}",
+            candidate.display()
+        );
+    }
+    let raw = fs::read_to_string(&candidate)
+        .with_context(|| format!("reading .bvec sidecar {}", candidate.display()))?;
+    let rows: Vec<Vec<f64>> = raw
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .map(|line| {
+            line.split_whitespace()
+                .map(|tok| {
+                    let v: f64 = tok.parse().with_context(|| {
+                        format!(
+                            "invalid non-numeric bvec token '{tok}' in {}",
+                            candidate.display()
+                        )
+                    })?;
+                    if !v.is_finite() {
+                        bail!("non-finite bvec value in {}", candidate.display());
+                    }
+                    Ok(v)
+                })
+                .collect::<Result<Vec<f64>>>()
+        })
+        .collect::<Result<Vec<Vec<f64>>>>()?;
+    if rows.len() != 3 || rows.iter().any(|r| r.len() != expected_volumes) {
+        bail!(
+            ".bvec sidecar '{}' must have 3 rows of {} finite values each",
+            candidate.display(),
+            expected_volumes
+        );
+    }
+    let [r0, r1, r2]: [Vec<f64>; 3] = rows.try_into().map_err(|_| {
+        anyhow::anyhow!(
+            ".bvec sidecar '{}' must contain exactly 3 rows",
+            candidate.display()
+        )
+    })?;
+    let out = r0
+        .into_iter()
+        .zip(r1)
+        .zip(r2)
+        .map(|((x, y), z)| [x, y, z])
+        .collect();
+    Ok(Some(out))
 }
 
 fn matches_exact_input_grid(
@@ -2954,6 +3437,582 @@ mod tests {
                     .trim(),
                 "1"
             );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn multi_series_bison_supports_single_t1_and_two_series_t1_plus_flair_e2e() {
+        use std::os::unix::fs::PermissionsExt;
+
+        use dicom::core::{DataElement, PrimitiveValue, VR};
+        use dicom::dictionary_std::{tags, uids};
+        use dicom::object::{FileMetaTableBuilder, InMemDicomObject};
+        use pride_core::args::JobInvocation;
+        use pride_core::paths::PrideEnvironment;
+        use pride_dicom::probe::probe_directory;
+        use pride_dicom::CLASSIC_MR_IMAGE_STORAGE;
+
+        let write_named_slice = |path: &Path,
+                                 study: &str,
+                                 series: &str,
+                                 for_uid: &str,
+                                 sop: &str,
+                                 desc: &str,
+                                 z: f64| {
+            let mut obj = InMemDicomObject::new_empty();
+            for (tag, vr, val) in [
+                (tags::SOP_CLASS_UID, VR::UI, CLASSIC_MR_IMAGE_STORAGE),
+                (tags::SOP_INSTANCE_UID, VR::UI, sop),
+                (tags::STUDY_INSTANCE_UID, VR::UI, study),
+                (tags::SERIES_INSTANCE_UID, VR::UI, series),
+                (tags::FRAME_OF_REFERENCE_UID, VR::UI, for_uid),
+                (tags::MODALITY, VR::CS, "MR"),
+                (tags::PATIENT_ID, VR::LO, "BISON_MULTI"),
+                (tags::PATIENT_NAME, VR::PN, "BISON^MULTI"),
+                (tags::SERIES_DESCRIPTION, VR::LO, desc),
+                (tags::IMAGE_TYPE, VR::CS, "ORIGINAL\\PRIMARY\\M_FFE"),
+                (tags::SCANNING_SEQUENCE, VR::CS, "GR"),
+                (tags::SEQUENCE_VARIANT, VR::CS, "SP"),
+                (tags::SCAN_OPTIONS, VR::CS, ""),
+                (tags::MR_ACQUISITION_TYPE, VR::CS, "3D"),
+                (tags::REPETITION_TIME, VR::DS, "8.0"),
+                (tags::ECHO_TIME, VR::DS, "3.5"),
+                (tags::ECHO_TRAIN_LENGTH, VR::IS, "1"),
+                (tags::IMAGE_ORIENTATION_PATIENT, VR::DS, "1\\0\\0\\0\\1\\0"),
+                (tags::PIXEL_SPACING, VR::DS, "1.0\\1.0"),
+                (tags::SLICE_THICKNESS, VR::DS, "2.0"),
+                (tags::PHOTOMETRIC_INTERPRETATION, VR::CS, "MONOCHROME2"),
+                (tags::RESCALE_SLOPE, VR::DS, "1"),
+                (tags::RESCALE_INTERCEPT, VR::DS, "0"),
+                (tags::RESCALE_TYPE, VR::LO, "US"),
+            ] {
+                obj.put_element(DataElement::new(tag, vr, PrimitiveValue::from(val)));
+            }
+            obj.put_element(DataElement::new(
+                tags::IMAGE_POSITION_PATIENT,
+                VR::DS,
+                PrimitiveValue::from(format!("0\\0\\{z}")),
+            ));
+            for (tag, val) in [
+                (tags::ROWS, 2_u16),
+                (tags::COLUMNS, 2_u16),
+                (tags::SAMPLES_PER_PIXEL, 1_u16),
+                (tags::BITS_ALLOCATED, 16_u16),
+                (tags::BITS_STORED, 16_u16),
+                (tags::HIGH_BIT, 15_u16),
+                (tags::PIXEL_REPRESENTATION, 0_u16),
+            ] {
+                obj.put_element(DataElement::new(tag, VR::US, PrimitiveValue::from(val)));
+            }
+            obj.put_element(DataElement::new(
+                tags::PIXEL_DATA,
+                VR::OW,
+                PrimitiveValue::U16(vec![500_u16; 4].into()),
+            ));
+            obj.with_meta(
+                FileMetaTableBuilder::new()
+                    .transfer_syntax(uids::EXPLICIT_VR_LITTLE_ENDIAN)
+                    .media_storage_sop_class_uid(CLASSIC_MR_IMAGE_STORAGE)
+                    .media_storage_sop_instance_uid(sop),
+            )
+            .unwrap()
+            .write_to_file(path)
+            .unwrap();
+        };
+
+        let temp = tempfile::tempdir().unwrap();
+        let bundle = temp.path().join("bundle");
+        fs::create_dir_all(bundle.join("bison")).unwrap();
+
+        let src_nii = bundle.join("src.nii.gz");
+        write_nifti(&src_nii, (2, 2, 2), 2.0, 0.0, 100.0);
+        let lbl_nii = bundle.join("lbl.nii.gz");
+        write_nifti(&lbl_nii, (2, 2, 2), 2.0, 0.0, 9.0);
+        let msk_nii = bundle.join("msk.nii.gz");
+        write_nifti(&msk_nii, (2, 2, 2), 2.0, 0.0, 1.0);
+
+        let dcm2niix = bundle.join("dcm2niix");
+        write_mock_dcm2niix(&dcm2niix, &src_nii, "y");
+
+        // Mock bison.exe: records whether --flair was passed and emits labels + mask.
+        let cli_exe = bundle.join("bison").join("bison.exe");
+        let marker = bundle.join("bison-args.txt");
+        fs::write(
+            &cli_exe,
+            format!(
+                "#!/bin/sh\nset -eu\nprintf '%s\\n' \"$@\" > \"{}\"\nOUT=''\nwhile [ $# -gt 0 ]; do\n  case \"$1\" in\n    --output) OUT=\"$2\"; shift 2 ;;\n    --t1|--flair) [ -f \"$2\" ]; shift 2 ;;\n    *) shift ;;\n  esac\ndone\ncp \"{}\" \"$OUT/input_bison-labels.nii.gz\"\ncp \"{}\" \"$OUT/input_bison-mask.nii.gz\"\n",
+                marker.display(),
+                lbl_nii.display(),
+                msk_nii.display()
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(&cli_exe, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let manifest = load_test_manifest("bison", "bison-cli", "bison/bison.exe");
+
+        // Case 1: Two-series T1w (without "t1" in description!) + 3D_T2_FLAIR.
+        {
+            let env = PrideEnvironment {
+                input_root: temp.path().join("in2"),
+                output_root: temp.path().join("out2"),
+                exporter: dcm2niix.clone(),
+            };
+            fs::create_dir_all(&env.input_root).unwrap();
+            fs::create_dir_all(&env.output_root).unwrap();
+            let ws = pride_core::paths::JobWorkspace::prepare(&env, "bison-multi", "bison-work")
+                .unwrap();
+            let exp = ws.input_dir.join("DICOM_0001");
+            fs::create_dir_all(&exp).unwrap();
+            write_named_slice(
+                &exp.join("t1_0.dcm"),
+                "2.25.9501",
+                "2.25.9502",
+                "2.25.9503",
+                "2.25.9510",
+                "3D_MPRAGE_SAG",
+                0.0,
+            );
+            write_named_slice(
+                &exp.join("t1_1.dcm"),
+                "2.25.9501",
+                "2.25.9502",
+                "2.25.9503",
+                "2.25.9511",
+                "3D_MPRAGE_SAG",
+                2.0,
+            );
+            write_named_slice(
+                &exp.join("fl_0.dcm"),
+                "2.25.9501",
+                "2.25.9504",
+                "2.25.9503",
+                "2.25.9520",
+                "3D_T2_FLAIR",
+                0.0,
+            );
+            write_named_slice(
+                &exp.join("fl_1.dcm"),
+                "2.25.9501",
+                "2.25.9504",
+                "2.25.9503",
+                "2.25.9521",
+                "3D_T2_FLAIR",
+                2.0,
+            );
+
+            let (cat, rep) = probe_directory(&exp, false).unwrap();
+            let inv = JobInvocation::parse("bison-multi", "2.25.9502,2.25.9504", &[]).unwrap();
+            let opts = manifest.resolve_options(&inv).unwrap();
+            let role_override_applied = std::sync::atomic::AtomicBool::new(false);
+            let ctx = EngineContext {
+                manifest: &manifest,
+                bundle_dir: &bundle,
+                workspace: &ws,
+                export_dir: &exp,
+                catalog: &cat,
+                probe_report: &rep,
+                invocation: &inv,
+                resolved_options: &opts,
+                role_override_applied: &role_override_applied,
+            };
+            let outcome = run(&ctx).unwrap();
+            assert_eq!(outcome.published.len(), 5);
+            assert_eq!(
+                outcome.metrics["assigned_roles"],
+                serde_json::json!(["t1", "flair"])
+            );
+            let recorded_args = fs::read_to_string(&marker).unwrap();
+            assert!(recorded_args.contains("--t1"));
+            assert!(recorded_args.contains("--flair"));
+        }
+
+        // Case 2: Single-series FLAIR-only input must FAIL CLOSED (t1 excludes flair).
+        {
+            let env = PrideEnvironment {
+                input_root: temp.path().join("in_bad"),
+                output_root: temp.path().join("out_bad"),
+                exporter: dcm2niix,
+            };
+            fs::create_dir_all(&env.input_root).unwrap();
+            fs::create_dir_all(&env.output_root).unwrap();
+            let ws =
+                pride_core::paths::JobWorkspace::prepare(&env, "bison-flair-only", "bison-work")
+                    .unwrap();
+            let exp = ws.input_dir.join("DICOM_0001");
+            fs::create_dir_all(&exp).unwrap();
+            write_named_slice(
+                &exp.join("fl_0.dcm"),
+                "2.25.9551",
+                "2.25.9552",
+                "2.25.9553",
+                "2.25.9560",
+                "3D_T2_FLAIR",
+                0.0,
+            );
+            write_named_slice(
+                &exp.join("fl_1.dcm"),
+                "2.25.9551",
+                "2.25.9552",
+                "2.25.9553",
+                "2.25.9561",
+                "3D_T2_FLAIR",
+                2.0,
+            );
+            let (cat, rep) = probe_directory(&exp, false).unwrap();
+            let inv = JobInvocation::parse("bison-flair-only", "2.25.9552", &[]).unwrap();
+            let opts = manifest.resolve_options(&inv).unwrap();
+            let role_override_applied = std::sync::atomic::AtomicBool::new(false);
+            let ctx = EngineContext {
+                manifest: &manifest,
+                bundle_dir: &bundle,
+                workspace: &ws,
+                export_dir: &exp,
+                catalog: &cat,
+                probe_report: &rep,
+                invocation: &inv,
+                resolved_options: &opts,
+                role_override_applied: &role_override_applied,
+            };
+            assert!(run(&ctx).is_err());
+            assert_eq!(fs::read_dir(&ws.output_dir).unwrap().count(), 0);
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn dwi_4d_dwidenoise_preserves_diffusion_bvals_and_rejects_mismatched_volume_count() {
+        use std::os::unix::fs::PermissionsExt;
+
+        use dicom::core::{DataElement, PrimitiveValue, VR};
+        use dicom::dictionary_std::{tags, uids};
+        use dicom::object::{open_file, FileMetaTableBuilder, InMemDicomObject};
+        use ndarray::Array4;
+        use pride_core::args::JobInvocation;
+        use pride_core::paths::PrideEnvironment;
+        use pride_dicom::grid::NiftiVolume4d;
+        use pride_dicom::probe::probe_directory;
+        use pride_dicom::CLASSIC_MR_IMAGE_STORAGE;
+
+        let temp = tempfile::tempdir().unwrap();
+        let bundle = temp.path().join("bundle");
+        fs::create_dir_all(bundle.join("dwidenoise")).unwrap();
+
+        let affine_ras = [
+            [-2.0, 0.0, 0.0, 0.0],
+            [0.0, -2.0, 0.0, 0.0],
+            [0.0, 0.0, 2.0, 0.0],
+            [0.0, 0.0, 0.0, 1.0],
+        ];
+        // Distinct spatial attenuation pattern per volume so each gradient direction has unique pixels.
+        let voxel_intensity = |c: usize, r: usize, k: usize, t: usize| -> u16 {
+            let base = match t {
+                0 => 900 + c * 60 + r * 40 + k * 80,
+                1 => 500 + (3 - c) * 90 + r * 20 + k * 30,
+                2 => 500 + c * 25 + (3 - r) * 95 + k * 45,
+                _ => 500 + c * 35 + r * 35 + (1 - k) * 140,
+            };
+            base as u16
+        };
+        let src_arr = Array4::from_shape_fn((4, 4, 2, 4), |(c, r, k, t)| {
+            f32::from(voxel_intensity(c, r, k, t))
+        });
+        let src_4d_path = bundle.join("dwi_in.nii.gz");
+        NiftiVolume4d::write_f32(&src_4d_path, &src_arr, affine_ras).unwrap();
+
+        let denoised_arr = Array4::from_shape_fn((4, 4, 2, 4), |(c, r, k, t)| {
+            f32::from(voxel_intensity(c, r, k, t)) * 0.98 + 5.0
+        });
+        let denoised_4d_path = bundle.join("dwi_out.nii.gz");
+        NiftiVolume4d::write_f32(&denoised_4d_path, &denoised_arr, affine_ras).unwrap();
+
+        // Negative case 1: swapped b=1000 volumes (t=1 <-> t=2).
+        let swapped_arr = Array4::from_shape_fn((4, 4, 2, 4), |(c, r, k, t)| {
+            let src_t = match t {
+                1 => 2,
+                2 => 1,
+                other => other,
+            };
+            f32::from(voxel_intensity(c, r, k, src_t))
+        });
+        let swapped_4d_path = bundle.join("dwi_swapped.nii.gz");
+        NiftiVolume4d::write_f32(&swapped_4d_path, &swapped_arr, affine_ras).unwrap();
+
+        // Negative case 2: volume t=2 entirely NaN while other volumes are valid.
+        let nan_arr = Array4::from_shape_fn((4, 4, 2, 4), |(c, r, k, t)| {
+            if t == 2 {
+                f32::NAN
+            } else {
+                f32::from(voxel_intensity(c, r, k, t))
+            }
+        });
+        let nan_4d_path = bundle.join("dwi_nan.nii.gz");
+        NiftiVolume4d::write_f32(&nan_4d_path, &nan_arr, affine_ras).unwrap();
+
+        let bad_3vol_arr = Array4::from_shape_fn((4, 4, 2, 3), |(_, _, _, t)| 100.0 + t as f32);
+        let bad_3vol_path = bundle.join("dwi_bad3.nii.gz");
+        NiftiVolume4d::write_f32(&bad_3vol_path, &bad_3vol_arr, affine_ras).unwrap();
+
+        // FSL .bvec for affine_ras (det > 0 -> x flipped):
+        // g_lps = [0,0,0], [1,0,0], [0,1,0], [0,0,1] -> fsl = [0,0,0], [-1,0,0], [0,1,0], [0,0,1].
+        let dcm2niix = bundle.join("dcm2niix");
+        fs::write(
+            &dcm2niix,
+            format!(
+                "#!/bin/sh\nset -eu\nOUT=''\nwhile [ $# -gt 0 ]; do\n  case \"$1\" in\n    -o) OUT=\"$2\"; shift 2 ;;\n    -g|-z|-p|-b|-f) shift 2 ;;\n    *) shift ;;\n  esac\ndone\ncp \"{}\" \"$OUT/input.nii.gz\"\nprintf '0 1000 1000 1000\\n' > \"$OUT/input.bval\"\nprintf '0 -1 0 0\\n0 0 1 0\\n0 0 0 1\\n' > \"$OUT/input.bvec\"\n",
+                src_4d_path.display()
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(&dcm2niix, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let cli_exe = bundle.join("dwidenoise").join("dwidenoise.exe");
+        let write_mock_dwidenoise = |out_src: &Path| {
+            fs::write(
+                &cli_exe,
+                format!(
+                    "#!/bin/sh\nset -eu\n[ -f \"$1\" ]\n[ -d \"$2\" ]\n[ \"$3\" = \"--bval\" ]\n[ -f \"$4\" ]\ncp \"{}\" \"$2/input_desc-denoised.nii.gz\"\n",
+                    out_src.display()
+                ),
+            )
+            .unwrap();
+            fs::set_permissions(&cli_exe, fs::Permissions::from_mode(0o755)).unwrap();
+        };
+
+        let write_dwi_export = |exp: &Path| {
+            let bvals = [0.0_f64, 1000.0, 1000.0, 1000.0];
+            let grads = [
+                [0.0, 0.0, 0.0],
+                [1.0, 0.0, 0.0],
+                [0.0, 1.0, 0.0],
+                [0.0, 0.0, 1.0],
+            ];
+            let mut inst = 1usize;
+            for (t, (&bval, &grad)) in bvals.iter().zip(grads.iter()).enumerate() {
+                for (k, &z) in [0.0_f64, 2.0].iter().enumerate() {
+                    let sop = format!("2.25.9700.{}.{}", t + 1, k + 1);
+                    let mut obj = InMemDicomObject::new_empty();
+                    for (tag, vr, val) in [
+                        (tags::SOP_CLASS_UID, VR::UI, CLASSIC_MR_IMAGE_STORAGE),
+                        (tags::SOP_INSTANCE_UID, VR::UI, sop.as_str()),
+                        (tags::STUDY_INSTANCE_UID, VR::UI, "2.25.9701"),
+                        (tags::SERIES_INSTANCE_UID, VR::UI, "2.25.9702"),
+                        (tags::FRAME_OF_REFERENCE_UID, VR::UI, "2.25.9703"),
+                        (tags::MODALITY, VR::CS, "MR"),
+                        (tags::PATIENT_ID, VR::LO, "DWI_01"),
+                        (tags::PATIENT_NAME, VR::PN, "DWI^TEST"),
+                        (tags::SERIES_DESCRIPTION, VR::LO, "DWI_b1000"),
+                        (tags::IMAGE_TYPE, VR::CS, "ORIGINAL\\PRIMARY\\DIFFUSION"),
+                        (tags::SCANNING_SEQUENCE, VR::CS, "EP"),
+                        (tags::SEQUENCE_VARIANT, VR::CS, "SK"),
+                        (tags::SCAN_OPTIONS, VR::CS, ""),
+                        (tags::MR_ACQUISITION_TYPE, VR::CS, "2D"),
+                        (tags::REPETITION_TIME, VR::DS, "4500"),
+                        (tags::ECHO_TIME, VR::DS, "82"),
+                        (tags::ECHO_TRAIN_LENGTH, VR::IS, "1"),
+                        (tags::IMAGE_ORIENTATION_PATIENT, VR::DS, "1\\0\\0\\0\\1\\0"),
+                        (tags::PIXEL_SPACING, VR::DS, "2.0\\2.0"),
+                        (tags::SLICE_THICKNESS, VR::DS, "2.0"),
+                        (tags::PHOTOMETRIC_INTERPRETATION, VR::CS, "MONOCHROME2"),
+                        (tags::RESCALE_SLOPE, VR::DS, "1"),
+                        (tags::RESCALE_INTERCEPT, VR::DS, "0"),
+                        (tags::RESCALE_TYPE, VR::LO, "US"),
+                    ] {
+                        obj.put_element(DataElement::new(tag, vr, PrimitiveValue::from(val)));
+                    }
+                    obj.put_element(DataElement::new(
+                        tags::IMAGE_POSITION_PATIENT,
+                        VR::DS,
+                        PrimitiveValue::from(format!("0\\0\\{z}")),
+                    ));
+                    obj.put_element(DataElement::new(
+                        tags::INSTANCE_NUMBER,
+                        VR::IS,
+                        PrimitiveValue::from(inst.to_string()),
+                    ));
+                    obj.put_element(DataElement::new(
+                        tags::TEMPORAL_POSITION_IDENTIFIER,
+                        VR::IS,
+                        // Simulate Philips exports that repeat TemporalPositionIdentifier=1 across volumes.
+                        PrimitiveValue::from("1"),
+                    ));
+                    obj.put_element(DataElement::new(
+                        tags::DIFFUSION_B_VALUE,
+                        VR::FD,
+                        PrimitiveValue::from(bval),
+                    ));
+                    obj.put_element(DataElement::new(
+                        tags::DIFFUSION_DIRECTIONALITY,
+                        VR::CS,
+                        PrimitiveValue::from(if bval == 0.0 { "NONE" } else { "DIRECTIONAL" }),
+                    ));
+                    obj.put_element(DataElement::new(
+                        tags::DIFFUSION_GRADIENT_ORIENTATION,
+                        VR::FD,
+                        PrimitiveValue::F64(grad.to_vec().into()),
+                    ));
+                    for (tag, val) in [
+                        (tags::ROWS, 4_u16),
+                        (tags::COLUMNS, 4_u16),
+                        (tags::SAMPLES_PER_PIXEL, 1_u16),
+                        (tags::BITS_ALLOCATED, 16_u16),
+                        (tags::BITS_STORED, 16_u16),
+                        (tags::HIGH_BIT, 15_u16),
+                        (tags::PIXEL_REPRESENTATION, 0_u16),
+                    ] {
+                        obj.put_element(DataElement::new(tag, VR::US, PrimitiveValue::from(val)));
+                    }
+                    let mut pixels = Vec::with_capacity(16);
+                    for r in 0..4 {
+                        for c in 0..4 {
+                            pixels.push(voxel_intensity(c, r, k, t));
+                        }
+                    }
+                    obj.put_element(DataElement::new(
+                        tags::PIXEL_DATA,
+                        VR::OW,
+                        PrimitiveValue::U16(pixels.into()),
+                    ));
+                    obj.with_meta(
+                        FileMetaTableBuilder::new()
+                            .transfer_syntax(uids::EXPLICIT_VR_LITTLE_ENDIAN)
+                            .media_storage_sop_class_uid(CLASSIC_MR_IMAGE_STORAGE)
+                            .media_storage_sop_instance_uid(&sop),
+                    )
+                    .unwrap()
+                    .write_to_file(exp.join(format!("IM_{inst:04}.dcm")))
+                    .unwrap();
+                    inst += 1;
+                }
+            }
+        };
+
+        let manifest =
+            load_test_manifest("dwidenoise", "dwidenoise-cli", "dwidenoise/dwidenoise.exe");
+
+        // Positive case: 4 volumes x 2 slices = 8 derived Classic MR slices preserving diffusion metadata.
+        write_mock_dwidenoise(&denoised_4d_path);
+        {
+            let env = PrideEnvironment {
+                input_root: temp.path().join("in_ok"),
+                output_root: temp.path().join("out_ok"),
+                exporter: dcm2niix.clone(),
+            };
+            fs::create_dir_all(&env.input_root).unwrap();
+            fs::create_dir_all(&env.output_root).unwrap();
+            let ws = pride_core::paths::JobWorkspace::prepare(&env, "dwi-ok", "dwidenoise-work")
+                .unwrap();
+            let exp = ws.input_dir.join("DICOM_0001");
+            fs::create_dir_all(&exp).unwrap();
+            write_dwi_export(&exp);
+
+            let (cat, rep) = probe_directory(&exp, false).unwrap();
+            let inv = JobInvocation::parse("dwi-ok", "2.25.9702", &[]).unwrap();
+            let opts = manifest.resolve_options(&inv).unwrap();
+            let role_override_applied = std::sync::atomic::AtomicBool::new(false);
+            let ctx = EngineContext {
+                manifest: &manifest,
+                bundle_dir: &bundle,
+                workspace: &ws,
+                export_dir: &exp,
+                catalog: &cat,
+                probe_report: &rep,
+                invocation: &inv,
+                resolved_options: &opts,
+                role_override_applied: &role_override_applied,
+            };
+            let outcome = run(&ctx).unwrap();
+            assert_eq!(outcome.published.len(), 8);
+            assert_eq!(outcome.metrics["dwi_volume_count"], serde_json::json!(4));
+
+            // Check volume 0 (b=0) vs volume 1 (b=1000, grad=[1,0,0]) diffusion metadata survived.
+            let im1 = open_file(ws.output_dir.join("S01_IM_0001.dcm")).unwrap();
+            assert_eq!(
+                im1.element(tags::DIFFUSION_B_VALUE)
+                    .unwrap()
+                    .to_float64()
+                    .unwrap(),
+                0.0
+            );
+            assert_eq!(
+                im1.element(tags::NUMBER_OF_TEMPORAL_POSITIONS)
+                    .unwrap()
+                    .to_str()
+                    .unwrap()
+                    .trim(),
+                "4"
+            );
+            let im3 = open_file(ws.output_dir.join("S01_IM_0003.dcm")).unwrap();
+            assert_eq!(
+                im3.element(tags::DIFFUSION_B_VALUE)
+                    .unwrap()
+                    .to_float64()
+                    .unwrap(),
+                1000.0
+            );
+            assert_eq!(
+                im3.element(tags::TEMPORAL_POSITION_IDENTIFIER)
+                    .unwrap()
+                    .to_str()
+                    .unwrap()
+                    .trim(),
+                "2"
+            );
+            assert_eq!(
+                im3.element(tags::DIFFUSION_GRADIENT_ORIENTATION)
+                    .unwrap()
+                    .to_multi_float64()
+                    .unwrap(),
+                vec![1.0, 0.0, 0.0]
+            );
+        }
+
+        // Negative cases: dropped volume, swapped b=1000 volumes, and all-NaN volume must all fail closed.
+        for (case_name, bad_nifti, expected_msg) in [
+            ("dwi-bad-count", &bad_3vol_path, "volume count"),
+            (
+                "dwi-swapped",
+                &swapped_4d_path,
+                "swapped diffusion gradients",
+            ),
+            ("dwi-nan", &nan_4d_path, "non-finite"),
+        ] {
+            write_mock_dwidenoise(bad_nifti);
+            let env = PrideEnvironment {
+                input_root: temp.path().join(format!("in_{case_name}")),
+                output_root: temp.path().join(format!("out_{case_name}")),
+                exporter: dcm2niix.clone(),
+            };
+            fs::create_dir_all(&env.input_root).unwrap();
+            fs::create_dir_all(&env.output_root).unwrap();
+            let ws = pride_core::paths::JobWorkspace::prepare(&env, case_name, "dwidenoise-work")
+                .unwrap();
+            let exp = ws.input_dir.join("DICOM_0001");
+            fs::create_dir_all(&exp).unwrap();
+            write_dwi_export(&exp);
+
+            let (cat, rep) = probe_directory(&exp, false).unwrap();
+            let inv = JobInvocation::parse(case_name, "2.25.9702", &[]).unwrap();
+            let opts = manifest.resolve_options(&inv).unwrap();
+            let role_override_applied = std::sync::atomic::AtomicBool::new(false);
+            let ctx = EngineContext {
+                manifest: &manifest,
+                bundle_dir: &bundle,
+                workspace: &ws,
+                export_dir: &exp,
+                catalog: &cat,
+                probe_report: &rep,
+                invocation: &inv,
+                resolved_options: &opts,
+                role_override_applied: &role_override_applied,
+            };
+            let err = run(&ctx).unwrap_err();
+            assert!(
+                format!("{err:#}").contains(expected_msg),
+                "case '{case_name}': expected '{expected_msg}' in error, got: {err:#}"
+            );
+            assert_eq!(fs::read_dir(&ws.output_dir).unwrap().count(), 0);
         }
     }
 }

@@ -5,6 +5,7 @@
 
 use serde::Serialize;
 
+use crate::align::RigidRegistrationReport;
 use crate::compartments::CompartmentStats;
 use crate::fit::RelaxationFitConfig;
 use crate::{QibaError, Result};
@@ -46,6 +47,13 @@ pub struct QibaMetricsReport {
     pub t2_fit_config: Option<RelaxationFitConfig>,
     /// Optional per-label and aggregate `"Whole Cartilage"` T2 statistics.
     pub t2_compartments: Option<Vec<CompartmentStats>>,
+    /// Optional 6-DOF rigid registration report for MAPSS T1rho when `registration = "rigid"` was executed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rigid_registration: Option<RigidRegistrationReport>,
+    /// Optional independent 6-DOF rigid registration report for MAPSS T2 when `mapss_t2` was
+    /// provided and `registration = "rigid"` was executed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub t2_rigid_registration: Option<RigidRegistrationReport>,
 }
 
 /// Render a 512x512 12-bit (`0..=4095`) monochrome burned-in QC summary frame containing:
@@ -150,6 +158,15 @@ pub fn render_qc_report_512(
             t2_cfg.min_r2, t2_cfg.t_min_ms, t2_cfg.t_max_ms
         );
         canvas.draw_text(12, 148, 1, SUBTEXT_VALUE, &t2_gate);
+    }
+    if let Some(ref reg) = report.rigid_registration {
+        let t = reg.transform.translation_mm;
+        let r = reg.transform.rotation_deg;
+        let reg_line = format!(
+            "RIGID T=({:.1},{:.1},{:.1})MM R=({:.1},{:.1},{:.1})D NCC:{:.2}->{:.2}",
+            t[0], t[1], t[2], r[0], r[1], r[2], reg.ncc_before, reg.ncc_after
+        );
+        canvas.draw_text(12, 160, 1, SUBTEXT_VALUE, &reg_line);
     }
     canvas.draw_text(
         12,
@@ -459,6 +476,8 @@ mod tests {
             t2_times_ms: None,
             t2_fit_config: None,
             t2_compartments: None,
+            rigid_registration: None,
+            t2_rigid_registration: None,
         };
 
         let anatomy = vec![100.0_f32; 16 * 16];
