@@ -1,8 +1,12 @@
 use strict;
 use warnings;
+use Cwd qw(realpath);
+use Fcntl qw(O_APPEND O_CREAT O_WRONLY);
+use File::Basename qw(dirname);
 use File::Path qw(make_path);
 use File::Spec;
 use FindBin qw($Bin);
+use POSIX qw(strftime);
 
 # Universal thin PRIDE trampoline stamped identically into every Neurodesk PRIDE bundle.
 # Keeps Perl strictly to PRIDE process handoff and early loader-error logging; all job
@@ -18,6 +22,47 @@ sub safe_guid_from_args {
     return undef;
 }
 
+sub utc_timestamp {
+    return strftime('%Y-%m-%dT%H:%M:%SZ', gmtime());
+}
+
+sub resolve_pride_input_root {
+    if (defined $ENV{PRIDE_INPUT_ROOT} && length $ENV{PRIDE_INPUT_ROOT}) {
+        my $override = $ENV{PRIDE_INPUT_ROOT};
+        die "Unsafe PRIDE_INPUT_ROOT containing control characters\n"
+            if $override =~ /[\x00\r\n]/;
+        return $override;
+    }
+    return $DEFAULT_PRIDE_INPUT_ROOT;
+}
+
+# Walk the target path and all existing ancestor directories to refuse symlinks.
+# Note: on older Windows Perl (<5.34) or NTFS junctions, `-l` does not detect reparse points;
+# kernel-enforced `OBJ_DONT_REPARSE` protection is enforced inside `pride-runner.exe`.
+sub assert_no_symlink_path {
+    my ($path, $label) = @_;
+    return unless defined $path && length $path;
+    my $cur = $path;
+    my $prev = '';
+    while (defined $cur && length $cur && $cur ne $prev) {
+        die "Symbolic link refused for $label: $cur\n" if -l $cur;
+        $prev = $cur;
+        $cur = dirname($cur);
+    }
+    return;
+}
+
+sub open_log_no_follow {
+    my ($log_path) = @_;
+    assert_no_symlink_path($log_path, 'PRIDE launch log');
+    my $flags = O_WRONLY | O_APPEND | O_CREAT;
+    my $nofollow = eval { Fcntl::O_NOFOLLOW() };
+    $flags |= $nofollow if defined $nofollow;
+    sysopen(my $fh, $log_path, $flags, 0600)
+        or die "Cannot open PRIDE log $log_path: $!\n";
+    return $fh;
+}
+
 sub resolve_log_path {
     my (@args) = @_;
     my $guid = safe_guid_from_args(@args);
@@ -25,22 +70,34 @@ sub resolve_log_path {
     # Keep logs out of the (potentially read-only) installation directory:
     # prefer PRIDE_LOG_DIR (tests/overrides), then the GUID workspace, then system temp.
     if (defined $ENV{PRIDE_LOG_DIR} && length $ENV{PRIDE_LOG_DIR}) {
+        assert_no_symlink_path($ENV{PRIDE_LOG_DIR}, 'PRIDE_LOG_DIR');
         make_path($ENV{PRIDE_LOG_DIR});
         my $name = defined $guid ? "pride-launch-$guid.log" : 'pride-launch.log';
-        return File::Spec->catfile($ENV{PRIDE_LOG_DIR}, $name);
+        my $candidate = File::Spec->catfile($ENV{PRIDE_LOG_DIR}, $name);
+        assert_no_symlink_path($candidate, 'PRIDE launch log');
+        return $candidate;
     }
 
-    if (defined $guid && $^O eq 'MSWin32') {
-        my $guid_dir = File::Spec->catdir($DEFAULT_PRIDE_INPUT_ROOT, $guid);
+    my $input_root = resolve_pride_input_root();
+    if (defined $guid && ($^O eq 'MSWin32' || (defined $ENV{PRIDE_INPUT_ROOT} && length $ENV{PRIDE_INPUT_ROOT}))) {
+        assert_no_symlink_path($input_root, 'PRIDE input root');
+        my $guid_dir = File::Spec->catdir($input_root, $guid);
+        assert_no_symlink_path($guid_dir, 'GUID directory');
         eval { make_path($guid_dir); };
-        if (-d $guid_dir && -w $guid_dir) {
-            return File::Spec->catfile($guid_dir, 'pride-launch.log');
+        if (!-l $guid_dir && -d $guid_dir && -w $guid_dir) {
+            my $candidate = File::Spec->catfile($guid_dir, 'pride-launch.log');
+            assert_no_symlink_path($candidate, 'PRIDE launch log');
+            return $candidate;
         }
     }
 
     my $tmp = File::Spec->tmpdir();
+    my $real_tmp = realpath($tmp);
+    $tmp = $real_tmp if defined $real_tmp && length $real_tmp;
     my $name = defined $guid ? "pride-launch-$guid.log" : 'pride-launch.log';
-    return File::Spec->catfile($tmp, $name);
+    my $candidate = File::Spec->catfile($tmp, $name);
+    assert_no_symlink_path($candidate, 'PRIDE launch log');
+    return $candidate;
 }
 
 sub run_trampoline {
@@ -55,8 +112,13 @@ sub run_trampoline {
 
     # Use explicit indirect-object program form so Windows never falls back to a shell,
     # and terminate runner flags with '--' before PRIDE positional arguments.
-    my @exec_args = ('run', '--manifest', $manifest, '--', @args);
-    print "Running: $runner @exec_args\n";
+    my @exec_args = ('run', '--manifest', $manifest);
+    if (defined $ENV{PRIDE_INPUT_ROOT} && length $ENV{PRIDE_INPUT_ROOT}) {
+        push @exec_args, ('--input-root', resolve_pride_input_root());
+    }
+    push @exec_args, ('--', @args);
+    my $ts = utc_timestamp();
+    print "[$ts] Running: $runner @exec_args\n";
     my $status = system { $runner } $runner, @exec_args;
     die "Could not start $runner: $!\n" if $status == -1;
     die "$runner terminated by signal " . ($status & 127) . "\n" if $status & 127;
@@ -66,8 +128,7 @@ sub run_trampoline {
 
 sub main {
     my $log_path = resolve_log_path(@ARGV);
-    open my $log, '>>', $log_path
-        or die "Cannot open PRIDE log $log_path: $!\n";
+    my $log = open_log_no_follow($log_path);
     open STDOUT, '>&', $log or die "Cannot redirect stdout: $!\n";
     open STDERR, '>&STDOUT' or die "Cannot redirect stderr: $!\n";
     $| = 1;

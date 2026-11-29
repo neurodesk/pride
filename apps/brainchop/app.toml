@@ -47,6 +47,17 @@ kind = "directory-stem-option-suffix"
 option = "model"
 extension = ".nii"
 
+[packaging]
+requires_vc_runtime = false
+disallow_native_libs = true
+required_notices = [
+  "dcm2niix.LICENSE",
+  "brainchop/LICENSE",
+  "brainchop/NOTICE",
+  "brainchop/app/node_modules/@brainchop/core/THIRD_PARTY_NOTICES.md",
+  "brainchop/licenses/node/LICENSE",
+]
+
 [[assets]]
 id = "brainchop-cli"
 relative_path = "brainchop/brainchop.exe"

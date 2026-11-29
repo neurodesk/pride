@@ -44,6 +44,11 @@ timeout_secs = 1800
 kind = "directory-bids-derivative"
 desc = "n4"
 
+[packaging]
+requires_vc_runtime = false
+disallow_native_libs = true
+required_notices = ["dcm2niix.LICENSE", "n4/LICENSE", "n4/NOTICE"]
+
 [[assets]]
 id = "n4-cli"
 relative_path = "n4/n4.exe"

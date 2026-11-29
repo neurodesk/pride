@@ -75,12 +75,27 @@ class TestSyncWebapps(unittest.TestCase):
         by_id = {a.app_id: a for a in tracked}
         self.assertEqual(
             set(by_id.keys()),
-            {"brainchop", "flames", "n4", "synthseg", "synthsr", "totalsegmentator"},
+            {
+                "brain-extraction",
+                "brainchop",
+                "degibbs",
+                "flames",
+                "musclemap",
+                "n4",
+                "synthseg",
+                "synthsr",
+                "totalsegmentator",
+            },
         )
         self.assertEqual(by_id["flames"].tag_prefix, "white-matter-lesions")
         self.assertEqual(by_id["flames"].asset_prefix, "flames")
         self.assertEqual(by_id["synthsr"].archive_layout, "flat")
         self.assertEqual(by_id["totalsegmentator"].archive_layout, "single-top-dir")
+        # Required notices come directly from [packaging] in app.toml (stripped of <subdir>/).
+        self.assertIn("app/wasm/LICENSE", by_id["brain-extraction"].required_notices)
+        self.assertIn("licenses/onnxruntime/LICENSE", by_id["musclemap"].required_notices)
+        self.assertIn("licenses/node/LICENSE", by_id["degibbs"].required_notices)
+        self.assertIn("THIRD_PARTY_NOTICES.md", by_id["synthsr"].required_notices)
 
     def test_select_latest_tag_numeric_ordering_and_no_downgrade(self) -> None:
         tags = [
@@ -161,6 +176,7 @@ class TestSyncWebapps(unittest.TestCase):
             sw.verify_validation_report("FAIL windows-x64\n", "totalsegmentator-0.2.0-windows-x64.zip", sha)
 
     def test_inspect_zip_single_top_dir_and_flat_layouts(self) -> None:
+        by_id = {a.app_id: a for a in sw.discover_tracked_apps(REPO_ROOT / "apps")}
         with tempfile.TemporaryDirectory() as tmp:
             exe_bytes = b"MZ-fake-totalseg-exe"
             expected_exe_sha = hashlib.sha256(exe_bytes).hexdigest()
@@ -183,6 +199,7 @@ class TestSyncWebapps(unittest.TestCase):
                     "totalsegmentator",
                     "totalsegmentator/totalsegmentator.exe",
                     "single-top-dir",
+                    required_notices=by_id["totalsegmentator"].required_notices,
                 ),
                 expected_exe_sha,
             )
@@ -200,7 +217,13 @@ class TestSyncWebapps(unittest.TestCase):
                 )
             )
             self.assertEqual(
-                sw.inspect_zip_and_hash_executable(sr_zip, "synthsr", "synthsr/synthsr.exe", "flat"),
+                sw.inspect_zip_and_hash_executable(
+                    sr_zip,
+                    "synthsr",
+                    "synthsr/synthsr.exe",
+                    "flat",
+                    required_notices=by_id["synthsr"].required_notices,
+                ),
                 hashlib.sha256(sr_bytes).hexdigest(),
             )
 

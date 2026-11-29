@@ -46,6 +46,10 @@ const GUID_LOCK_DIR_NAME: &str = ".pride-job.lock";
 /// Marker file placed inside `<app>-work` while a job is actively executing so `gc` never touches
 /// an in-progress workspace.
 pub const ACTIVE_JOB_MARKER_NAME: &str = ".pride-job-active";
+/// Shared/exclusive lifecycle lock file placed under the PRIDE installation root
+/// (`<PrideRoot>\.pride-lifecycle.lock`) to serialize `install-bundle.ps1`/`uninstall-bundle.ps1`
+/// (exclusive lock) against `pride-runner run` jobs from before preflight through publish (shared lock).
+pub const LIFECYCLE_LOCK_NAME: &str = ".pride-lifecycle.lock";
 
 impl JobWorkspace {
     /// Prepare a fresh job workspace with an atomic GUID-level reservation (`<input_dir>/.pride-job.lock`)

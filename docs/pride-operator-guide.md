@@ -13,7 +13,7 @@ Philips PRIDE scanner hosts are offline Windows systems with a fixed folder cont
 | Path on Philips Host | Purpose |
 | :--- | :--- |
 | `E:\Research\PRIDE` (mapped to `G:\Patch` / `G:\Pride`) | Root deployment directory for PRIDE packages and `packageconfiguration\` XML files. |
-| `G:\Pride\<install_dir>\` | Per-app installation folder (`inlineNeurodeskProbe`, `inlineSynthSegPride`, `inlineSynthSRPride`, `inlineFLAMeSPride`, `inlineN4Pride`, `inlineBrainchopPride`, `inlineTotalSegmentatorPride`, `inlineQSMxTPride`, `inlineQibaMskPride`). |
+| `G:\Pride\<install_dir>\` | Per-app installation folder (`inlineNeurodeskProbe`, `inlineSynthSegPride`, `inlineSynthSRPride`, `inlineFLAMeSPride`, `inlineN4Pride`, `inlineBrainchopPride`, `inlineDegibbsPride`, `inlineBrainExtractionPride`, `inlineMuscleMapPride`, `inlineTotalSegmentatorPride`, `inlineQSMxTPride`, `inlineQibaMskPride`). |
 | `G:\Pride\packageconfiguration\<App>.xml` | PRIDE XML package registration file (generated from `app.toml`). |
 | `C:\Program Files (x86)\PMS\Mipnet91x64\PrideImportExport_win_cs.exe` | Philips PRIDE DICOM import/export utility (installed by Philips PRIDE). |
 | `G:\Pride\PrideInternalInputseries\<guid>\` | Per-job input workspace: contains `pride-launch.log`, `DICOM_<id>\`, and `<app>-work\`. |
@@ -31,6 +31,9 @@ Philips PRIDE scanner hosts are offline Windows systems with a fixed folder cont
 | **N4 Bias Correction** (`n4`) | `inlineN4Pride` | 4 GiB | None (pure WASM + static Node launcher + static `dcm2niix.exe`; zero `.dll`/`.node` files) | 1–3 min |
 | **Brainchop** (`brainchop`) | `inlineBrainchopPride` | 6 GiB | None (pure WASM + static Node launcher + static `dcm2niix.exe`; zero `.dll`/`.node` files) | 1–5 min |
 | **TotalSegmentator MRI** (`totalsegmentator`) | `inlineTotalSegmentatorPride` | 8 GiB | App-local pinned VC++ 14.44.35211.0 DLLs bundled in `inlineTotalSegmentatorPride\` and `totalsegmentator\app\node_modules\onnxruntime-node\bin\napi-v6\win32\x64\` | 1–4 min (`fast`) / 4–10 min (`full`) |
+| **Degibbs** (`degibbs`) | `inlineDegibbsPride` | 4 GiB | None (pure WASM + static Node launcher + static `dcm2niix.exe`; zero `.dll`/`.node` files) | < 1 min |
+| **Brain Extraction** (`brain-extraction`) | `inlineBrainExtractionPride` | 6 GiB | App-local pinned VC++ 14.44.35211.0 DLLs bundled in `inlineBrainExtractionPride\` and `brain-extraction\app\node_modules\onnxruntime-node\bin\napi-v6\win32\x64\` | < 1 min (`bet` / `synthstrip`) |
+| **MuscleMap** (`musclemap`) | `inlineMuscleMapPride` | 8 GiB | App-local pinned VC++ 14.44.35211.0 DLLs bundled in `inlineMuscleMapPride\` and `musclemap\app\node_modules\onnxruntime-node\bin\napi-v6\win32\x64\` | 1–5 min (CPU) |
 | **QIBA MSK** (`qiba-msk`) | `inlineQibaMskPride` | 4 GiB | None (pure-Rust `tract-onnx`, `+crt-static`) | 1–3 min |
 
 ---
@@ -65,9 +68,13 @@ Philips PRIDE scanner hosts are offline Windows systems with a fixed folder cont
      BUNDLE-MANIFEST.txt
    ```
 4. **Install into the Philips PRIDE deployment directory** (`E:\Research\PRIDE`, which maps to `G:\Pride`):
-   - **Recommended automated installer** (verifies `BUNDLE-MANIFEST.txt`, swaps `<install_dir>\` atomically with backup/rollback, installs `packageconfiguration\<App>.xml`, and runs `pride-runner.exe self-check`):
+   - **Recommended automated installer** (verifies `BUNDLE-MANIFEST.txt`, swaps `<install_dir>\` and `packageconfiguration\<App>.xml` atomically with backup/rollback, verifies `check-xml` sync, and runs `pride-runner.exe self-check`):
      ```powershell
      .\scripts\install-bundle.ps1 -Bundle .\bundle -PrideRoot E:\Research\PRIDE
+     ```
+   - **Clean rollback-safe uninstall** (refuses to remove an app while an active `<guid>\<work_dir_name>\.pride-job-active` marker exists or when `-InputRoot` cannot be verified, unless `-Force` is passed):
+     ```powershell
+     .\scripts\uninstall-bundle.ps1 -App probe -PrideRoot E:\Research\PRIDE
      ```
    - **Or manually:** copy `<install_dir>\` into `E:\Research\PRIDE\<install_dir>\` (when upgrading, delete and replace the entire `<install_dir>\` folder rather than merging files) and copy `packageconfiguration\<App>.xml` into `E:\Research\PRIDE\packageconfiguration\`.
 5. **Run the offline preflight self-check** on the scanner host before running any patient exam:
@@ -130,6 +137,22 @@ Select the required input series in the PRIDE browser and launch the correspondi
 - **CPU Threading & Runtime:** ONNX Runtime runs CPU-only (`--offline`, telemetry disabled) using up to the host's default CPU thread count; expect 1–4 min in `fast` mode and 4–10+ min in `full` mode (`timeout_secs = 3600`).
 - **Output:** `S01_IM_0001.dcm` .. — derived Classic MR whole-body / organ label map (`TotalSegmentator MRI labels`) resampled onto the source slice stack with resolved task and resolution preserved in `DerivationDescription (0008,2111)` (`Derived from TotalSegmentator MRI (task=total_mr, resolution=fast|full); unsigned 16-bit label map`).
 - **Licensing & Citations (Research Use Only):** Both the `neurodesk/webapps` CLI wrapper and the openly released TotalSegmentator v2/v2.5 MRI weights are Apache-2.0 licensed. Cite Wasserthal et al., *Radiology: Artificial Intelligence* (2023) and D'Antonoli et al., *Radiology* (2025) when publishing results.
+
+### `Inline Degibbs Pride` (`Degibbs.xml`)
+- **Select:** **Exactly 1** Classic MR 3D series.
+- **Output:** `S01_IM_0001.dcm` .. — derived Gibbs-ringing-corrected Classic MR intensity series (`Gibbs ringing corrected`, MPL-2.0 MRtrix3 `mrdegibbs` port, Kellner et al. 2016) resampled onto the source slice stack.
+
+### `Inline Brain Extraction Pride` (`BrainExtraction.xml`)
+- **Select:** **Exactly 1** Classic MR 3D brain series.
+- **Options:** `method=synthstrip` (default ONNX deep skull-stripping), `method=bet` (fast pure-WASM QSM.rs BET), or `method=mindgrab` (deep WASM MindGrab).
+- **Outputs (both published in one job):**
+  - `S01_IM_0001.dcm` .. — `Brain Extraction - Brain` (skull-stripped Classic MR intensity series)
+  - `S02_IM_0001.dcm` .. — `Brain Extraction - Mask` (unsigned 16-bit binary brain mask)
+
+### `Inline MuscleMap Pride` (`MuscleMap.xml`)
+- **Select:** **Exactly 1** single-contrast Classic MR whole-body or regional musculoskeletal 3D series (avoid combined multi-image-type Philips mDixon series).
+- **Options:** `model=wholebody-v1.4` (default MIT checkpoint, Zenodo 21929873), `wholebody-v1.3`, `abdomen-v0.0`, `forearm-v0.0`, `leg-v0.0`, `pelvis-v0.0`, or `thigh-v0.0`.
+- **Output:** `S01_IM_0001.dcm` .. — derived Classic MR sparse anatomical muscle label map (`MuscleMap anatomical labels`, McKay et al. 2024) resampled onto the source slice stack.
 
 ### `Inline QSMxT Pride` (`QSMxT.xml`)
 - **Select:** 1 to 8 Classic MR multi-echo GRE series containing **magnitude and phase** images (the provenance gate requires Classic MR magnitude + phase candidates).

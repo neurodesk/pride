@@ -1,0 +1,96 @@
+id = "brain-extraction"
+version = "0.1.0"
+runtime_tier = "portable-onnx"
+
+[pride]
+package_name = "Inline Brain Extraction Pride"
+install_dir = "inlineBrainExtractionPride"
+entrypoint = "pride-launch.pl"
+work_dir_name = "brain-extraction-work"
+
+[inputs]
+min_series = 1
+max_series = 1
+allow_enhanced_mr = false
+
+[self_check]
+command = "brain-extraction/brain-extraction.exe"
+args = ["self-check"]
+min_free_ram_mib = 6144
+
+[[options]]
+name = "method"
+default = "synthstrip"
+allowed_values = ["synthstrip", "bet", "mindgrab"]
+expose_in_xml = true
+description = "Brain extraction backend (synthstrip = deep ONNX default; bet = fast WASM QSM.rs BET; mindgrab = deep WASM Brainchop MindGrab)"
+
+[[outputs]]
+id = "brain"
+series_description = "Brain Extraction - Brain"
+encoding = "intensity-image"
+
+[[outputs]]
+id = "mask"
+series_description = "Brain Extraction - Mask"
+encoding = "label-map"
+
+[webapp]
+cli_asset_id = "brain-extraction-cli"
+dcm2niix_asset_id = "dcm2niix"
+args = ["{input}", "{output_dir}", "--method", "{opt:method}", "--offline"]
+grid_mode = "source-slices"
+grid_check = "exact-input"
+image_type = "DERIVED\\PRIMARY\\OTHER\\BRAIN_EXTRACTED"
+derivation_description = "Derived from Neurodesk Brain Extraction (method={opt:method}); skull-stripped Classic MR intensity image"
+min_in_bounds_percent = 50
+require_nonzero_voxels = true
+timeout_secs = 1800
+archive_layout = "single-top-dir"
+
+[webapp.output]
+kind = "directory-stem-option-suffix"
+option = "method"
+suffix = "_brain"
+extension = ".nii"
+
+[[webapp.extra_outputs]]
+image_type = "DERIVED\\PRIMARY\\OTHER\\SEGMENTATION"
+derivation_description = "Derived from Neurodesk Brain Extraction (method={opt:method}); unsigned 16-bit binary brain mask"
+require_nonzero_voxels = true
+
+[webapp.extra_outputs.output]
+kind = "directory-stem-option-suffix"
+option = "method"
+suffix = "_mask"
+extension = ".nii"
+
+[packaging]
+requires_vc_runtime = true
+vc_extra_rel_dir = "brain-extraction/app/node_modules/onnxruntime-node/bin/napi-v6/win32/x64"
+allowed_native_subtree = "brain-extraction"
+required_notices = [
+  "dcm2niix.LICENSE",
+  "brain-extraction/LICENSE",
+  "brain-extraction/NOTICE",
+  "brain-extraction/app/wasm/LICENSE",
+  "brain-extraction/licenses/node/LICENSE",
+  "brain-extraction/licenses/onnxruntime/LICENSE",
+  "brain-extraction/licenses/npm/THIRD_PARTY.txt",
+]
+
+[[assets]]
+id = "brain-extraction-cli"
+relative_path = "brain-extraction/brain-extraction.exe"
+file_sha256 = "71a4ef4b361d8896ee60d8254b70c2c1f5a344d37a765c51062579fa8ca749be"
+archive_sha256 = "d972dcb95cec071803aaec74ae863d7779e2fe0acd8d5c7ba8fd402c715115be"
+source_url = "https://github.com/neurodesk/webapps/releases/download/brain-extraction-v0.5.20261119/brain-extraction-0.5.20261119-windows-x64.zip"
+license = "Apache-2.0 (SynthStrip & wrapper) AND MIT (QSM.rs BET & MindGrab; see brain-extraction/LICENSE, brain-extraction/NOTICE, brain-extraction/app/wasm/LICENSE, brain-extraction/licenses/node/LICENSE, brain-extraction/licenses/onnxruntime/LICENSE, and brain-extraction/licenses/npm/THIRD_PARTY.txt)"
+
+[[assets]]
+id = "dcm2niix"
+relative_path = "dcm2niix.exe"
+file_sha256 = "583b3066cdc961f33662562be15fbd925411b3ff6126aa822a8050550449cb0a"
+archive_sha256 = "71ab03724075c2bf95841588a12efa64c89aff5cc52a36b04d40ac378e9c31fd"
+source_url = "https://github.com/rordenlab/dcm2niix/releases/download/v1.0.20261029/dcm2niix_win.zip"
+license = "BSD-2-Clause (see dcm2niix.LICENSE)"

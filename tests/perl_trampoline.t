@@ -1,5 +1,6 @@
 use strict;
 use warnings;
+use Cwd qw(realpath);
 use File::Spec;
 use File::Temp qw(tempdir);
 use FindBin qw($Bin);
@@ -9,7 +10,8 @@ my $script = File::Spec->catfile($Bin, '..', 'perl', 'pride-launch.pl');
 require $script;
 
 # 1. Per-GUID log path stays outside the installation directory (supports read-only installs).
-my $log_dir = tempdir(CLEANUP => 1);
+my $log_dir_guard = tempdir(CLEANUP => 1);
+my $log_dir = realpath($log_dir_guard);
 {
     local $ENV{PRIDE_LOG_DIR} = $log_dir;
     is(
@@ -88,6 +90,64 @@ SKIP: {
     is($rust_max_guid, 64, 'Rust MAX_GUID_LEN is 64');
     is(safe_guid_from_args('a' x 64), 'a' x 64, 'Perl accepts 64-char GUID');
     ok(!defined safe_guid_from_args('a' x 65), 'Perl rejects 65-char GUID');
+}
+
+# 6. PRIDE_INPUT_ROOT override, --input-root forwarding, and UTC timestamp formatting.
+{
+    my $custom_root_guard = tempdir(CLEANUP => 1);
+    my $custom_root = realpath($custom_root_guard);
+    local $ENV{PRIDE_LOG_DIR};
+    local $ENV{PRIDE_INPUT_ROOT} = $custom_root;
+    is(
+        resolve_log_path('job_99', '1.2.3'),
+        File::Spec->catfile($custom_root, 'job_99', 'pride-launch.log'),
+        'uses PRIDE_INPUT_ROOT/<guid>/pride-launch.log when PRIDE_INPUT_ROOT is set'
+    );
+    like(utc_timestamp(), qr/\A\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z\z/, 'utc_timestamp emits ISO-8601 UTC');
+    is(run_trampoline($bundle_dir, 'job_99', '1.2.3'), 0, 'trampoline forwards PRIDE_INPUT_ROOT');
+    open my $cf2, '<', $capture_path or die "Cannot read $capture_path: $!";
+    my @got2 = map { chomp; $_ } <$cf2>;
+    close $cf2;
+    is_deeply(
+        \@got2,
+        ['run', '--manifest', $manifest, '--input-root', $custom_root, '--', 'job_99', '1.2.3'],
+        'passes --input-root to pride-runner whenever PRIDE_INPUT_ROOT is set'
+    );
+}
+
+# 7. Refuses symbolic links on PRIDE_LOG_DIR, linked ancestors, and launch log files.
+SKIP: {
+    skip 'Unix symlink test skipped on MSWin32', 4 if $^O eq 'MSWin32';
+    my $base_guard = tempdir(CLEANUP => 1);
+    my $base = realpath($base_guard);
+    my $real_dir = File::Spec->catdir($base, 'real');
+    mkdir $real_dir or die "mkdir failed: $!";
+    my $link_dir = File::Spec->catdir($base, 'link_dir');
+    symlink($real_dir, $link_dir) or die "symlink failed: $!";
+
+    {
+        local $ENV{PRIDE_LOG_DIR} = $link_dir;
+        eval { resolve_log_path('job_sym', '1.2.3'); };
+        like($@, qr/Symbolic link refused/, 'refuses symlinked PRIDE_LOG_DIR');
+    }
+    {
+        local $ENV{PRIDE_LOG_DIR} = File::Spec->catdir($link_dir, 'nested', 'logs');
+        eval { resolve_log_path('job_anc', '1.2.3'); };
+        like($@, qr/Symbolic link refused/, 'refuses symlinked ancestor directory under PRIDE_LOG_DIR');
+    }
+    {
+        my $victim = File::Spec->catfile($base, 'victim.txt');
+        open my $vf, '>', $victim or die $!;
+        print {$vf} "untouched";
+        close $vf;
+        my $link_log = File::Spec->catfile($real_dir, 'pride-launch-job_sym2.log');
+        symlink($victim, $link_log) or die "symlink failed: $!";
+        local $ENV{PRIDE_LOG_DIR} = $real_dir;
+        eval { resolve_log_path('job_sym2', '1.2.3'); };
+        like($@, qr/Symbolic link refused/, 'refuses symlinked launch log target');
+        eval { open_log_no_follow($link_log); };
+        like($@, qr/Symbolic link refused|Cannot open PRIDE log/, 'open_log_no_follow refuses symlink target');
+    }
 }
 
 done_testing();

@@ -1,8 +1,9 @@
 //! Generic declarative single-series NIfTI webapp engine (`dcm2niix` -> bundled CLI -> `pride-dicom`).
 //!
 //! Powers `apps/synthseg`, `apps/synthsr`, `apps/flames`, `apps/n4`, `apps/brainchop`,
-//! `apps/totalsegmentator`, and any future single-series `neurodesk/webapps` manifest declaring a
-//! `[webapp]` pipeline section in `app.toml`.
+//! `apps/totalsegmentator`, `apps/degibbs`, `apps/brain-extraction`, `apps/musclemap`, and any
+//! future single-series `neurodesk/webapps` manifest declaring a `[webapp]` pipeline section in
+//! `app.toml` (including multi-output pipelines via `[[webapp.extra_outputs]]`).
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::{OsStr, OsString};
@@ -18,7 +19,8 @@ use pride_core::manifest::{
 };
 use pride_core::paths::strip_windows_verbatim;
 use pride_core::process::{
-    run_captured_status_with_env_and_timeout, CHILD_ENV_SCRUB_LIST, DEFAULT_ENGINE_TIMEOUT,
+    run_captured_status_with_env_and_timeout, run_captured_status_with_limits,
+    CHILD_ENV_SCRUB_LIST, CHILD_ENV_SCRUB_PREFIXES, DEFAULT_ENGINE_TIMEOUT,
 };
 use pride_core::publish::publish_derived_dicoms_with_validator;
 use pride_core::roles::{
@@ -234,13 +236,15 @@ pub fn run(ctx: &EngineContext<'_>) -> Result<EngineOutcome> {
         .timeout_secs
         .map(Duration::from_secs)
         .unwrap_or(DEFAULT_ENGINE_TIMEOUT);
-    let cli_status = run_captured_status_with_env_and_timeout(
+    let cli_status = run_captured_status_with_limits(
         &cli_exe,
         &expanded_args,
         &child_envs,
         CHILD_ENV_SCRUB_LIST,
+        CHILD_ENV_SCRUB_PREFIXES,
         &cli_log,
         Some(timeout),
+        webapp.max_memory_mib,
     )
     .with_context(|| format!("running '{}' webapp CLI", ctx.manifest.id))?;
     if !cli_status.success() {
@@ -251,119 +255,232 @@ pub fn run(ctx: &EngineContext<'_>) -> Result<EngineOutcome> {
         );
     }
 
-    let output_nifti = resolve_webapp_output_nifti(
-        &input_nifti,
-        &webapp_out_dir,
-        &webapp.output,
-        ctx.resolved_options,
-    )?;
-    let output_volume = NiftiVolume::read_confined_single_file(&webapp_out_dir, &output_nifti)
-        .with_context(|| {
+    let expected_output_count = 1 + webapp.extra_outputs.len();
+    if ctx.manifest.outputs.len() != expected_output_count {
+        bail!(
+            "app '{}' declares {} [[outputs]] entries, expected {expected_output_count}",
+            ctx.manifest.id,
+            ctx.manifest.outputs.len()
+        );
+    }
+
+    struct WebappOutputJob<'a> {
+        series_idx: usize,
+        out_spec: &'a pride_core::manifest::OutputSeriesSpec,
+        out_selector: &'a WebappOutputSpec,
+        image_type: &'a str,
+        desc_template: &'a str,
+        req_nonzero: bool,
+    }
+
+    let mut output_jobs: Vec<WebappOutputJob<'_>> = Vec::with_capacity(expected_output_count);
+    output_jobs.push(WebappOutputJob {
+        series_idx: 1,
+        out_spec: output_spec,
+        out_selector: &webapp.output,
+        image_type: webapp.image_type.as_str(),
+        desc_template: webapp.derivation_description.as_str(),
+        req_nonzero: webapp.require_nonzero_voxels,
+    });
+    for (idx, extra) in webapp.extra_outputs.iter().enumerate() {
+        let out_spec = ctx.manifest.outputs.get(idx + 1).with_context(|| {
             format!(
-                "reading '{}' output {}",
+                "missing [[outputs]] entry at index {} for app '{}'",
+                idx + 1,
+                ctx.manifest.id
+            )
+        })?;
+        output_jobs.push(WebappOutputJob {
+            series_idx: idx + 2,
+            out_spec,
+            out_selector: &extra.output,
+            image_type: extra.image_type.as_str(),
+            desc_template: extra.derivation_description.as_str(),
+            req_nonzero: extra.require_nonzero_voxels,
+        });
+    }
+
+    // Resolve and deduplicate every output NIfTI path before reading/writing any DICOM so two
+    // selectors (e.g. literal vs stem-derived) can never publish one volume as two series.
+    let mut resolved_outputs: Vec<(WebappOutputJob<'_>, PathBuf)> =
+        Vec::with_capacity(output_jobs.len());
+    let mut seen_canonical_paths: BTreeMap<PathBuf, String> = BTreeMap::new();
+    for job in output_jobs {
+        let output_nifti = resolve_webapp_output_nifti(
+            &input_nifti,
+            &webapp_out_dir,
+            job.out_selector,
+            ctx.resolved_options,
+        )?;
+        let meta = fs::symlink_metadata(&output_nifti).with_context(|| {
+            format!(
+                "inspecting '{}' output '{}' ({})",
                 ctx.manifest.id,
+                job.out_spec.id,
                 output_nifti.display()
             )
         })?;
-    verify_output_grid_against_input(&input_volume, &output_volume, webapp, &ctx.manifest.id)?;
-
-    let mut derivation_description = expand_derivation_description(
-        &webapp.derivation_description,
-        ctx.resolved_options,
-        &ctx.bundle_dir.join("app.toml"),
-    )
-    .with_context(|| {
-        format!(
-            "expanding derivation_description for app '{}'",
-            ctx.manifest.id
-        )
-    })?;
-    if let Some(opt_name) = role_override_active {
-        derivation_description.push_str(&format!(" [role check overridden: {opt_name}=true]"));
+        if meta.file_type().is_symlink() {
+            bail!(
+                "refusing symbolic link for '{}' output '{}': {}",
+                ctx.manifest.id,
+                job.out_spec.id,
+                output_nifti.display()
+            );
+        }
+        let canonical = fs::canonicalize(&output_nifti).with_context(|| {
+            format!(
+                "canonicalizing '{}' output '{}' ({})",
+                ctx.manifest.id,
+                job.out_spec.id,
+                output_nifti.display()
+            )
+        })?;
+        if let Some(prev_id) =
+            seen_canonical_paths.insert(canonical.clone(), job.out_spec.id.clone())
+        {
+            bail!(
+                "app '{}' output '{}' resolved to the same NIfTI file '{}' as output '{}'",
+                ctx.manifest.id,
+                job.out_spec.id,
+                canonical.display(),
+                prev_id
+            );
+        }
+        resolved_outputs.push((job, output_nifti));
     }
 
-    let mode = match output_spec.encoding {
-        OutputEncodingKind::LabelMap => DerivedOutputMode::LabelMap {
-            series_description: output_spec.series_description.clone(),
-            image_type: webapp.image_type.clone(),
-            derivation_description,
-            emit_voxel_count_comment: !webapp.require_nonzero_voxels,
-        },
-        OutputEncodingKind::IntensityImage => DerivedOutputMode::IntensityImage {
-            series_description: output_spec.series_description.clone(),
-            image_type: webapp.image_type.clone(),
-            derivation_description,
-        },
-        other => bail!(
-            "webapp '{}' declared unsupported output encoding {:?}",
-            ctx.manifest.id,
-            other
-        ),
-    };
-
-    let report = match webapp.grid_mode {
-        WebappGridMode::SourceSlices => write_derived_classic_series_with_report(
-            &output_volume,
-            &reference_slices,
-            &ctx.workspace.derived_dir,
-            1,
-            &mode,
-        ),
-        WebappGridMode::NiftiGrid => write_nifti_grid_classic_series_aligned(
-            &output_volume,
-            &reference_slices,
-            &ctx.workspace.derived_dir,
-            1,
-            &mode,
-            true,
-        ),
-    }
-    .with_context(|| {
-        format!(
-            "writing '{}' derived Classic MR DICOMs from {}",
-            ctx.manifest.id,
-            output_nifti.display()
-        )
-    })?;
-
-    let coverage = report.in_bounds_fraction();
     let min_coverage = f64::from(webapp.min_in_bounds_percent) / 100.0;
-    if coverage < min_coverage {
-        bail!(
-            "'{}' output volume {} covered only {:.1}% ({}/{}) of source pixels in physical LPS \
-             space (minimum {}%); refusing to publish misaligned series",
-            ctx.manifest.id,
-            output_nifti.display(),
-            coverage * 100.0,
-            report.in_bounds_voxels,
-            report.total_voxels,
-            webapp.min_in_bounds_percent
-        );
-    }
-    if report.invalid_in_bounds_voxels > 0 {
-        bail!(
-            "'{}' output volume {} contained {} invalid in-bounds voxel(s) (NaN/Inf, negative, \
-             non-integer, or out-of-range label); refusing to publish corrupt series",
-            ctx.manifest.id,
-            output_nifti.display(),
-            report.invalid_in_bounds_voxels
-        );
-    }
-    if report.valid_voxels == 0 {
-        bail!(
-            "'{}' output volume {} yielded 0 valid decoded voxels; refusing to publish blank series",
-            ctx.manifest.id,
-            output_nifti.display()
-        );
-    }
-    if webapp.require_nonzero_voxels && report.nonzero_voxels == 0 {
-        bail!(
-            "'{}' output volume {} produced 0 non-zero voxels across {} valid voxel(s); refusing \
-             to publish blank series",
-            ctx.manifest.id,
-            output_nifti.display(),
-            report.valid_voxels
-        );
+    let mut modes_by_prefix: BTreeMap<String, DerivedOutputMode> = BTreeMap::new();
+    let mut series_reports: Vec<(String, pride_dicom::writer::DerivedSeriesReport)> =
+        Vec::with_capacity(resolved_outputs.len());
+
+    for (job, output_nifti) in resolved_outputs {
+        let WebappOutputJob {
+            series_idx,
+            out_spec,
+            image_type,
+            desc_template,
+            req_nonzero,
+            ..
+        } = job;
+        let output_volume = NiftiVolume::read_confined_single_file(&webapp_out_dir, &output_nifti)
+            .with_context(|| {
+                format!(
+                    "reading '{}' output '{}' ({})",
+                    ctx.manifest.id,
+                    out_spec.id,
+                    output_nifti.display()
+                )
+            })?;
+        verify_output_grid_against_input(&input_volume, &output_volume, webapp, &ctx.manifest.id)?;
+
+        let mut derivation_description = expand_derivation_description(
+            desc_template,
+            ctx.resolved_options,
+            &ctx.bundle_dir.join("app.toml"),
+        )
+        .with_context(|| {
+            format!(
+                "expanding derivation_description for app '{}' output '{}'",
+                ctx.manifest.id, out_spec.id
+            )
+        })?;
+        if let Some(opt_name) = role_override_active {
+            derivation_description.push_str(&format!(" [role check overridden: {opt_name}=true]"));
+        }
+
+        let mode = match out_spec.encoding {
+            OutputEncodingKind::LabelMap => DerivedOutputMode::LabelMap {
+                series_description: out_spec.series_description.clone(),
+                image_type: image_type.to_string(),
+                derivation_description,
+                emit_voxel_count_comment: !req_nonzero,
+            },
+            OutputEncodingKind::IntensityImage => DerivedOutputMode::IntensityImage {
+                series_description: out_spec.series_description.clone(),
+                image_type: image_type.to_string(),
+                derivation_description,
+            },
+            other => bail!(
+                "webapp '{}' declared unsupported output encoding {:?} for '{}'",
+                ctx.manifest.id,
+                other,
+                out_spec.id
+            ),
+        };
+
+        let report = match webapp.grid_mode {
+            WebappGridMode::SourceSlices => write_derived_classic_series_with_report(
+                &output_volume,
+                &reference_slices,
+                &ctx.workspace.derived_dir,
+                series_idx,
+                &mode,
+            ),
+            WebappGridMode::NiftiGrid => write_nifti_grid_classic_series_aligned(
+                &output_volume,
+                &reference_slices,
+                &ctx.workspace.derived_dir,
+                series_idx,
+                &mode,
+                true,
+            ),
+        }
+        .with_context(|| {
+            format!(
+                "writing '{}' derived Classic MR DICOMs for '{}' from {}",
+                ctx.manifest.id,
+                out_spec.id,
+                output_nifti.display()
+            )
+        })?;
+
+        let coverage = report.in_bounds_fraction();
+        if coverage < min_coverage {
+            bail!(
+                "'{}' output '{}' ({}) covered only {:.1}% ({}/{}) of source pixels in physical \
+                 LPS space (minimum {}%); refusing to publish misaligned series",
+                ctx.manifest.id,
+                out_spec.id,
+                output_nifti.display(),
+                coverage * 100.0,
+                report.in_bounds_voxels,
+                report.total_voxels,
+                webapp.min_in_bounds_percent
+            );
+        }
+        if report.invalid_in_bounds_voxels > 0 {
+            bail!(
+                "'{}' output '{}' ({}) contained {} invalid in-bounds voxel(s) (NaN/Inf, negative, \
+                 non-integer, or out-of-range label); refusing to publish corrupt series",
+                ctx.manifest.id,
+                out_spec.id,
+                output_nifti.display(),
+                report.invalid_in_bounds_voxels
+            );
+        }
+        if report.valid_voxels == 0 {
+            bail!(
+                "'{}' output '{}' ({}) yielded 0 valid decoded voxels; refusing to publish blank series",
+                ctx.manifest.id,
+                out_spec.id,
+                output_nifti.display()
+            );
+        }
+        if req_nonzero && report.nonzero_voxels == 0 {
+            bail!(
+                "'{}' output '{}' ({}) produced 0 non-zero voxels across {} valid voxel(s); refusing \
+                 to publish blank series",
+                ctx.manifest.id,
+                out_spec.id,
+                output_nifti.display(),
+                report.valid_voxels
+            );
+        }
+
+        modes_by_prefix.insert(format!("S{series_idx:02}_"), mode);
+        series_reports.push((out_spec.id.clone(), report));
     }
 
     let expected_study_uid = frames
@@ -376,8 +493,34 @@ pub fn run(ctx: &EngineContext<'_>) -> Result<EngineOutcome> {
         &ctx.workspace.output_dir,
         &ctx.workspace.work_dir,
         |staged| {
-            validate_derived_classic_mr_files_for_mode(staged, &expected_study_uid, &mode)
-                .map_err(|err| err.to_string())
+            let mut grouped: BTreeMap<String, Vec<PathBuf>> = BTreeMap::new();
+            for path in staged {
+                let name = path
+                    .file_name()
+                    .and_then(OsStr::to_str)
+                    .ok_or_else(|| format!("non-UTF8 staged filename: {}", path.display()))?;
+                let matched_prefix = modes_by_prefix
+                    .keys()
+                    .find(|prefix| name.starts_with(prefix.as_str()))
+                    .ok_or_else(|| {
+                        format!(
+                            "unexpected derived DICOM filename '{name}' outside expected prefixes {:?}",
+                            modes_by_prefix.keys().collect::<Vec<_>>()
+                        )
+                    })?;
+                grouped
+                    .entry(matched_prefix.clone())
+                    .or_default()
+                    .push(path.clone());
+            }
+            for (prefix, mode) in &modes_by_prefix {
+                let files = grouped.get(prefix).ok_or_else(|| {
+                    format!("missing staged derived DICOM series for prefix '{prefix}'")
+                })?;
+                validate_derived_classic_mr_files_for_mode(files, &expected_study_uid, mode)
+                    .map_err(|err| err.to_string())?;
+            }
+            Ok(())
         },
     )
     .with_context(|| {
@@ -387,13 +530,18 @@ pub fn run(ctx: &EngineContext<'_>) -> Result<EngineOutcome> {
         )
     })?;
 
+    let (_, primary_report) = series_reports
+        .first()
+        .context("webapp pipeline produced no derived DICOM series reports")?;
+    let coverage = primary_report.in_bounds_fraction();
     println!(
-        "Published {} '{}' derived DICOM image(s) (coverage={:.1}%, valid_voxels={}, nonzero_voxels={}) to {}; originals retained in {}",
+        "Published {} '{}' derived DICOM image(s) across {} series (primary coverage={:.1}%, valid_voxels={}, nonzero_voxels={}) to {}; originals retained in {}",
         published.len(),
         ctx.manifest.id,
+        series_reports.len(),
         coverage * 100.0,
-        report.valid_voxels,
-        report.nonzero_voxels,
+        primary_report.valid_voxels,
+        primary_report.nonzero_voxels,
         ctx.workspace.output_dir.display(),
         ctx.workspace.derived_dir.display()
     );
@@ -407,12 +555,16 @@ pub fn run(ctx: &EngineContext<'_>) -> Result<EngineOutcome> {
         }),
     );
     metrics.insert(
+        "output_series_count".to_string(),
+        serde_json::json!(series_reports.len()),
+    );
+    metrics.insert(
         "total_voxels".to_string(),
-        serde_json::json!(report.total_voxels),
+        serde_json::json!(primary_report.total_voxels),
     );
     metrics.insert(
         "in_bounds_voxels".to_string(),
-        serde_json::json!(report.in_bounds_voxels),
+        serde_json::json!(primary_report.in_bounds_voxels),
     );
     metrics.insert(
         "in_bounds_fraction".to_string(),
@@ -420,12 +572,22 @@ pub fn run(ctx: &EngineContext<'_>) -> Result<EngineOutcome> {
     );
     metrics.insert(
         "valid_voxels".to_string(),
-        serde_json::json!(report.valid_voxels),
+        serde_json::json!(primary_report.valid_voxels),
     );
     metrics.insert(
         "nonzero_voxels".to_string(),
-        serde_json::json!(report.nonzero_voxels),
+        serde_json::json!(primary_report.nonzero_voxels),
     );
+    for (out_id, rep) in series_reports.iter().skip(1) {
+        metrics.insert(
+            format!("extra_{out_id}_in_bounds_fraction"),
+            serde_json::json!(rep.in_bounds_fraction()),
+        );
+        metrics.insert(
+            format!("extra_{out_id}_nonzero_voxels"),
+            serde_json::json!(rep.nonzero_voxels),
+        );
+    }
     if webapp.role_override_option.is_some() {
         metrics.insert(
             "role_override_requested".to_string(),
@@ -440,9 +602,14 @@ pub fn run(ctx: &EngineContext<'_>) -> Result<EngineOutcome> {
         metrics.insert(format!("option_{k}"), serde_json::json!(v));
     }
 
+    let published_series_uids = series_reports
+        .into_iter()
+        .map(|(_, rep)| rep.series_instance_uid)
+        .collect();
+
     Ok(EngineOutcome {
         published,
-        published_series_uids: vec![report.series_instance_uid],
+        published_series_uids,
         metrics,
     })
 }
@@ -764,13 +931,20 @@ fn resolve_webapp_output_nifti(
         WebappOutputSpec::DirectoryStemSuffix { suffix } => {
             format!("{}{suffix}", strip_nifti_extension(input_name))
         }
-        WebappOutputSpec::DirectoryStemOptionSuffix { option, extension } => {
+        WebappOutputSpec::DirectoryStemOptionSuffix {
+            option,
+            suffix,
+            extension,
+        } => {
             let opt_val = resolved_options.get(option).ok_or_else(|| {
                 anyhow::anyhow!(
                     "resolved options missing '{option}' required to locate webapp output NIfTI"
                 )
             })?;
-            format!("{}_{opt_val}{extension}", strip_nifti_extension(input_name))
+            format!(
+                "{}_{opt_val}{suffix}{extension}",
+                strip_nifti_extension(input_name)
+            )
         }
         WebappOutputSpec::DirectoryBidsDerivative { desc } => {
             bids_derivative_nifti_filename(input_name, desc)
@@ -948,7 +1122,7 @@ mod tests {
         fs::write(
             path,
             format!(
-                "#!/bin/sh\nset -eu\n[ \"$1\" = \"-g\" ] && [ \"$2\" = \"i\" ] && [ \"$3\" = \"-z\" ] && [ \"$4\" = \"i\" ] && [ \"$5\" = \"-p\" ] && [ \"$6\" = \"{expected_p_flag}\" ] && [ \"$7\" = \"-o\" ]\ncp \"{}\" \"$8/input.nii.gz\"\n",
+                "#!/bin/sh\nset -eu\n[ \"$1\" = \"-g\" ]\n[ \"$2\" = \"i\" ]\n[ \"$3\" = \"-z\" ]\n[ \"$4\" = \"i\" ]\n[ \"$5\" = \"-p\" ]\n[ \"$6\" = \"{expected_p_flag}\" ]\n[ \"$7\" = \"-o\" ]\ncp \"{}\" \"$8/input.nii.gz\"\n",
                 src_nii.display()
             ),
         )
@@ -1885,6 +2059,306 @@ mod tests {
                     "DerivationDescription must preserve TotalSegmentator task/resolution: {deriv}"
                 );
             }
+        }
+    }
+
+    #[test]
+    fn degibbs_brain_extraction_dual_output_and_musclemap_pipelines_work_end_to_end() {
+        // 1. Brain Extraction dual-output (S01 skull-stripped IntensityImage + S02 binary LabelMap)
+        {
+            let temp = tempfile::tempdir().unwrap();
+            let bundle = temp.path().join("bundle");
+            let input_root = temp.path().join("in");
+            let output_root = temp.path().join("out");
+            fs::create_dir_all(bundle.join("brain-extraction")).unwrap();
+            fs::create_dir_all(&input_root).unwrap();
+            fs::create_dir_all(&output_root).unwrap();
+
+            let src_nii = bundle.join("src.nii.gz");
+            write_nifti(&src_nii, (2, 2, 2), 2.0, 0.0, 120.0);
+            let brain_nii = bundle.join("brain.nii");
+            write_nifti(&brain_nii, (2, 2, 2), 2.0, 0.0, 110.0);
+            let mask_nii = bundle.join("mask.nii");
+            write_nifti(&mask_nii, (2, 2, 2), 2.0, 0.0, 1.0);
+
+            let dcm2niix = bundle.join("dcm2niix");
+            write_mock_dcm2niix(&dcm2niix, &src_nii, "n");
+
+            let be_exe = bundle.join("brain-extraction").join("brain-extraction");
+            fs::write(
+                &be_exe,
+                format!(
+                    "#!/bin/sh\nset -eu\n[ \"$3\" = \"--method\" ]\n[ \"$4\" = \"bet\" ]\n[ \"$5\" = \"--offline\" ]\ncp \"{}\" \"$2/input_bet_brain.nii\"\ncp \"{}\" \"$2/input_bet_mask.nii\"\n",
+                    brain_nii.display(),
+                    mask_nii.display()
+                ),
+            )
+            .unwrap();
+            fs::set_permissions(&be_exe, fs::Permissions::from_mode(0o755)).unwrap();
+
+            let env = PrideEnvironment {
+                input_root,
+                output_root,
+                exporter: dcm2niix,
+            };
+            let ws =
+                pride_core::paths::JobWorkspace::prepare(&env, "be-bet", "brain-extraction-work")
+                    .unwrap();
+            let exp = ws.input_dir.join("DICOM_0001");
+            fs::create_dir_all(&exp).unwrap();
+            write_t1w_slice(
+                &exp.join("t0.dcm"),
+                "2.25.9101",
+                "2.25.9102",
+                "2.25.9103",
+                "2.25.9110",
+                0.0,
+            );
+            write_t1w_slice(
+                &exp.join("t1.dcm"),
+                "2.25.9101",
+                "2.25.9102",
+                "2.25.9103",
+                "2.25.9111",
+                2.0,
+            );
+
+            let (cat, rep) = probe_directory(&exp, false).unwrap();
+            let inv =
+                JobInvocation::parse("be-bet", "2.25.9102", &["method=bet".to_string()]).unwrap();
+            let manifest = load_test_manifest(
+                "brain-extraction",
+                "brain-extraction-cli",
+                "brain-extraction/brain-extraction.exe",
+            );
+            let opts = manifest.resolve_options(&inv).unwrap();
+            let role_override_applied = std::sync::atomic::AtomicBool::new(false);
+            let ctx = EngineContext {
+                manifest: &manifest,
+                bundle_dir: &bundle,
+                workspace: &ws,
+                export_dir: &exp,
+                catalog: &cat,
+                probe_report: &rep,
+                invocation: &inv,
+                resolved_options: &opts,
+                role_override_applied: &role_override_applied,
+            };
+            let outcome = run(&ctx).unwrap();
+            assert_eq!(outcome.published.len(), 4);
+            assert_eq!(outcome.published_series_uids.len(), 2);
+            assert_ne!(
+                outcome.published_series_uids[0],
+                outcome.published_series_uids[1]
+            );
+            assert_eq!(
+                outcome.metrics.get("output_series_count"),
+                Some(&serde_json::json!(2))
+            );
+            assert!(
+                outcome
+                    .metrics
+                    .get("extra_mask_nonzero_voxels")
+                    .and_then(serde_json::Value::as_u64)
+                    .unwrap_or(0)
+                    > 0
+            );
+            let names: Vec<String> = outcome
+                .published
+                .iter()
+                .map(|p| p.file_name().unwrap().to_string_lossy().into_owned())
+                .collect();
+            assert!(names.contains(&"S01_IM_0001.dcm".to_string()));
+            assert!(names.contains(&"S02_IM_0001.dcm".to_string()));
+        }
+
+        // 1b. Runtime duplicate-resolved-NIfTI guard: distinct selectors resolving to the same
+        // file on disk (e.g. DirectoryExact colliding with DirectoryStemOptionSuffix) must fail
+        // before writing or publishing any DICOM.
+        {
+            let temp = tempfile::tempdir().unwrap();
+            let bundle = temp.path().join("bundle");
+            let input_root = temp.path().join("in");
+            let output_root = temp.path().join("out");
+            fs::create_dir_all(bundle.join("brain-extraction")).unwrap();
+            fs::create_dir_all(&input_root).unwrap();
+            fs::create_dir_all(&output_root).unwrap();
+
+            let src_nii = bundle.join("src.nii.gz");
+            write_nifti(&src_nii, (2, 2, 2), 2.0, 0.0, 120.0);
+            let brain_nii = bundle.join("brain.nii");
+            write_nifti(&brain_nii, (2, 2, 2), 2.0, 0.0, 110.0);
+
+            let dcm2niix = bundle.join("dcm2niix");
+            write_mock_dcm2niix(&dcm2niix, &src_nii, "n");
+            let be_exe = bundle.join("brain-extraction").join("brain-extraction");
+            fs::write(
+                &be_exe,
+                format!(
+                    "#!/bin/sh\nset -eu\ncp \"{}\" \"$2/input_bet_brain.nii\"\n",
+                    brain_nii.display()
+                ),
+            )
+            .unwrap();
+            fs::set_permissions(&be_exe, fs::Permissions::from_mode(0o755)).unwrap();
+
+            let env = PrideEnvironment {
+                input_root,
+                output_root,
+                exporter: dcm2niix,
+            };
+            let ws =
+                pride_core::paths::JobWorkspace::prepare(&env, "be-dup", "brain-extraction-work")
+                    .unwrap();
+            let exp = ws.input_dir.join("DICOM_0001");
+            fs::create_dir_all(&exp).unwrap();
+            write_t1w_slice(
+                &exp.join("t0.dcm"),
+                "2.25.9151",
+                "2.25.9152",
+                "2.25.9153",
+                "2.25.9160",
+                0.0,
+            );
+            write_t1w_slice(
+                &exp.join("t1.dcm"),
+                "2.25.9151",
+                "2.25.9152",
+                "2.25.9153",
+                "2.25.9161",
+                2.0,
+            );
+
+            let (cat, rep) = probe_directory(&exp, false).unwrap();
+            let inv =
+                JobInvocation::parse("be-dup", "2.25.9152", &["method=bet".to_string()]).unwrap();
+            let mut manifest = load_test_manifest(
+                "brain-extraction",
+                "brain-extraction-cli",
+                "brain-extraction/brain-extraction.exe",
+            );
+            manifest.webapp.as_mut().unwrap().extra_outputs[0].output =
+                WebappOutputSpec::DirectoryExact {
+                    filename: "input_bet_brain.nii".to_string(),
+                };
+            let opts = manifest.resolve_options(&inv).unwrap();
+            let role_override_applied = std::sync::atomic::AtomicBool::new(false);
+            let ctx = EngineContext {
+                manifest: &manifest,
+                bundle_dir: &bundle,
+                workspace: &ws,
+                export_dir: &exp,
+                catalog: &cat,
+                probe_report: &rep,
+                invocation: &inv,
+                resolved_options: &opts,
+                role_override_applied: &role_override_applied,
+            };
+            let err = run(&ctx).unwrap_err();
+            assert!(
+                err.to_string().contains("resolved to the same NIfTI file"),
+                "expected duplicate resolved NIfTI error, got: {err:#}"
+            );
+            assert!(fs::read_dir(&ws.output_dir).unwrap().next().is_none());
+        }
+
+        // 2. Degibbs (BIDS derivative IntensityImage) & MuscleMap (model option LabelMap)
+        for (app_id, cli_id, cli_rel, expected_p_flag, cli_script_body, opt_args) in [
+            (
+                "degibbs",
+                "degibbs-cli",
+                "degibbs/degibbs.exe",
+                "n",
+                "cp \"$SRC_OUT\" \"$2/input_desc-degibbs.nii.gz\"\n",
+                Vec::<String>::new(),
+            ),
+            (
+                "musclemap",
+                "musclemap-cli",
+                "musclemap/musclemap.exe",
+                "y",
+                "[ \"$3\" = \"--model\" ]\n[ \"$4\" = \"abdomen-v0.0\" ]\n[ \"$5\" = \"--offline\" ]\ncp \"$SRC_OUT\" \"$2/input_segmentation.nii\"\n",
+                vec!["model=abdomen-v0.0".to_string()],
+            ),
+        ] {
+            let temp = tempfile::tempdir().unwrap();
+            let bundle = temp.path().join("bundle");
+            let input_root = temp.path().join("in");
+            let output_root = temp.path().join("out");
+            fs::create_dir_all(bundle.join(app_id)).unwrap();
+            fs::create_dir_all(&input_root).unwrap();
+            fs::create_dir_all(&output_root).unwrap();
+
+            let src_nii = bundle.join("src.nii.gz");
+            write_nifti(&src_nii, (2, 2, 2), 2.0, 0.0, 100.0);
+            let out_nii = bundle.join(if app_id == "degibbs" {
+                "out.nii.gz"
+            } else {
+                "out.nii"
+            });
+            write_nifti(&out_nii, (2, 2, 2), 2.0, 0.0, 12.0);
+
+            let dcm2niix = bundle.join("dcm2niix");
+            write_mock_dcm2niix(&dcm2niix, &src_nii, expected_p_flag);
+
+            let cli_exe = bundle.join(app_id).join(app_id);
+            fs::write(
+                &cli_exe,
+                format!(
+                    "#!/bin/sh\nset -eu\nSRC_OUT=\"{}\"\n{cli_script_body}",
+                    out_nii.display()
+                ),
+            )
+            .unwrap();
+            fs::set_permissions(&cli_exe, fs::Permissions::from_mode(0o755)).unwrap();
+
+            let env = PrideEnvironment {
+                input_root,
+                output_root,
+                exporter: dcm2niix,
+            };
+            let guid = format!("test-{app_id}");
+            let ws =
+                pride_core::paths::JobWorkspace::prepare(&env, &guid, &format!("{app_id}-work"))
+                    .unwrap();
+            let exp = ws.input_dir.join("DICOM_0001");
+            fs::create_dir_all(&exp).unwrap();
+            write_t1w_slice(
+                &exp.join("t0.dcm"),
+                "2.25.9201",
+                "2.25.9202",
+                "2.25.9203",
+                "2.25.9210",
+                0.0,
+            );
+            write_t1w_slice(
+                &exp.join("t1.dcm"),
+                "2.25.9201",
+                "2.25.9202",
+                "2.25.9203",
+                "2.25.9211",
+                2.0,
+            );
+
+            let (cat, rep) = probe_directory(&exp, false).unwrap();
+            let inv = JobInvocation::parse(&guid, "2.25.9202", &opt_args).unwrap();
+            let manifest = load_test_manifest(app_id, cli_id, cli_rel);
+            let opts = manifest.resolve_options(&inv).unwrap();
+            let role_override_applied = std::sync::atomic::AtomicBool::new(false);
+            let ctx = EngineContext {
+                manifest: &manifest,
+                bundle_dir: &bundle,
+                workspace: &ws,
+                export_dir: &exp,
+                catalog: &cat,
+                probe_report: &rep,
+                invocation: &inv,
+                resolved_options: &opts,
+                role_override_applied: &role_override_applied,
+            };
+            let outcome = run(&ctx).unwrap();
+            assert_eq!(outcome.published.len(), 2);
+            assert_eq!(outcome.published_series_uids.len(), 1);
         }
     }
 }

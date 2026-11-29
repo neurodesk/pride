@@ -1,0 +1,85 @@
+id = "musclemap"
+version = "0.1.0"
+runtime_tier = "portable-onnx"
+
+[pride]
+package_name = "Inline MuscleMap Pride"
+install_dir = "inlineMuscleMapPride"
+entrypoint = "pride-launch.pl"
+work_dir_name = "musclemap-work"
+
+[inputs]
+min_series = 1
+max_series = 1
+allow_enhanced_mr = false
+
+[self_check]
+command = "musclemap/musclemap.exe"
+args = ["self-check"]
+min_free_ram_mib = 8192
+
+[[options]]
+name = "model"
+default = "wholebody-v1.4"
+allowed_values = [
+  "wholebody-v1.4",
+  "wholebody-v1.3",
+  "abdomen-v0.0",
+  "forearm-v0.0",
+  "leg-v0.0",
+  "pelvis-v0.0",
+  "thigh-v0.0",
+]
+expose_in_xml = true
+description = "MuscleMap segmentation checkpoint (wholebody-v1.4 default, or regional abdomen/forearm/leg/pelvis/thigh)"
+
+[[outputs]]
+id = "muscle_labels"
+series_description = "MuscleMap anatomical labels"
+encoding = "label-map"
+
+[webapp]
+cli_asset_id = "musclemap-cli"
+dcm2niix_asset_id = "dcm2niix"
+args = ["{input}", "{output_dir}", "--model", "{opt:model}", "--offline"]
+grid_mode = "source-slices"
+grid_check = "exact-input"
+image_type = "DERIVED\\PRIMARY\\OTHER\\SEGMENTATION"
+derivation_description = "Derived from MuscleMap (model={opt:model}); unsigned 16-bit sparse anatomical label map"
+min_in_bounds_percent = 50
+require_nonzero_voxels = true
+timeout_secs = 3600
+archive_layout = "single-top-dir"
+
+[webapp.output]
+kind = "directory-stem-suffix"
+suffix = "_segmentation.nii"
+
+[packaging]
+requires_vc_runtime = true
+vc_extra_rel_dir = "musclemap/app/node_modules/onnxruntime-node/bin/napi-v6/win32/x64"
+allowed_native_subtree = "musclemap"
+required_notices = [
+  "dcm2niix.LICENSE",
+  "musclemap/LICENSE",
+  "musclemap/NOTICE",
+  "musclemap/licenses/node/LICENSE",
+  "musclemap/licenses/onnxruntime/LICENSE",
+  "musclemap/licenses/npm/THIRD_PARTY.txt",
+]
+
+[[assets]]
+id = "musclemap-cli"
+relative_path = "musclemap/musclemap.exe"
+file_sha256 = "e1869757f147cecfcb56515e4194871965b9ab0dd7fe3120301132a142f22cbf"
+archive_sha256 = "224faa795f297c9aba7cd96fcb0aa96816b73741a4278a47984825b278df5f11"
+source_url = "https://github.com/neurodesk/webapps/releases/download/musclemap-v1.5.20261119/musclemap-1.5.20261119-windows-x64.zip"
+license = "MIT (MuscleMap pipeline & Zenodo 21929873 wholebody-v1.4 checkpoint; see musclemap/LICENSE, musclemap/NOTICE, musclemap/licenses/node/LICENSE, musclemap/licenses/onnxruntime/LICENSE, and musclemap/licenses/npm/THIRD_PARTY.txt)"
+
+[[assets]]
+id = "dcm2niix"
+relative_path = "dcm2niix.exe"
+file_sha256 = "583b3066cdc961f33662562be15fbd925411b3ff6126aa822a8050550449cb0a"
+archive_sha256 = "71ab03724075c2bf95841588a12efa64c89aff5cc52a36b04d40ac378e9c31fd"
+source_url = "https://github.com/rordenlab/dcm2niix/releases/download/v1.0.20261029/dcm2niix_win.zip"
+license = "BSD-2-Clause (see dcm2niix.LICENSE)"

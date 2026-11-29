@@ -1,6 +1,6 @@
 ﻿param(
     [Parameter(Mandatory = $true)]
-    [ValidateSet('probe', 'qsmxt', 'synthseg', 'synthsr', 'flames', 'n4', 'brainchop', 'totalsegmentator', 'qiba-msk')]
+    [ValidatePattern('^[a-z0-9-]+$')]
     [string]$App,
     [string]$OutDir = "dist\neurodesk-pride-$App",
     [string]$RunnerExe = "target\release\pride-runner.exe",
@@ -270,7 +270,14 @@ function Get-SafeCacheFileName([string]$Url, [string]$Sha256) {
     return "$Prefix-$Base"
 }
 
-function Resolve-BundlePins([string]$AppId, [object]$ManifestObj, [hashtable]$WebappBundleTable) {
+function Resolve-BundlePins([string]$AppId, [object]$ManifestObj) {
+    $Pkg = $ManifestObj.packaging
+    $ExtraVcRel = if ($null -ne $Pkg -and -not [string]::IsNullOrWhiteSpace($Pkg.vc_extra_rel_dir)) {
+        $Pkg.vc_extra_rel_dir.Replace('/', [IO.Path]::DirectorySeparatorChar)
+    } else { $null }
+    $RequiresVc = if ($null -ne $Pkg) { [bool]$Pkg.requires_vc_runtime } else { $false }
+    $DisallowNative = if ($null -ne $Pkg) { [bool]$Pkg.disallow_native_libs } else { $false }
+
     if ($AppId -eq 'qsmxt') {
         $QsmAsset = Get-ManifestAsset $ManifestObj 'qsmxt' 'qsmxt'
         $D2nAsset = Get-ManifestAsset $ManifestObj 'dcm2niix' 'qsmxt'
@@ -289,6 +296,10 @@ function Resolve-BundlePins([string]$AppId, [object]$ManifestObj, [hashtable]$We
         return [ordered]@{
             app                  = $AppId
             install_dir          = $ManifestObj.pride.install_dir
+            is_webapp            = $false
+            requires_vc_runtime  = $RequiresVc
+            disallow_native_libs = $DisallowNative
+            extra_vc_rel_dir     = $ExtraVcRel
             qsmxt_zip_url        = $QsmAsset.source_url
             qsmxt_zip_sha256     = $QsmAsset.archive_sha256.ToUpperInvariant()
             qsmxt_cache_name     = Get-SafeCacheFileName $QsmAsset.source_url $QsmAsset.archive_sha256
@@ -298,10 +309,7 @@ function Resolve-BundlePins([string]$AppId, [object]$ManifestObj, [hashtable]$We
             qsmxt_license_cache  = Get-SafeCacheFileName $QsmLicUrl $QsmLicSha
         }
     }
-    elseif ($WebappBundleTable.ContainsKey($AppId)) {
-        if ($null -eq $ManifestObj.webapp) {
-            throw "Webapp bundle '$AppId' requires a [webapp] section in app.toml"
-        }
+    elseif ($null -ne $ManifestObj.webapp) {
         $CliAsset = Get-ManifestAsset $ManifestObj $ManifestObj.webapp.cli_asset_id $AppId
         $D2nAsset = Get-ManifestAsset $ManifestObj $ManifestObj.webapp.dcm2niix_asset_id $AppId
         Assert-PinnedRemoteAsset $CliAsset $AppId
@@ -324,6 +332,7 @@ function Resolve-BundlePins([string]$AppId, [object]$ManifestObj, [hashtable]$We
         return [ordered]@{
             app                     = $AppId
             install_dir             = $ManifestObj.pride.install_dir
+            is_webapp               = $true
             layout                  = $Layout
             sub_dir                 = $RelSegments[0]
             entry_exe               = $RelSegments[1]
@@ -337,41 +346,18 @@ function Resolve-BundlePins([string]$AppId, [object]$ManifestObj, [hashtable]$We
             dcm2niix_license_url    = $D2nLicUrl
             dcm2niix_license_sha256 = $D2nLicSha
             dcm2niix_license_cache  = Get-SafeCacheFileName $D2nLicUrl $D2nLicSha
-            requires_vc_runtime     = [bool]$WebappBundleTable[$AppId].RequiresVcRuntime
-            extra_vc_rel_dir        = $WebappBundleTable[$AppId].ExtraVcRelDir
+            requires_vc_runtime     = $RequiresVc
+            disallow_native_libs    = $DisallowNative
+            extra_vc_rel_dir        = $ExtraVcRel
         }
     }
     return [ordered]@{
-        app         = $AppId
-        install_dir = $ManifestObj.pride.install_dir
-    }
-}
-
-$OrtBindingSubPath   = Join-Path 'app' (Join-Path 'node_modules' (Join-Path 'onnxruntime-node' (Join-Path 'bin' (Join-Path 'napi-v6' (Join-Path 'win32' 'x64')))))
-$WebappBundles = @{
-    'synthseg' = @{
-        RequiresVcRuntime = $true
-        ExtraVcRelDir     = Join-Path 'synthseg' $OrtBindingSubPath
-    }
-    'synthsr' = @{
-        RequiresVcRuntime = $true
-        ExtraVcRelDir     = 'synthsr'
-    }
-    'flames' = @{
-        RequiresVcRuntime = $true
-        ExtraVcRelDir     = Join-Path 'flames' $OrtBindingSubPath
-    }
-    'n4' = @{
-        RequiresVcRuntime = $false
-        ExtraVcRelDir     = $null
-    }
-    'brainchop' = @{
-        RequiresVcRuntime = $false
-        ExtraVcRelDir     = $null
-    }
-    'totalsegmentator' = @{
-        RequiresVcRuntime = $true
-        ExtraVcRelDir     = Join-Path 'totalsegmentator' $OrtBindingSubPath
+        app                  = $AppId
+        install_dir          = $ManifestObj.pride.install_dir
+        is_webapp            = $false
+        requires_vc_runtime  = $RequiresVc
+        disallow_native_libs = $DisallowNative
+        extra_vc_rel_dir     = $ExtraVcRel
     }
 }
 
@@ -405,7 +391,7 @@ $ManifestObj = $ManifestJsonRaw | ConvertFrom-Json
 if ($ManifestObj.id -ne $App) {
     throw "Manifest id '$($ManifestObj.id)' in $ManifestPathFull does not match -App '$App'"
 }
-$ResolvedPins = Resolve-BundlePins -AppId $App -ManifestObj $ManifestObj -WebappBundleTable $WebappBundles
+$ResolvedPins = Resolve-BundlePins -AppId $App -ManifestObj $ManifestObj
 if ($ShowPins) {
     $ResolvedPins | ConvertTo-Json -Depth 4
     return
@@ -480,8 +466,8 @@ if ($VcRuntimeChecksumsFull -and [string]::IsNullOrWhiteSpace($VcRuntimeDirFull)
     throw "-VcRuntimeChecksums requires -VcRuntimeDir"
 }
 
-$AppRequiresVcRuntime = ($App -eq 'qsmxt') -or ($WebappBundles.ContainsKey($App) -and $WebappBundles[$App].RequiresVcRuntime)
-$AppIsZeroDllWasm = $WebappBundles.ContainsKey($App) -and (-not $WebappBundles[$App].RequiresVcRuntime)
+$AppRequiresVcRuntime = [bool]$ResolvedPins.requires_vc_runtime
+$AppIsZeroDllWasm = [bool]$ResolvedPins.disallow_native_libs
 if ($AppRequiresVcRuntime -and [string]::IsNullOrWhiteSpace($VcRuntimeDirFull)) {
     throw "-App $App requires pinned Visual C++ 14.40+ runtime DLLs: pass -VcRuntimeDir and -VcRuntimeChecksums (stage via ./scripts/export-vc-runtime.ps1 -FromPinnedRedist)"
 }
@@ -577,7 +563,7 @@ try {
         Copy-Item -LiteralPath $QsmLic -Destination (Join-Path $PackageDir 'qsmxt.LICENSE')
         Copy-Item -LiteralPath (Join-Path $AppDirFull 'pipeline-default.toml') -Destination (Join-Path $PackageDir 'pipeline-default.toml')
     }
-    elseif ($WebappBundles.ContainsKey($App)) {
+    elseif ($ResolvedPins.is_webapp) {
         $DownloadsDir = Join-Path $ExtractTmp 'downloads'
         $AppZip = Get-PinnedDownload $ResolvedPins.app_zip_url $ResolvedPins.app_zip_sha256 $CacheDirFull $ResolvedPins.app_cache_name (Join-Path $DownloadsDir "$App.zip")
         $D2nZip = Get-PinnedDownload $ResolvedPins.dcm2niix_zip_url $ResolvedPins.dcm2niix_zip_sha256 $CacheDirFull $ResolvedPins.dcm2niix_cache_name (Join-Path $DownloadsDir 'dcm2niix.zip')
@@ -651,8 +637,8 @@ try {
     $VcTargetDirs = @()
     $VcOverwriteDirs = New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::Ordinal)
     if ($VcRuntimeDirFull) {
-        if ($WebappBundles.ContainsKey($App) -and -not [string]::IsNullOrWhiteSpace($WebappBundles[$App].ExtraVcRelDir)) {
-            $ExtraVcDir = Join-Path $PackageDir $WebappBundles[$App].ExtraVcRelDir
+        if (-not [string]::IsNullOrWhiteSpace($ResolvedPins.extra_vc_rel_dir)) {
+            $ExtraVcDir = Join-Path $PackageDir $ResolvedPins.extra_vc_rel_dir
             if (-not (Test-Path -LiteralPath $ExtraVcDir -PathType Container)) {
                 throw "Expected app-local VC++ runtime target directory not found: $ExtraVcDir"
             }

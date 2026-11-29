@@ -16,7 +16,7 @@ pub const DEFAULT_EXPORT_TIMEOUT: Duration = Duration::from_secs(600);
 /// Default wall-clock timeout for per-tool inference/conversion steps (`dcm2niix`, `qsmxt`, `synthseg`: 30 minutes).
 pub const DEFAULT_ENGINE_TIMEOUT: Duration = Duration::from_secs(1800);
 /// Environment variables stripped from untrusted/host inheritance before launching bundled webapps
-/// so inherited Node/Electron/Python/linker settings cannot inject code into child runtimes.
+/// so inherited Node/Electron/Python/linker/proxy settings cannot inject code or redirect network/TLS.
 pub const CHILD_ENV_SCRUB_LIST: &[&str] = &[
     "NODE_OPTIONS",
     "NODE_PATH",
@@ -28,8 +28,25 @@ pub const CHILD_ENV_SCRUB_LIST: &[&str] = &[
     "PYTHONHOME",
     "LD_PRELOAD",
     "DYLD_INSERT_LIBRARIES",
-    "NEURODESK_TOTALSEGMENTATOR_MODEL_DIR",
+    "HTTP_PROXY",
+    "HTTPS_PROXY",
+    "ALL_PROXY",
+    "NO_PROXY",
+    "http_proxy",
+    "https_proxy",
+    "all_proxy",
+    "no_proxy",
+    "SSL_CERT_FILE",
+    "SSL_CERT_DIR",
+    "CURL_CA_BUNDLE",
+    "REQUESTS_CA_BUNDLE",
 ];
+
+/// Case-insensitive environment variable prefixes stripped from inherited child environments so
+/// app-specific model-directory overrides (e.g. `NEURODESK_TOTALSEGMENTATOR_MODEL_DIR`,
+/// `NEURODESK_BRAIN_EXTRACTION_MODEL_DIR`, `NEURODESK_MUSCLEMAP_MODEL_DIR`) can never redirect
+/// bundled offline weights.
+pub const CHILD_ENV_SCRUB_PREFIXES: &[&str] = &["NEURODESK_"];
 
 const CHILD_WAIT_POLL_INTERVAL: Duration = Duration::from_millis(50);
 
@@ -43,7 +60,23 @@ mod win_job {
     use std::ptr::{null, null_mut};
 
     const JOB_OBJECT_EXTENDED_LIMIT_INFORMATION_CLASS: u32 = 9;
+    const JOB_OBJECT_LIMIT_JOB_MEMORY: u32 = 0x0000_0200;
     const JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE: u32 = 0x0000_2000;
+    pub(super) const CREATE_SUSPENDED: u32 = 0x0000_0004;
+    const TH32CS_SNAPTHREAD: u32 = 0x0000_0004;
+    const THREAD_SUSPEND_RESUME: u32 = 0x0002;
+    const INVALID_HANDLE_VALUE: *mut c_void = -1isize as *mut c_void;
+
+    #[repr(C)]
+    struct ThreadEntry32 {
+        dw_size: u32,
+        cnt_usage: u32,
+        th32_thread_id: u32,
+        th32_owner_process_id: u32,
+        tp_base_prio: i32,
+        tp_delta_prio: i32,
+        dw_flags: u32,
+    }
 
     #[repr(C)]
     #[derive(Default)]
@@ -92,7 +125,83 @@ mod win_job {
         ) -> i32;
         fn AssignProcessToJobObject(job: *mut c_void, process: *mut c_void) -> i32;
         fn TerminateJobObject(job: *mut c_void, exit_code: u32) -> i32;
+        fn CreateToolhelp32Snapshot(flags: u32, process_id: u32) -> *mut c_void;
+        fn Thread32First(snapshot: *mut c_void, entry: *mut ThreadEntry32) -> i32;
+        fn Thread32Next(snapshot: *mut c_void, entry: *mut ThreadEntry32) -> i32;
+        fn OpenThread(desired_access: u32, inherit_handle: i32, thread_id: u32) -> *mut c_void;
+        fn ResumeThread(thread: *mut c_void) -> u32;
         fn CloseHandle(handle: *mut c_void) -> i32;
+    }
+
+    /// Resume the initial thread of a child process spawned with `CREATE_SUSPENDED` using the
+    /// documented Win32 Toolhelp snapshot API.
+    pub(super) fn resume_suspended_process(child: &Child) -> io::Result<()> {
+        let pid = child.id();
+        // SAFETY: TH32CS_SNAPTHREAD with process_id 0 is valid per Win32 CreateToolhelp32Snapshot docs.
+        let snapshot = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0) };
+        if snapshot.is_null() || snapshot == INVALID_HANDLE_VALUE {
+            return Err(io::Error::last_os_error());
+        }
+
+        let mut entry = ThreadEntry32 {
+            dw_size: size_of::<ThreadEntry32>() as u32,
+            cnt_usage: 0,
+            th32_thread_id: 0,
+            th32_owner_process_id: 0,
+            tp_base_prio: 0,
+            tp_delta_prio: 0,
+            dw_flags: 0,
+        };
+        let mut resumed = 0usize;
+        let mut first_err: Option<io::Error> = None;
+
+        // SAFETY: `snapshot` is valid and `entry.dw_size` is initialized to `size_of::<ThreadEntry32>()`.
+        let mut has_entry = unsafe { Thread32First(snapshot, &mut entry) } != 0;
+        while has_entry {
+            if entry.th32_owner_process_id == pid {
+                // SAFETY: `entry.th32_thread_id` came from the snapshot for `pid`.
+                let thread = unsafe { OpenThread(THREAD_SUSPEND_RESUME, 0, entry.th32_thread_id) };
+                if thread.is_null() {
+                    if first_err.is_none() {
+                        first_err = Some(io::Error::last_os_error());
+                    }
+                } else {
+                    // SAFETY: `thread` is a valid handle with THREAD_SUSPEND_RESUME access.
+                    let prev_count = unsafe { ResumeThread(thread) };
+                    let resume_err = if prev_count == u32::MAX {
+                        Some(io::Error::last_os_error())
+                    } else {
+                        resumed += 1;
+                        None
+                    };
+                    // SAFETY: `thread` was opened above and is closed once here.
+                    unsafe {
+                        let _ = CloseHandle(thread);
+                    }
+                    if first_err.is_none() {
+                        first_err = resume_err;
+                    }
+                }
+            }
+            entry.dw_size = size_of::<ThreadEntry32>() as u32;
+            // SAFETY: `snapshot` is valid and `entry.dw_size` is reset before `Thread32Next`.
+            has_entry = unsafe { Thread32Next(snapshot, &mut entry) } != 0;
+        }
+        // SAFETY: `snapshot` was created above and is closed once here.
+        unsafe {
+            let _ = CloseHandle(snapshot);
+        }
+
+        if let Some(err) = first_err {
+            return Err(err);
+        }
+        if resumed == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::NotFound,
+                format!("no suspended primary thread found for child pid {pid}"),
+            ));
+        }
+        Ok(())
     }
 
     /// RAII wrapper around a Windows Job Object configured with `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`
@@ -102,7 +211,10 @@ mod win_job {
     }
 
     impl ChildJobGuard {
-        pub(super) fn create_and_assign(child: &Child) -> io::Result<Self> {
+        pub(super) fn create_and_assign(
+            child: &Child,
+            max_memory_mib: Option<u64>,
+        ) -> io::Result<Self> {
             // SAFETY: null security attributes and unnamed job object are valid per Win32 API.
             let handle = unsafe { CreateJobObjectW(null_mut(), null()) };
             if handle.is_null() {
@@ -112,6 +224,19 @@ mod win_job {
 
             let mut info = JobObjectExtendedLimitInformation::default();
             info.basic_limit_information.limit_flags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+            if let Some(mib) = max_memory_mib {
+                let bytes = mib
+                    .checked_mul(1024 * 1024)
+                    .and_then(|b| usize::try_from(b).ok())
+                    .ok_or_else(|| {
+                        io::Error::new(
+                            io::ErrorKind::InvalidInput,
+                            format!("max_memory_mib ({mib}) exceeds platform address space"),
+                        )
+                    })?;
+                info.basic_limit_information.limit_flags |= JOB_OBJECT_LIMIT_JOB_MEMORY;
+                info.job_memory_limit = bytes;
+            }
             // SAFETY: `info` is a valid, properly sized `JOBOBJECT_EXTENDED_LIMIT_INFORMATION`.
             let set_ok = unsafe {
                 SetInformationJobObject(
@@ -774,8 +899,35 @@ where
     run_captured_status_with_env_and_timeout(program, args, envs, &[], log_path, timeout)
 }
 
+/// Collect inherited environment variable keys matching any case-insensitive prefix in `prefixes`.
+fn collect_prefixed_env_keys(
+    keys: impl IntoIterator<Item = std::ffi::OsString>,
+    prefixes: &[&str],
+) -> Vec<std::ffi::OsString> {
+    if prefixes.is_empty() {
+        return Vec::new();
+    }
+    let upper_prefixes: Vec<String> = prefixes
+        .iter()
+        .filter(|p| !p.is_empty())
+        .map(|p| p.to_ascii_uppercase())
+        .collect();
+    if upper_prefixes.is_empty() {
+        return Vec::new();
+    }
+    keys.into_iter()
+        .filter(|key| {
+            let upper = key.to_string_lossy().to_ascii_uppercase();
+            upper_prefixes
+                .iter()
+                .any(|prefix| upper.starts_with(prefix))
+        })
+        .collect()
+}
+
 /// Execute `program` with `args`, explicit `envs_set`, explicit `envs_remove` (scrubbed from the
-/// inherited environment before applying `envs_set`), and an optional wall-clock `timeout`.
+/// inherited environment along with [`CHILD_ENV_SCRUB_PREFIXES`] before applying `envs_set`), and
+/// an optional wall-clock `timeout`.
 ///
 /// # Errors
 /// Returns [`PrideError::Io`], [`PrideError::ProcessStart`], or [`PrideError::ProcessTimedOut`].
@@ -792,6 +944,43 @@ where
     I: IntoIterator<Item = S>,
     S: AsRef<OsStr>,
 {
+    run_captured_status_with_limits(
+        program,
+        args,
+        envs_set,
+        envs_remove,
+        CHILD_ENV_SCRUB_PREFIXES,
+        log_path,
+        timeout,
+        None,
+    )
+}
+
+/// Execute `program` with `args`, explicit `envs_set`, exact `envs_remove`, case-insensitive
+/// `envs_remove_prefixes`, an optional wall-clock `timeout`, and an optional Windows Job Object
+/// memory ceiling `max_memory_mib`.
+///
+/// # Errors
+/// Returns [`PrideError::Io`], [`PrideError::ProcessStart`], or [`PrideError::ProcessTimedOut`].
+#[allow(clippy::too_many_arguments)]
+pub fn run_captured_status_with_limits<P, I, S>(
+    program: P,
+    args: I,
+    envs_set: &[(&OsStr, &OsStr)],
+    envs_remove: &[&str],
+    envs_remove_prefixes: &[&str],
+    log_path: &Path,
+    timeout: Option<Duration>,
+    max_memory_mib: Option<u64>,
+) -> Result<ExitStatus>
+where
+    P: AsRef<OsStr>,
+    I: IntoIterator<Item = S>,
+    S: AsRef<OsStr>,
+{
+    #[cfg(not(windows))]
+    let _ = max_memory_mib;
+
     let program_ref = program.as_ref();
     let program_label = program_ref.to_string_lossy().into_owned();
 
@@ -811,8 +1000,20 @@ where
     for key in envs_remove {
         command.env_remove(key);
     }
+    for key in collect_prefixed_env_keys(std::env::vars_os().map(|(k, _)| k), envs_remove_prefixes)
+    {
+        command.env_remove(&key);
+    }
     for &(key, val) in envs_set {
         command.env(key, val);
+    }
+
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        // Start suspended so Job Object assignment (KILL_ON_JOB_CLOSE + optional JOB_MEMORY)
+        // takes effect before the child executes its first instruction or spawns grandchildren.
+        command.creation_flags(win_job::CREATE_SUSPENDED);
     }
 
     let mut child = command.spawn().map_err(|source| PrideError::ProcessStart {
@@ -821,13 +1022,20 @@ where
     })?;
 
     #[cfg(windows)]
-    let job_guard = match win_job::ChildJobGuard::create_and_assign(&child) {
-        Ok(guard) => Some(guard),
-        Err(err) => {
-            // If the child already exited before assignment, we can still reap its status cleanly.
-            if let Ok(Some(status)) = child.try_wait() {
-                return Ok(status);
+    let job_guard = match win_job::ChildJobGuard::create_and_assign(&child, max_memory_mib) {
+        Ok(guard) => {
+            if let Err(err) = win_job::resume_suspended_process(&child) {
+                guard.terminate();
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(PrideError::ProcessStart {
+                    program: program_label,
+                    source: err,
+                });
             }
+            Some(guard)
+        }
+        Err(err) => {
             let _ = child.kill();
             let _ = child.wait();
             return Err(PrideError::ProcessStart {
@@ -969,6 +1177,43 @@ mod tests {
         .unwrap_err();
         assert!(matches!(err, PrideError::ProcessTimedOut { .. }));
     }
+
+    #[test]
+    fn prefix_env_scrubbing_matches_case_insensitively_and_strips_inherited_vars() {
+        let matched = collect_prefixed_env_keys(
+            [
+                "NEURODESK_TOTALSEGMENTATOR_MODEL_DIR",
+                "neurodesk_brain_extraction_model_dir",
+                "NEURODESK_MUSCLEMAP_MODEL_DIR",
+                "SAFE_VAR",
+            ]
+            .into_iter()
+            .map(std::ffi::OsString::from),
+            CHILD_ENV_SCRUB_PREFIXES,
+        );
+        assert_eq!(matched.len(), 3);
+        assert!(CHILD_ENV_SCRUB_LIST.contains(&"HTTPS_PROXY"));
+        assert!(CHILD_ENV_SCRUB_LIST.contains(&"SSL_CERT_FILE"));
+
+        let temp = tempfile::tempdir().unwrap();
+        let log = temp.path().join("env.log");
+        let status = run_captured_status_with_limits(
+            "/bin/sh",
+            [
+                "-c",
+                "printf 'HOME=%s|EXPLICIT=%s' \"$HOME\" \"$NEURODESK_EXPLICIT\"",
+            ],
+            &[(OsStr::new("NEURODESK_EXPLICIT"), OsStr::new("kept"))],
+            &[],
+            &["HOM"],
+            &log,
+            Some(Duration::from_secs(5)),
+            Some(512),
+        )
+        .unwrap();
+        assert!(status.success());
+        assert_eq!(fs::read_to_string(&log).unwrap(), "HOME=|EXPLICIT=kept");
+    }
 }
 
 #[cfg(all(test, windows))]
@@ -984,6 +1229,21 @@ mod windows_tests {
         assert_eq!(size_of::<win_job::JobObjectExtendedLimitInformation>(), 144);
 
         let temp = tempfile::tempdir().unwrap();
+        let mem_log = temp.path().join("mem_cap.log");
+        let status = run_captured_status_with_limits(
+            "cmd.exe",
+            ["/C", "echo", "job-mem-ok"],
+            &[],
+            &[],
+            CHILD_ENV_SCRUB_PREFIXES,
+            &mem_log,
+            Some(Duration::from_secs(10)),
+            Some(512),
+        )
+        .unwrap();
+        assert!(status.success());
+        assert!(fs::read_to_string(&mem_log).unwrap().contains("job-mem-ok"));
+
         let log = temp.path().join("timeout.log");
         let err = run_captured_with_timeout(
             "cmd.exe",

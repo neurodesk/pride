@@ -27,7 +27,7 @@ Philips PRIDE scanner host with no VC++ runtime or with Visual C++ 2015-2019 14.
   `dcm2niix.exe -v`, and `qsmxt.exe` subcommand CLI contract checks.
 #>
 param(
-    [ValidateSet('synthseg', 'qsmxt', 'synthsr', 'flames', 'n4', 'brainchop', 'totalsegmentator')]
+    [ValidateSet('synthseg', 'qsmxt', 'synthsr', 'flames', 'n4', 'brainchop', 'totalsegmentator', 'degibbs', 'brain-extraction', 'musclemap')]
     [string]$App = 'synthseg',
     [ValidateSet('none', 'vc2019')]
     [string]$SystemRuntime = 'none',
@@ -79,6 +79,9 @@ $PackageDirMap = @{
     'n4'               = 'inlineN4Pride'
     'brainchop'        = 'inlineBrainchopPride'
     'totalsegmentator' = 'inlineTotalSegmentatorPride'
+    'degibbs'          = 'inlineDegibbsPride'
+    'brain-extraction' = 'inlineBrainExtractionPride'
+    'musclemap'        = 'inlineMuscleMapPride'
     'qsmxt'            = 'inlineQSMxTPride'
 }
 $PackageDir = Join-Path $Bundle $PackageDirMap[$App]
@@ -86,7 +89,7 @@ $RunnerExe = Join-Path $PackageDir 'pride-runner.exe'
 $ManifestPath = Join-Path $PackageDir 'app.toml'
 $OrtBindingRel = 'app\node_modules\onnxruntime-node\bin\napi-v6\win32\x64'
 
-if ($App -in @('synthseg', 'flames', 'totalsegmentator')) {
+if ($App -in @('synthseg', 'flames', 'totalsegmentator', 'brain-extraction', 'musclemap')) {
     $AppSubDir = Join-Path $PackageDir $App
     $ExeName = "$App.exe"
     "--- Negative control: $App without the bundle app-local Visual C++ DLLs"
@@ -151,9 +154,9 @@ elseif ($App -eq 'synthsr') {
         }
     }
 }
-elseif ($App -in @('n4', 'brainchop')) {
-    # n4.exe, brainchop.exe, runtime/node.exe, and dcm2niix.exe are statically linked with zero
-    # VC++ runtime imports; positive execution in a clean Server Core container proves zero CRT dependency.
+elseif ($App -in @('n4', 'brainchop', 'degibbs')) {
+    # n4.exe, brainchop.exe, degibbs.exe, runtime/node.exe, and dcm2niix.exe are statically linked
+    # with zero VC++ runtime imports; positive execution in a clean Server Core container proves zero CRT dependency.
     "--- Static/WASM bundle ($App): no VC++ DLL dependency expected; verifying directly on container"
 }
 elseif ($App -eq 'qsmxt') {
@@ -227,14 +230,17 @@ if ($App -ne 'qsmxt') {
 }
 'Bundled dcm2niix.exe smoke check passed (exit 3).'
 
-if ($App -in @('synthseg', 'synthsr', 'flames', 'n4', 'brainchop', 'totalsegmentator')) {
+if ($App -in @('synthseg', 'synthsr', 'flames', 'n4', 'brainchop', 'totalsegmentator', 'degibbs', 'brain-extraction', 'musclemap')) {
     $DefaultPhantomMap = @{
         'synthseg'         = 'C:\e2e\phantoms\brain-160mm'
         'n4'               = 'C:\e2e\phantoms\brain-160mm'
         'brainchop'        = 'C:\e2e\phantoms\brain-160mm'
+        'degibbs'          = 'C:\e2e\phantoms\brain-160mm'
+        'brain-extraction' = 'C:\e2e\phantoms\brain-160mm'
         'flames'           = 'C:\e2e\phantoms\flair-160mm'
         'synthsr'          = 'C:\e2e\phantoms\t1w-32mm'
         'totalsegmentator' = 'C:\e2e\phantoms\abdomen-mr'
+        'musclemap'        = 'C:\e2e\phantoms\abdomen-mr'
     }
     $EffectivePhantomDir = if ([string]::IsNullOrWhiteSpace($PhantomDir)) { $DefaultPhantomMap[$App] } else { $PhantomDir }
     if (-not (Test-Path -LiteralPath $EffectivePhantomDir -PathType Container)) {
@@ -274,6 +280,9 @@ if ($App -in @('synthseg', 'synthsr', 'flames', 'n4', 'brainchop', 'totalsegment
         # Trailing positional options MUST follow all flags (clap trailing_var_arg).
         $ReplayArgs += 'model=mindmap-fast'
     }
+    elseif ($App -eq 'musclemap') {
+        $ReplayArgs += 'model=abdomen-v0.0'
+    }
 
     "--- Positive check: full pride-runner.exe replay for $App ($SystemRuntime)"
     $Sw = [Diagnostics.Stopwatch]::StartNew()
@@ -289,18 +298,20 @@ if ($App -in @('synthseg', 'synthsr', 'flames', 'n4', 'brainchop', 'totalsegment
         throw "pride-runner.exe replay failed for $App ($SystemRuntime) with exit code $ReplayExit after $([math]::Round($Sw.Elapsed.TotalSeconds, 1))s"
     }
 
+    $ExpectedSeriesCount = if ($App -eq 'brain-extraction') { 2 } else { 1 }
     $PublishedAll = @(Get-ChildItem -LiteralPath $ReplayOut -Force)
-    $PublishedDicoms = @($PublishedAll | Where-Object { -not $_.PSIsContainer -and $_.Name -match '^S01_IM_\d{4}\.dcm$' })
+    $PublishedDicoms = @($PublishedAll | Where-Object { -not $_.PSIsContainer -and $_.Name -match '^S0[1-9]_IM_\d{4}\.dcm$' })
     if ($PublishedAll.Count -eq 0 -or $PublishedDicoms.Count -ne $PublishedAll.Count) {
-        throw "Published directory $ReplayOut must contain only S01_IM_XXXX.dcm files (found $($PublishedAll.Count) items, $($PublishedDicoms.Count) matching)"
+        throw "Published directory $ReplayOut must contain only S0N_IM_XXXX.dcm files (found $($PublishedAll.Count) items, $($PublishedDicoms.Count) matching)"
     }
+    $ExpectedTotalSlices = $SourceSliceCount * $ExpectedSeriesCount
     if ($App -eq 'synthsr') {
         if ($PublishedDicoms.Count -lt $SourceSliceCount) {
             throw "Expected at least $SourceSliceCount derived Classic MR DICOM slices for $App nifti-grid output, found $($PublishedDicoms.Count)"
         }
     }
-    elseif ($PublishedDicoms.Count -ne $SourceSliceCount) {
-        throw "Expected $SourceSliceCount derived Classic MR DICOM slices for $App, found $($PublishedDicoms.Count)"
+    elseif ($PublishedDicoms.Count -ne $ExpectedTotalSlices) {
+        throw "Expected $ExpectedTotalSlices derived Classic MR DICOM slices ($ExpectedSeriesCount series x $SourceSliceCount) for $App, found $($PublishedDicoms.Count)"
     }
 
     $SummaryPath = Join-Path $ReplayWork 'job-summary.json'
@@ -331,15 +342,23 @@ if ($App -in @('synthseg', 'synthsr', 'flames', 'n4', 'brainchop', 'totalsegment
     if ($App -eq 'totalsegmentator' -and $Summary.metrics.option_resolution -ne 'fast') {
         throw "Expected totalsegmentator job-summary metrics.option_resolution = 'fast', got '$($Summary.metrics.option_resolution)'"
     }
-
-    if ($App -eq 'n4') {
-        if (-not (Test-Path -LiteralPath $VerifierExe -PathType Leaf)) {
-            throw "Required geometry verifier executable not found for n4 check: $VerifierExe"
+    if ($App -eq 'musclemap' -and $Summary.metrics.option_model -ne 'abdomen-v0.0') {
+        throw "Expected musclemap job-summary metrics.option_model = 'abdomen-v0.0', got '$($Summary.metrics.option_model)'"
+    }
+    if ($App -eq 'brain-extraction') {
+        if ([int]$Summary.metrics.output_series_count -ne 2 -or [int]$Summary.metrics.extra_mask_nonzero_voxels -le 0) {
+            throw "Expected brain-extraction dual-output summary (output_series_count=2, extra_mask_nonzero_voxels>0): $($Summary.metrics | ConvertTo-Json -Compress)"
         }
-        "--- Geometry check: verifying physical LPS centroid and bright-landmark preservation for n4 output"
+    }
+
+    if ($App -in @('n4', 'degibbs')) {
+        if (-not (Test-Path -LiteralPath $VerifierExe -PathType Leaf)) {
+            throw "Required geometry verifier executable not found for $App check: $VerifierExe"
+        }
+        "--- Geometry check: verifying physical LPS centroid and bright-landmark preservation for $App output"
         & $VerifierExe --verify-centroid $EffectivePhantomDir $ReplayOut 4.0
         if ($LASTEXITCODE -ne 0) {
-            throw "Physical LPS centroid/landmark verification failed for n4 replay output (exit $LASTEXITCODE)"
+            throw "Physical LPS centroid/landmark verification failed for $App replay output (exit $LASTEXITCODE)"
         }
     }
 

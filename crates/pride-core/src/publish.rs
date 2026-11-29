@@ -35,15 +35,19 @@ pub fn is_valid_derived_filename(name: &str) -> bool {
 /// Stage and publish all derived DICOM files (`S<nn>_IM_<nnnn>.dcm`) from `derived_dir` into an
 /// empty `output_dir`.
 ///
-/// Every file is first copied, flushed (`sync_all`), and size-verified in a private staging
-/// directory under `derived_dir`'s parent (inside `<app>-work`, never inside the PRIDE output root)
-/// so partial copies are never visible under final names in `output_dir`. Completed files are then
-/// exposed via atomic non-overwriting same-volume hard links (`fs::hard_link`), falling back to a
-/// kernel-enforced atomic no-replace rename (`MoveFileExW(..., 0)` on Windows;
-/// `renameat2(..., RENAME_NOREPLACE)` on Linux) when the same-volume filesystem does not support
-/// hard links, or to exclusive `create_new` verified copying when `work_dir` and `output_dir` span
-/// different volumes (e.g. offline `replay`). Rollback removes only files created by this call and
-/// never deletes pre-existing files belonging to another writer.
+/// Every file is first copied, flushed (`sync_all`), size-verified, and validated in a private
+/// staging directory under `derived_dir`'s parent (inside `<app>-work`, never inside the PRIDE
+/// output root) so partial or invalid files are never visible under final names in `output_dir`.
+/// Completed files are then exposed individually via atomic non-overwriting same-volume hard links
+/// (`fs::hard_link`), falling back to a kernel-enforced atomic no-replace rename
+/// (`MoveFileExW(..., 0)` on Windows; `renameat2(..., RENAME_NOREPLACE)` on Linux) when the
+/// same-volume filesystem does not support hard links. When `work_dir` and `output_dir` span
+/// different volumes (e.g. offline `replay`), exposure falls back to an exclusive `create_new`
+/// verified copy directly into `output_dir` (so a concurrent reader could observe a partial file
+/// while a cross-volume copy is in flight, though Philips PRIDE always places input and output on
+/// the same `G:` volume and only imports `output_dir` after `pride-runner` exits with status 0).
+/// On any exposure error, best-effort rollback removes files created by this call without deleting
+/// pre-existing files belonging to another writer.
 ///
 /// Originals remain intact inside `derived_dir` for post-job inspection.
 ///

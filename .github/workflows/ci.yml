@@ -124,8 +124,8 @@ jobs:
         shell: pwsh
         run: |
           ./scripts/build-bundle.ps1 -App probe -OutDir dist\probe -Zip dist\neurodesk-pride-probe-windows-x64.zip -Force
-          ./scripts/verify-bundle.ps1 -Bundle dist\probe
+          ./scripts/verify-bundle.ps1 -Bundle dist\probe -ExpectedManifest apps\probe\app.toml
           Expand-Archive -LiteralPath dist\neurodesk-pride-probe-windows-x64.zip -DestinationPath dist\extracted -Force
-          ./scripts/verify-bundle.ps1 -Bundle dist\extracted
+          ./scripts/verify-bundle.ps1 -Bundle dist\extracted -ExpectedManifest apps\probe\app.toml
           & dist\extracted\inlineNeurodeskProbe\pride-runner.exe self-check --manifest dist\extracted\inlineNeurodeskProbe\app.toml
           if ($LASTEXITCODE -ne 0) { throw 'Extracted bundle self-check failed' }

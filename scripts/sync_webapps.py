@@ -75,25 +75,6 @@ WINDOWS_RESERVED_STEMS = frozenset(
     }
 )
 
-REQUIRED_NOTICES_BY_APP: dict[str, tuple[str, ...]] = {
-    "synthseg": ("LICENSE", "NOTICE"),
-    "synthsr": ("LICENSE", "NOTICE", "THIRD_PARTY_NOTICES.md"),
-    "flames": ("LICENSE", "NOTICE"),
-    "n4": ("LICENSE", "NOTICE"),
-    "brainchop": (
-        "LICENSE",
-        "NOTICE",
-        "app/node_modules/@brainchop/core/THIRD_PARTY_NOTICES.md",
-        "licenses/node/LICENSE",
-    ),
-    "totalsegmentator": (
-        "LICENSE",
-        "NOTICE",
-        "licenses/node/LICENSE",
-        "licenses/onnxruntime/LICENSE",
-        "licenses/npm/THIRD_PARTY.txt",
-    ),
-}
 DEFAULT_REQUIRED_NOTICES: tuple[str, ...] = ("LICENSE", "NOTICE")
 
 HEX64_RE = re.compile(r"^[0-9a-fA-F]{64}$")
@@ -127,6 +108,7 @@ class TrackedApp:
     current_source_url: str
     current_archive_sha256: str
     current_file_sha256: str
+    required_notices: tuple[str, ...] = DEFAULT_REQUIRED_NOTICES
 
 
 @dataclasses.dataclass
@@ -382,6 +364,16 @@ def discover_tracked_apps(
         if not isinstance(rel_path, str) or not isinstance(archive_sha, str) or not isinstance(file_sha, str):
             raise SyncError(f"{manifest_path}: CLI asset '{cli_asset_id}' missing required path or hash fields")
 
+        rel_subdir = rel_path.split("/", 1)[0] if "/" in rel_path else ""
+        packaging = doc.get("packaging")
+        archive_notices: list[str] = []
+        if isinstance(packaging, dict) and isinstance(packaging.get("required_notices"), list):
+            prefix = f"{rel_subdir}/" if rel_subdir else ""
+            for entry in packaging["required_notices"]:
+                if isinstance(entry, str) and prefix and entry.startswith(prefix):
+                    archive_notices.append(entry[len(prefix) :])
+        resolved_notices = tuple(archive_notices) if archive_notices else DEFAULT_REQUIRED_NOTICES
+
         tracked.append(
             TrackedApp(
                 app_id=app_id,
@@ -397,6 +389,7 @@ def discover_tracked_apps(
                 current_source_url=source_url,
                 current_archive_sha256=archive_sha.lower(),
                 current_file_sha256=file_sha.lower(),
+                required_notices=resolved_notices,
             )
         )
 
@@ -484,11 +477,7 @@ def inspect_zip_and_hash_executable(
             f"Expected CLI asset relative_path '<subdir>/<exe>' for {app_id}, got {cli_relative_path!r}"
         )
     expected_exe = rel_parts[1]
-    notices = (
-        required_notices
-        if required_notices is not None
-        else REQUIRED_NOTICES_BY_APP.get(app_id, DEFAULT_REQUIRED_NOTICES)
-    )
+    notices = required_notices if required_notices is not None else DEFAULT_REQUIRED_NOTICES
 
     try:
         zf = zipfile.ZipFile(zip_path, "r")
@@ -948,6 +937,7 @@ def sync_one_app(
             app_id=app.app_id,
             cli_relative_path=app.cli_relative_path,
             archive_layout=app.archive_layout,
+            required_notices=app.required_notices,
         )
 
     apply_manifest_update(

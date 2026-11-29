@@ -45,6 +45,17 @@ archive_layout = "flat"
 kind = "file"
 filename = "input_synthsr.nii.gz"
 
+[packaging]
+requires_vc_runtime = true
+vc_extra_rel_dir = "synthsr"
+allowed_native_subtree = "synthsr"
+required_notices = [
+  "dcm2niix.LICENSE",
+  "synthsr/LICENSE",
+  "synthsr/NOTICE",
+  "synthsr/THIRD_PARTY_NOTICES.md",
+]
+
 [[assets]]
 id = "synthsr-cli"
 relative_path = "synthsr/synthsr.exe"

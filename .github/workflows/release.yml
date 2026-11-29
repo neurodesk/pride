@@ -112,7 +112,7 @@ jobs:
         shell: pwsh
         run: ./scripts/export-vc-runtime.ps1 -FromPinnedRedist -OutDir dist\vc-runtime -Force
 
-      - name: Assemble and verify offline Windows bundles (probe, qsmxt, synthseg, synthsr, flames, n4, brainchop, totalsegmentator)
+      - name: Assemble and verify offline Windows bundles (probe, qsmxt, synthseg, synthsr, flames, brain-extraction, musclemap, totalsegmentator, n4, brainchop, degibbs)
         shell: pwsh
         env:
           BUNDLE_TAG: ${{ needs.resolve-target.outputs.bundle_tag }}
@@ -134,10 +134,10 @@ jobs:
           # 1. Phase 0 Probe
           $ProbeZip = "dist\release\neurodesk-pride-probe-$Tag-windows-x64.zip"
           ./scripts/build-bundle.ps1 -App probe -OutDir dist\probe -DownloadCacheDir $DownloadCache -Zip $ProbeZip -Force
-          ./scripts/verify-bundle.ps1 -Bundle dist\probe
+          ./scripts/verify-bundle.ps1 -Bundle dist\probe -ExpectedManifest apps\probe\app.toml
           Remove-Item -LiteralPath dist\probe -Recurse -Force
           Expand-Archive -LiteralPath $ProbeZip -DestinationPath dist\check-probe -Force
-          ./scripts/verify-bundle.ps1 -Bundle dist\check-probe
+          ./scripts/verify-bundle.ps1 -Bundle dist\check-probe -ExpectedManifest apps\probe\app.toml
           & dist\check-probe\inlineNeurodeskProbe\pride-runner.exe self-check --manifest dist\check-probe\inlineNeurodeskProbe\app.toml
           if ($LASTEXITCODE -ne 0) { throw 'Extracted probe self-check failed' }
           Remove-Item -LiteralPath dist\check-probe -Recurse -Force
@@ -149,39 +149,37 @@ jobs:
               -VcRuntimeDir dist\vc-runtime `
               -VcRuntimeChecksums packaging\vc-runtime\vc-runtime-14.44.35211.0.sha256 `
               -Zip $QsmZip -Force
-          ./scripts/verify-bundle.ps1 -Bundle dist\qsmxt
+          ./scripts/verify-bundle.ps1 -Bundle dist\qsmxt -ExpectedManifest apps\qsmxt\app.toml
           Remove-Item -LiteralPath dist\qsmxt -Recurse -Force
           Expand-Archive -LiteralPath $QsmZip -DestinationPath C:\e2e\qsmxt-bundle -Force
-          ./scripts/verify-bundle.ps1 -Bundle C:\e2e\qsmxt-bundle
+          ./scripts/verify-bundle.ps1 -Bundle C:\e2e\qsmxt-bundle -ExpectedManifest apps\qsmxt\app.toml
           & C:\e2e\qsmxt-bundle\inlineQSMxTPride\pride-runner.exe self-check --manifest C:\e2e\qsmxt-bundle\inlineQSMxTPride\app.toml
           if ($LASTEXITCODE -ne 0) { throw 'Extracted qsmxt self-check failed' }
 
-          # 3. Declarative neurodesk/webapps bundles (synthseg, synthsr, flames, totalsegmentator
-          #    with strictly pinned app-local VC++ 14.44.35211.0 DLLs; n4 and brainchop are
-          #    pure-WASM zero-DLL bundles with no VC++ CRT dependency). Standard 8 GiB windows-2022
-          #    runners have <6144-12288 MiB free RAM, so CI passes -SkipRamCheck while scanner
-          #    installs enforce each app's manifest min_free_ram_mib by default. Remove each staging
-          #    dist\<app> directory immediately after zipping and verifying to keep disk usage lean.
-          foreach ($WebappApp in @('synthseg', 'synthsr', 'flames', 'totalsegmentator')) {
+          # 3. Declarative neurodesk/webapps bundles (VC++-dependent ONNX bundles + zero-DLL WASM bundles).
+          #    Standard 8 GiB windows-2022 runners have <6144-12288 MiB free RAM, so CI passes -SkipRamCheck
+          #    while scanner installs enforce each app's manifest min_free_ram_mib by default. Remove each
+          #    staging dist\<app> directory immediately after zipping and verifying to keep disk usage lean.
+          foreach ($WebappApp in @('synthseg', 'synthsr', 'flames', 'brain-extraction', 'musclemap', 'totalsegmentator')) {
               $AppZip = "dist\release\neurodesk-pride-$WebappApp-$Tag-windows-x64.zip"
               ./scripts/build-bundle.ps1 -App $WebappApp -OutDir "dist\$WebappApp" `
                   -DownloadCacheDir $DownloadCache `
                   -VcRuntimeDir dist\vc-runtime `
                   -VcRuntimeChecksums packaging\vc-runtime\vc-runtime-14.44.35211.0.sha256 `
                   -SkipRamCheck -Zip $AppZip -Force
-              ./scripts/verify-bundle.ps1 -Bundle "dist\$WebappApp"
+              ./scripts/verify-bundle.ps1 -Bundle "dist\$WebappApp" -ExpectedManifest "apps\$WebappApp\app.toml"
               Remove-Item -LiteralPath "dist\$WebappApp" -Recurse -Force
               Expand-Archive -LiteralPath $AppZip -DestinationPath "C:\e2e\$WebappApp-bundle" -Force
-              ./scripts/verify-bundle.ps1 -Bundle "C:\e2e\$WebappApp-bundle"
+              ./scripts/verify-bundle.ps1 -Bundle "C:\e2e\$WebappApp-bundle" -ExpectedManifest "apps\$WebappApp\app.toml"
           }
-          foreach ($WasmApp in @('n4', 'brainchop')) {
+          foreach ($WasmApp in @('n4', 'brainchop', 'degibbs')) {
               $WasmZip = "dist\release\neurodesk-pride-$WasmApp-$Tag-windows-x64.zip"
               ./scripts/build-bundle.ps1 -App $WasmApp -OutDir "dist\$WasmApp" `
                   -DownloadCacheDir $DownloadCache -SkipRamCheck -Zip $WasmZip -Force
-              ./scripts/verify-bundle.ps1 -Bundle "dist\$WasmApp"
+              ./scripts/verify-bundle.ps1 -Bundle "dist\$WasmApp" -ExpectedManifest "apps\$WasmApp\app.toml"
               Remove-Item -LiteralPath "dist\$WasmApp" -Recurse -Force
               Expand-Archive -LiteralPath $WasmZip -DestinationPath "C:\e2e\$WasmApp-bundle" -Force
-              ./scripts/verify-bundle.ps1 -Bundle "C:\e2e\$WasmApp-bundle"
+              ./scripts/verify-bundle.ps1 -Bundle "C:\e2e\$WasmApp-bundle" -ExpectedManifest "apps\$WasmApp\app.toml"
           }
           if (Test-Path -LiteralPath $DownloadCache) {
               Remove-Item -LiteralPath $DownloadCache -Recurse -Force
@@ -268,14 +266,17 @@ jobs:
               @{ App = 'qsmxt';            Runtimes = @('none') }
               @{ App = 'n4';               Runtimes = @('none', 'vc2019') }
               @{ App = 'brainchop';        Runtimes = @('none', 'vc2019') }
+              @{ App = 'degibbs';          Runtimes = @('none', 'vc2019') }
+              @{ App = 'brain-extraction'; Runtimes = @('none', 'vc2019') }
               @{ App = 'synthseg';         Runtimes = @('none', 'vc2019') }
               @{ App = 'flames';           Runtimes = @('none', 'vc2019') }
               @{ App = 'synthsr';          Runtimes = @('none', 'vc2019') }
+              @{ App = 'musclemap';        Runtimes = @('none', 'vc2019') }
               @{ App = 'totalsegmentator'; Runtimes = @('none', 'vc2019') }
           )
           foreach ($Check in $ContainerChecks) {
+              $TargetApp = $Check.App
               foreach ($Runtime in $Check.Runtimes) {
-                  $TargetApp = $Check.App
                   Write-Host "=== Running Windows Server Core container verification: $TargetApp ($Runtime) ==="
                   docker run --rm `
                       -v C:\e2e:C:\e2e `
@@ -285,6 +286,10 @@ jobs:
                   if ($LASTEXITCODE -ne 0) {
                       throw "Windows Server Core container verification ($TargetApp/$Runtime) failed with exit code $LASTEXITCODE"
                   }
+              }
+              $ExtractedDir = "C:\e2e\$TargetApp-bundle"
+              if (Test-Path -LiteralPath $ExtractedDir) {
+                  Remove-Item -LiteralPath $ExtractedDir -Recurse -Force
               }
           }
 

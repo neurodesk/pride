@@ -47,6 +47,19 @@ archive_layout = "single-top-dir"
 kind = "directory-stem-suffix"
 suffix = "_totalseg_total_mr.nii.gz"
 
+[packaging]
+requires_vc_runtime = true
+vc_extra_rel_dir = "totalsegmentator/app/node_modules/onnxruntime-node/bin/napi-v6/win32/x64"
+allowed_native_subtree = "totalsegmentator"
+required_notices = [
+  "dcm2niix.LICENSE",
+  "totalsegmentator/LICENSE",
+  "totalsegmentator/NOTICE",
+  "totalsegmentator/licenses/node/LICENSE",
+  "totalsegmentator/licenses/onnxruntime/LICENSE",
+  "totalsegmentator/licenses/npm/THIRD_PARTY.txt",
+]
+
 [[assets]]
 id = "totalsegmentator-cli"
 relative_path = "totalsegmentator/totalsegmentator.exe"

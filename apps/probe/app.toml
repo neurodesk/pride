@@ -15,3 +15,8 @@ allow_enhanced_mr = true
 
 [self_check]
 min_free_ram_mib = 512
+
+[packaging]
+requires_vc_runtime = false
+disallow_native_libs = false
+required_notices = []

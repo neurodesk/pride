@@ -29,6 +29,10 @@ series_description = "QSM susceptibility map"
 encoding = "quantitative-map"
 ucum_unit = "10*-6"
 
+[packaging]
+requires_vc_runtime = true
+required_notices = ["qsmxt.LICENSE", "dcm2niix.LICENSE"]
+
 [[assets]]
 id = "qsmxt"
 relative_path = "qsmxt.exe"

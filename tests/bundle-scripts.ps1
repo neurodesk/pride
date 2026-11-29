@@ -136,25 +136,20 @@ try {
         throw "verify-bundle.ps1 failed to reject rogue .node addon placed in a probe bundle"
     }
 
-    # 4c. verify-bundle.ps1 must enforce the zero-DLL / zero-.node rule for WASM bundles (`brainchop`)
-    #     even if a recognized VC++ runtime DLL is present and listed in both manifests.
+    # 4c. verify-bundle.ps1 must enforce the zero-DLL / zero-.node rule declared in [packaging]
+    #     (`disallow_native_libs = true`) even if a recognized VC++ runtime DLL is present and listed in both manifests.
     $ZeroDllBundle = Join-Path $Work 'spoof-brainchop-zerodll'
     Copy-Item -LiteralPath $ValidBundle -Destination $ZeroDllBundle -Recurse
     $ZeroPkg = Join-Path $ZeroDllBundle 'inlineNeurodeskProbe'
     $ZeroManifestPath = Join-Path $ZeroPkg 'app.toml'
-    $ZeroToml = (Get-Content -LiteralPath $ZeroManifestPath -Raw -Encoding UTF8) -replace '(?m)^id\s*=\s*"probe"', 'id = "brainchop"'
-    Set-Content -LiteralPath $ZeroManifestPath -Value $ZeroToml -NoNewline -Encoding UTF8
-    foreach ($ReqRel in @(
-        'dcm2niix.LICENSE',
-        (Join-Path 'brainchop' 'LICENSE'),
-        (Join-Path 'brainchop' 'NOTICE'),
-        (Join-Path 'brainchop' (Join-Path 'app' (Join-Path 'node_modules' (Join-Path '@brainchop' (Join-Path 'core' 'THIRD_PARTY_NOTICES.md'))))),
-        (Join-Path 'brainchop' (Join-Path 'licenses' (Join-Path 'node' 'LICENSE'))),
-        'msvcp140.dll'
-    )) {
+    $ZeroToml = (Get-Content -LiteralPath $ZeroManifestPath -Raw -Encoding UTF8) `
+        -replace '(?m)^id\s*=\s*"probe"', 'id = "brainchop"' `
+        -replace '(?m)^disallow_native_libs\s*=\s*false', 'disallow_native_libs = true'
+    [IO.File]::WriteAllText($ZeroManifestPath, $ZeroToml, (New-Object 'System.Text.UTF8Encoding' $false))
+    foreach ($ReqRel in @('msvcp140.dll')) {
         $Full = Join-Path $ZeroPkg $ReqRel
         [void][IO.Directory]::CreateDirectory((Split-Path -Parent $Full))
-        Set-Content -LiteralPath $Full -Value 'test-notice-or-dll' -NoNewline -Encoding ASCII
+        Set-Content -LiteralPath $Full -Value 'test-dll' -NoNewline -Encoding ASCII
     }
     $ZeroPkgResolved = (Resolve-Path -LiteralPath $ZeroPkg).Path
     $ZeroPkgWithSep = $ZeroPkgResolved.TrimEnd('\', '/') + [IO.Path]::DirectorySeparatorChar
@@ -187,6 +182,71 @@ try {
         throw "verify-bundle.ps1 failed to reject msvcp140.dll in a zero-DLL brainchop bundle"
     }
 
+    # 4d. verify-bundle.ps1 TOML parser must handle commas inside quoted notice filenames and
+    #     multiline strings containing '[packaging]', and enforce -ExpectedManifest byte pinning.
+    $TomlEdgeBundle = Join-Path $Work 'toml-edge-bundle'
+    Copy-Item -LiteralPath $ValidBundle -Destination $TomlEdgeBundle -Recurse
+    $TomlEdgePkg = Join-Path $TomlEdgeBundle 'inlineNeurodeskProbe'
+    Set-Content -LiteralPath (Join-Path $TomlEdgePkg 'NOTICE,2026.txt') -Value 'third-party notice with comma' -NoNewline -Encoding ASCII
+    $TomlEdgeManifest = Join-Path $TomlEdgePkg 'app.toml'
+    $TomlEdgeText = @'
+id = "probe"
+version = "0.1.0"
+runtime_tier = "native-cli"
+"webapp.example" = "not-a-webapp-table"
+description = """
+Multiline string containing a decoy table header:
+[packaging]
+disallow_native_libs = true
+"""
+
+[pride]
+package_name = "Neurodesk PRIDE Scanner Probe"
+install_dir = "inlineNeurodeskProbe"
+entrypoint = "pride-launch.pl"
+work_dir_name = "probe-work"
+
+[inputs]
+min_series = 1
+max_series = 64
+
+[packaging]
+requires_vc_runtime = false
+disallow_native_libs = false
+required_notices = ["NOTICE\U0000002C2026.txt"]
+'@
+    [IO.File]::WriteAllText($TomlEdgeManifest, $TomlEdgeText, (New-Object 'System.Text.UTF8Encoding' $false))
+    $TomlPkgWithSep = (Resolve-Path -LiteralPath $TomlEdgePkg).Path.TrimEnd('\', '/') + [IO.Path]::DirectorySeparatorChar
+    $TomlPkgLines = @('Neurodesk PRIDE package: probe', '', 'SHA-256  path')
+    $TomlPkgLines += @(Get-ChildItem -LiteralPath $TomlEdgePkg -Recurse -Force) |
+        Where-Object { -not $_.PSIsContainer -and $_.Name -ne 'PACKAGE-MANIFEST.txt' } |
+        Sort-Object FullName |
+        ForEach-Object {
+            '{0}  {1}' -f (Get-FileHash -LiteralPath $_.FullName -Algorithm SHA256).Hash.ToUpperInvariant(), $_.FullName.Substring($TomlPkgWithSep.Length).Replace('\', '/')
+        }
+    [IO.File]::WriteAllLines((Join-Path $TomlEdgePkg 'PACKAGE-MANIFEST.txt'), $TomlPkgLines, (New-Object 'System.Text.UTF8Encoding' $false))
+    $TomlRootResolved = (Resolve-Path -LiteralPath $TomlEdgeBundle).Path
+    $TomlRootWithSep = $TomlRootResolved.TrimEnd('\', '/') + [IO.Path]::DirectorySeparatorChar
+    $TomlOuterLines = @('Neurodesk PRIDE bundle: probe', '', 'SHA-256  path')
+    $TomlOuterLines += @(Get-ChildItem -LiteralPath $TomlRootResolved -Recurse -Force) |
+        Where-Object { -not $_.PSIsContainer -and $_.Name -ne 'BUNDLE-MANIFEST.txt' } |
+        Sort-Object FullName |
+        ForEach-Object {
+            '{0}  {1}' -f (Get-FileHash -LiteralPath $_.FullName -Algorithm SHA256).Hash.ToUpperInvariant(), $_.FullName.Substring($TomlRootWithSep.Length)
+        }
+    [IO.File]::WriteAllLines((Join-Path $TomlEdgeBundle 'BUNDLE-MANIFEST.txt'), $TomlOuterLines, (New-Object 'System.Text.UTF8Encoding' $false))
+    & $VerifyScript -Bundle $TomlEdgeBundle
+    $RejectedManifestDrift = $false
+    try {
+        & $VerifyScript -Bundle $TomlEdgeBundle -ExpectedManifest (Join-Path $RepoRoot (Join-Path 'apps' (Join-Path 'probe' 'app.toml')))
+    }
+    catch {
+        $RejectedManifestDrift = $_.Exception.Message -like '*does not match expected manifest*'
+    }
+    if (-not $RejectedManifestDrift) {
+        throw 'verify-bundle.ps1 -ExpectedManifest failed to reject modified app.toml'
+    }
+
     # 5. install-bundle.ps1 fresh install + atomic upgrade into a clean PRIDE root must pass self-check.
     $InstallScript = Join-Path $RepoRoot 'scripts' 'install-bundle.ps1'
     $PrideRoot = Join-Path $Work 'pride-root'
@@ -204,6 +264,100 @@ try {
         throw "install-bundle.ps1 left temporary install directories behind: $($Leftover.Name -join ', ')"
     }
 
+    # 5b. install-bundle.ps1 must reject out-of-sync XML and roll back to the previous working install.
+    $DriftedBundle = Join-Path $Work 'drifted-xml-bundle'
+    Copy-Item -LiteralPath $ValidBundle -Destination $DriftedBundle -Recurse
+    $DriftedXmlPath = Join-Path $DriftedBundle (Join-Path 'packageconfiguration' 'Probe.xml')
+    $DriftedXmlText = (Get-Content -LiteralPath $DriftedXmlPath -Raw -Encoding UTF8).Replace('Neurodesk PRIDE Scanner Probe', 'Tampered Probe Name')
+    [IO.File]::WriteAllText($DriftedXmlPath, $DriftedXmlText, (New-Object 'System.Text.UTF8Encoding' $false))
+    $DriftedRootResolved = (Resolve-Path -LiteralPath $DriftedBundle).Path
+    $DriftedRootWithSep = $DriftedRootResolved.TrimEnd('\', '/') + [IO.Path]::DirectorySeparatorChar
+    $DriftedOuterLines = @('Neurodesk PRIDE bundle: probe', '', 'SHA-256  path')
+    $DriftedOuterLines += @(Get-ChildItem -LiteralPath $DriftedRootResolved -Recurse -Force) |
+        Where-Object { -not $_.PSIsContainer -and $_.Name -ne 'BUNDLE-MANIFEST.txt' } |
+        Sort-Object FullName |
+        ForEach-Object {
+            '{0}  {1}' -f (Get-FileHash -LiteralPath $_.FullName -Algorithm SHA256).Hash.ToUpperInvariant(), $_.FullName.Substring($DriftedRootWithSep.Length)
+        }
+    [IO.File]::WriteAllLines((Join-Path $DriftedBundle 'BUNDLE-MANIFEST.txt'), $DriftedOuterLines, (New-Object 'System.Text.UTF8Encoding' $false))
+    $RejectedDriftedXml = $false
+    try {
+        & $InstallScript -Bundle $DriftedBundle -PrideRoot $PrideRoot
+    }
+    catch {
+        $RejectedDriftedXml = $_.Exception.Message -like '*out of sync*'
+    }
+    if (-not $RejectedDriftedXml) {
+        throw 'install-bundle.ps1 failed to reject out-of-sync PRIDE XML'
+    }
+    $RestoredXml = Get-Content -LiteralPath (Join-Path $PrideRoot (Join-Path 'packageconfiguration' 'Probe.xml')) -Raw -Encoding UTF8
+    if ($RestoredXml -notmatch 'Neurodesk PRIDE Scanner Probe') {
+        throw 'install-bundle.ps1 did not roll back previous PRIDE XML after check-xml failure'
+    }
+
+    # 5c. uninstall-bundle.ps1 must fail closed when InputRoot is absent, block while an active
+    #     <guid>\<work_dir_name>\.pride-job-active marker exists, allow uninstall when only a
+    #     completed GUID-level .pride-job.lock directory remains, and cleanly remove package + XML.
+    $UninstallScript = Join-Path $RepoRoot 'scripts' 'uninstall-bundle.ps1'
+    $MissingInputRoot = Join-Path $Work 'does-not-exist-input-root'
+    $RejectedMissingRoot = $false
+    try {
+        & $UninstallScript -App probe -PrideRoot $PrideRoot -InputRoot $MissingInputRoot
+    }
+    catch {
+        $RejectedMissingRoot = $_.Exception.Message -like '*cannot verify active jobs*'
+    }
+    if (-not $RejectedMissingRoot) {
+        throw 'uninstall-bundle.ps1 failed to fail closed when -InputRoot does not exist'
+    }
+
+    $FakeInputRoot = Join-Path $Work 'fake-input-root'
+    # Completed job reservation directory at GUID level (.pride-job.lock) must NOT block uninstall.
+    [void][IO.Directory]::CreateDirectory((Join-Path $FakeInputRoot (Join-Path 'guid-done-1' '.pride-job.lock')))
+    [void][IO.Directory]::CreateDirectory((Join-Path $FakeInputRoot (Join-Path 'guid-done-1' 'probe-work')))
+
+    # Live active job marker inside <guid>\<work_dir_name>\.pride-job-active MUST block uninstall.
+    [void][IO.Directory]::CreateDirectory((Join-Path $FakeInputRoot (Join-Path 'guid-active-1' '.pride-job.lock')))
+    $FakeActiveWorkDir = Join-Path $FakeInputRoot (Join-Path 'guid-active-1' 'probe-work')
+    [void][IO.Directory]::CreateDirectory($FakeActiveWorkDir)
+    $FakeActiveMarker = Join-Path $FakeActiveWorkDir '.pride-job-active'
+    Set-Content -LiteralPath $FakeActiveMarker -Value 'pid=12345' -NoNewline -Encoding ASCII
+    $BlockedUninstall = $false
+    try {
+        & $UninstallScript -App probe -PrideRoot $PrideRoot -InputRoot $FakeInputRoot
+    }
+    catch {
+        $BlockedUninstall = $_.Exception.Message -like '*active job marker*'
+    }
+    if (-not $BlockedUninstall) {
+        throw 'uninstall-bundle.ps1 failed to refuse uninstall while an active .pride-job-active marker exists'
+    }
+    Remove-Item -LiteralPath $FakeActiveMarker -Force
+    # Verify uninstall works even with TOML Unicode escape in work_dir_name and missing pride-runner.exe.
+    $InstalledManifest = Join-Path $PrideRoot (Join-Path 'inlineNeurodeskProbe' 'app.toml')
+    $EscapedManifest = (Get-Content -LiteralPath $InstalledManifest -Raw -Encoding UTF8).Replace('work_dir_name = "probe-work"', 'work_dir_name = "probe\u002Dwork"')
+    [IO.File]::WriteAllText($InstalledManifest, $EscapedManifest, (New-Object 'System.Text.UTF8Encoding' $false))
+    Remove-Item -LiteralPath (Join-Path $PrideRoot (Join-Path 'inlineNeurodeskProbe' 'pride-runner.exe')) -Force
+    Set-Content -LiteralPath $FakeActiveMarker -Value 'pid=54321' -NoNewline -Encoding ASCII
+    $BlockedEscaped = $false
+    try {
+        & $UninstallScript -App probe -PrideRoot $PrideRoot -InputRoot $FakeInputRoot
+    }
+    catch {
+        $BlockedEscaped = $_.Exception.Message -like '*active job marker*' -and $_.Exception.Message -like '*pid=54321*'
+    }
+    if (-not $BlockedEscaped) {
+        throw 'uninstall-bundle.ps1 failed to decode escaped work_dir_name or refuse uninstall without pride-runner.exe'
+    }
+    Remove-Item -LiteralPath $FakeActiveMarker -Force
+    & $UninstallScript -App probe -PrideRoot $PrideRoot -InputRoot $FakeInputRoot
+    if (Test-Path -LiteralPath (Join-Path $PrideRoot 'inlineNeurodeskProbe')) {
+        throw 'uninstall-bundle.ps1 left inlineNeurodeskProbe behind'
+    }
+    if (Test-Path -LiteralPath (Join-Path $PrideRoot (Join-Path 'packageconfiguration' 'Probe.xml'))) {
+        throw 'uninstall-bundle.ps1 left packageconfiguration/Probe.xml behind'
+    }
+
     # 6. build-bundle.ps1 must have zero hardcoded GitHub release download URLs (all archive URLs
     #    and archive SHA-256 pins live exclusively in apps/<app>/app.toml).
     $BuildScriptText = Get-Content -LiteralPath $BuildScript -Raw -Encoding UTF8
@@ -211,24 +365,30 @@ try {
         throw "scripts/build-bundle.ps1 must not hardcode GitHub releases/download URLs; read them from validate-manifest --json"
     }
 
-    # 7. -ShowPins must resolve single-source pins and archive layouts dynamically from app.toml
-    #    (no hardcoded archive hashes in tests so manifest-only sync PRs stay green).
+    # 7. -ShowPins must resolve single-source pins, layouts, and [packaging] flags dynamically from app.toml
+    #    for both existing and newly onboarded apps (degibbs, brain-extraction, musclemap).
     $Utf8NoBom = New-Object 'System.Text.UTF8Encoding' $false
+    foreach ($CheckApp in @('totalsegmentator', 'degibbs', 'brain-extraction', 'musclemap')) {
+        $AppManifestPath = Join-Path $RepoRoot (Join-Path 'apps' (Join-Path $CheckApp 'app.toml'))
+        $AppManifest = (& $RunnerFull validate-manifest --manifest $AppManifestPath --json | Out-String) | ConvertFrom-Json
+        $AppCli = @($AppManifest.assets | Where-Object { $_.id -eq $AppManifest.webapp.cli_asset_id })[0]
+        $AppD2n = @($AppManifest.assets | Where-Object { $_.id -eq $AppManifest.webapp.dcm2niix_asset_id })[0]
+        $AppPins = (& $BuildScript -App $CheckApp -RunnerExe $RunnerFull -ShowPins | Out-String) | ConvertFrom-Json
+        if ($AppPins.install_dir -ne $AppManifest.pride.install_dir `
+            -or $AppPins.layout -ne $AppManifest.webapp.archive_layout `
+            -or $AppPins.app_zip_url -ne $AppCli.source_url `
+            -or $AppPins.app_zip_sha256 -ne $AppCli.archive_sha256.ToUpperInvariant() `
+            -or $AppPins.dcm2niix_zip_url -ne $AppD2n.source_url `
+            -or $AppPins.dcm2niix_zip_sha256 -ne $AppD2n.archive_sha256.ToUpperInvariant() `
+            -or [bool]$AppPins.requires_vc_runtime -ne [bool]$AppManifest.packaging.requires_vc_runtime `
+            -or [bool]$AppPins.disallow_native_libs -ne [bool]$AppManifest.packaging.disallow_native_libs) {
+            throw "Unexpected $CheckApp -ShowPins output: $($AppPins | ConvertTo-Json -Compress)"
+        }
+    }
     $TsManifestPath = Join-Path $RepoRoot (Join-Path 'apps' (Join-Path 'totalsegmentator' 'app.toml'))
     $TsManifest = (& $RunnerFull validate-manifest --manifest $TsManifestPath --json | Out-String) | ConvertFrom-Json
     $TsCli = @($TsManifest.assets | Where-Object { $_.id -eq $TsManifest.webapp.cli_asset_id })[0]
     $TsD2n = @($TsManifest.assets | Where-Object { $_.id -eq $TsManifest.webapp.dcm2niix_asset_id })[0]
-    $TsPins = (& $BuildScript -App totalsegmentator -RunnerExe $RunnerFull -ShowPins | Out-String) | ConvertFrom-Json
-    if ($TsPins.install_dir -ne $TsManifest.pride.install_dir `
-        -or $TsPins.layout -ne $TsManifest.webapp.archive_layout `
-        -or $TsPins.sub_dir -ne 'totalsegmentator' `
-        -or $TsPins.entry_exe -ne 'totalsegmentator.exe' `
-        -or $TsPins.app_zip_url -ne $TsCli.source_url `
-        -or $TsPins.app_zip_sha256 -ne $TsCli.archive_sha256.ToUpperInvariant() `
-        -or $TsPins.dcm2niix_zip_url -ne $TsD2n.source_url `
-        -or $TsPins.dcm2niix_zip_sha256 -ne $TsD2n.archive_sha256.ToUpperInvariant()) {
-        throw "Unexpected totalsegmentator -ShowPins output: $($TsPins | ConvertTo-Json -Compress)"
-    }
 
     # 7b. Mutating archive_sha256 and source_url in a temp manifest proves build-bundle.ps1 follows app.toml.
     $MutatedTsManifest = Join-Path $Work 'mutated-totalseg-app.toml'

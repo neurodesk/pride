@@ -61,6 +61,12 @@ role_override_option = "allow_any_series"
 kind = "directory-stem-suffix"
 suffix = "_lesions.nii"
 
+[packaging]
+requires_vc_runtime = true
+vc_extra_rel_dir = "flames/app/node_modules/onnxruntime-node/bin/napi-v6/win32/x64"
+allowed_native_subtree = "flames"
+required_notices = ["dcm2niix.LICENSE", "flames/LICENSE", "flames/NOTICE"]
+
 [[assets]]
 id = "flames-cli"
 relative_path = "flames/flames.exe"

@@ -4,19 +4,19 @@ mod engines;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsStr;
-use std::fs::{self, OpenOptions};
+use std::fs::{self, File, OpenOptions};
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant, SystemTime};
 
-use anyhow::{bail, Context, Result};
+use anyhow::{anyhow, bail, Context, Result};
 use clap::{Parser, Subcommand};
 use pride_core::args::JobInvocation;
 use pride_core::manifest::{sha256_reader, AppManifest};
 use pride_core::paths::{
-    discover_export_dir, strip_windows_verbatim, JobWorkspace, PrideEnvironment,
-    ACTIVE_JOB_MARKER_NAME,
+    discover_export_dir, reject_if_symlink, strip_windows_verbatim, JobWorkspace, PrideEnvironment,
+    ACTIVE_JOB_MARKER_NAME, LIFECYCLE_LOCK_NAME,
 };
 use pride_core::process::{
     run_captured_status_with_env_and_timeout, run_captured_with_timeout, CHILD_ENV_SCRUB_LIST,
@@ -318,20 +318,36 @@ fn main() -> Result<()> {
             series_uids,
             options,
         } => {
-            let loaded = AppManifest::load(&manifest)?;
+            let abs_manifest = if manifest.is_absolute() {
+                manifest.clone()
+            } else {
+                std::env::current_dir()
+                    .context("determining current working directory for relative --manifest")?
+                    .join(&manifest)
+            };
+            let raw_bundle_dir = resolve_bundle_dir(&abs_manifest, None);
+            // Acquire the shared lifecycle lock on `<PrideRoot>\.pride-lifecycle.lock` BEFORE
+            // reading `app.toml` or running preflight so an upgrade/uninstall cannot swap the
+            // package between manifest load and execution.
+            let _lifecycle_guard = LifecycleReadGuard::acquire(&raw_bundle_dir)?;
+            let bundle_dir = AppManifest::validate_bundle_root(&raw_bundle_dir)?;
+            let manifest_name = abs_manifest
+                .file_name()
+                .ok_or_else(|| anyhow!("manifest path '{}' has no filename", manifest.display()))?;
+            let canonical_manifest = bundle_dir.join(manifest_name);
+            let loaded = AppManifest::load(&canonical_manifest)?;
             // Fail fast BEFORE exporting if the requested app adapter is not yet implemented.
             if !is_supported_engine(&loaded) {
                 bail!(
                     "app engine '{}' declared in {} is not yet implemented in pride-runner; \
                      aborting before PRIDE export",
                     loaded.id,
-                    manifest.display()
+                    canonical_manifest.display()
                 );
             }
 
             let invocation = JobInvocation::parse(&guid, &series_uids, &options)?;
             let resolved_options = loaded.resolve_options(&invocation)?;
-            let bundle_dir = resolve_bundle_dir(&manifest, None);
 
             let mut env = PrideEnvironment::default();
             if let Some(root) = input_root {
@@ -1598,6 +1614,113 @@ impl Drop for ActiveJobGuard {
     }
 }
 
+/// RAII shared OS lock on `<PrideRoot>\.pride-lifecycle.lock` held from before preflight through
+/// job completion so `install-bundle.ps1` / `uninstall-bundle.ps1` (which acquire an exclusive
+/// lock via `[IO.File]::Open(..., FileShare.None)`) serialize cleanly with running jobs while
+/// allowing multiple concurrent jobs to execute in parallel.
+struct LifecycleReadGuard {
+    _file: Option<File>,
+}
+
+impl LifecycleReadGuard {
+    fn acquire(bundle_dir: &Path) -> Result<Self> {
+        // Resolve the absolute canonical bundle directory FIRST so relative paths like `.`
+        // (from `--manifest app.toml` inside the package directory) always place the lifecycle
+        // lock in `<PrideRoot>` (the bundle's parent) and NEVER inside the bundle itself.
+        let canonical_bundle = AppManifest::validate_bundle_root(bundle_dir)?;
+        let Some(pride_root) = canonical_bundle.parent() else {
+            return Ok(Self { _file: None });
+        };
+        let lock_path = pride_root.join(LIFECYCLE_LOCK_NAME);
+        reject_if_symlink(&lock_path).with_context(|| {
+            format!(
+                "refusing symbolic link for PRIDE lifecycle lock {}",
+                lock_path.display()
+            )
+        })?;
+
+        if !lock_path.exists() {
+            match OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&lock_path)
+            {
+                Ok(_) => {}
+                Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {}
+                Err(err)
+                    if matches!(
+                        err.kind(),
+                        std::io::ErrorKind::PermissionDenied
+                            | std::io::ErrorKind::ReadOnlyFilesystem
+                    ) =>
+                {
+                    // Read-only parent directory without a pre-existing lifecycle lock (e.g.
+                    // isolated read-only test fixture where no install/uninstall can modify files).
+                    return Ok(Self { _file: None });
+                }
+                Err(err) => {
+                    return Err(err).with_context(|| {
+                        format!("initializing PRIDE lifecycle lock {}", lock_path.display())
+                    });
+                }
+            }
+        }
+
+        let lstat = fs::symlink_metadata(&lock_path)
+            .with_context(|| format!("inspecting PRIDE lifecycle lock {}", lock_path.display()))?;
+        if lstat.file_type().is_symlink() || !lstat.is_file() {
+            bail!(
+                "refusing non-regular or symlinked PRIDE lifecycle lock {}",
+                lock_path.display()
+            );
+        }
+
+        let mut opts = OpenOptions::new();
+        opts.read(true);
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            // FILE_SHARE_READ (0x1): permits concurrent shared readers (other PRIDE jobs) while
+            // conflicting with install/uninstall's exclusive FileShare.None open.
+            const FILE_SHARE_READ: u32 = 0x0000_0001;
+            opts.share_mode(FILE_SHARE_READ);
+        }
+
+        let file = opts.open(&lock_path).map_err(|err| {
+            anyhow!(
+                "cannot acquire shared PRIDE lifecycle lock {} (an install/uninstall operation may be in progress): {err}",
+                lock_path.display()
+            )
+        })?;
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            let fstat = file.metadata().with_context(|| {
+                format!(
+                    "verifying opened PRIDE lifecycle lock {}",
+                    lock_path.display()
+                )
+            })?;
+            if !fstat.is_file() || fstat.dev() != lstat.dev() || fstat.ino() != lstat.ino() {
+                bail!(
+                    "refusing PRIDE lifecycle lock replaced during open: {}",
+                    lock_path.display()
+                );
+            }
+        }
+
+        file.try_lock_shared().map_err(|err| {
+            anyhow!(
+                "PRIDE package install/uninstall is currently in progress (shared lock denied on {}): {err}",
+                lock_path.display()
+            )
+        })?;
+
+        Ok(Self { _file: Some(file) })
+    }
+}
+
 fn classify_failure_code(err: &anyhow::Error) -> &'static str {
     for cause in err.chain() {
         if let Some(pe) = cause.downcast_ref::<PrideError>() {
@@ -1922,7 +2045,8 @@ mod tests {
                  [self_check]\n\
                  command = \"true_bin\"\n\
                  command_sha256 = \"{sha_bin}\"\n\
-                 min_free_ram_mib = 1\n"
+                 min_free_ram_mib = 1\n\
+                 [packaging]\n"
             ),
         )
         .unwrap();
@@ -1955,7 +2079,8 @@ mod tests {
                  [self_check]\n\
                  command = \"check.sh\"\n\
                  command_sha256 = \"{sha_script}\"\n\
-                 min_free_ram_mib = 1\n"
+                 min_free_ram_mib = 1\n\
+                 [packaging]\n"
             ),
         )
         .unwrap();
@@ -2040,7 +2165,8 @@ mod tests {
                  [self_check]\n\
                  command = \"true_bin\"\n\
                  command_sha256 = \"{sha_bin}\"\n\
-                 min_free_ram_mib = 1\n"
+                 min_free_ram_mib = 1\n\
+                 [packaging]\n"
             ),
         )
         .unwrap();
@@ -2176,7 +2302,8 @@ mod tests {
                  [self_check]\n\
                  command = \"bin/self-check.log\"\n\
                  command_sha256 = \"{sha}\"\n\
-                 min_free_ram_mib = 1\n"
+                 min_free_ram_mib = 1\n\
+                 [packaging]\n"
             ),
         )
         .unwrap();
@@ -2260,6 +2387,7 @@ mod tests {
                  max_series = 2\n\
                  [self_check]\n\
                  min_free_ram_mib = 1\n\
+                 [packaging]\n\
                  [[assets]]\n\
                  id = \"dosma-goyal-sagittal-onnx\"\n\
                  relative_path = \"models/test.onnx\"\n\
@@ -2396,5 +2524,65 @@ mod tests {
             materialize_replay_input_if_subset(&input, &work, &malformed_catalog, &inv_sub)
                 .is_err()
         );
+    }
+
+    #[test]
+    fn lifecycle_read_guard_allows_concurrent_jobs_and_blocks_exclusive_lifecycle_lock() {
+        let temp = tempfile::tempdir().unwrap();
+        let pride_root = temp.path();
+        let bundle_dir = pride_root.join("inlineNeurodeskProbe");
+        fs::create_dir_all(&bundle_dir).unwrap();
+        let lock_path = pride_root.join(LIFECYCLE_LOCK_NAME);
+
+        // Mirrors install-bundle.ps1 / uninstall-bundle.ps1 opening with FileShare.None (Windows)
+        // and exclusive flock (Unix).
+        let try_acquire_exclusive = || -> Option<File> {
+            let mut opts = OpenOptions::new();
+            opts.read(true).write(true);
+            #[cfg(windows)]
+            {
+                use std::os::windows::fs::OpenOptionsExt;
+                opts.share_mode(0);
+            }
+            let f = opts.open(&lock_path).ok()?;
+            f.try_lock().ok()?;
+            Some(f)
+        };
+
+        // Two concurrent PRIDE jobs can hold shared lifecycle locks simultaneously, including when
+        // given a trailing-dot path form (`<bundle>/.`) so the lock is always placed in
+        // `<PrideRoot>` and never inside the bundle directory itself.
+        let g1 = LifecycleReadGuard::acquire(&bundle_dir.join(".")).unwrap();
+        let g2 = LifecycleReadGuard::acquire(&bundle_dir).unwrap();
+        assert!(
+            !bundle_dir.join(LIFECYCLE_LOCK_NAME).exists(),
+            "lifecycle lock must live in PRIDE root, never inside the bundle directory"
+        );
+        assert!(lock_path.is_file());
+
+        // While any job holds the shared guard, an exclusive install/uninstall lock must fail.
+        assert!(
+            try_acquire_exclusive().is_none(),
+            "exclusive lifecycle lock must be blocked while a job holds LifecycleReadGuard"
+        );
+        drop(g1);
+        assert!(
+            try_acquire_exclusive().is_none(),
+            "exclusive lifecycle lock must remain blocked while second job holds LifecycleReadGuard"
+        );
+        drop(g2);
+
+        // Once all jobs release, exclusive lifecycle lock succeeds and blocks new job launches.
+        let excl_guard = try_acquire_exclusive()
+            .expect("exclusive lifecycle lock must succeed after all shared guards drop");
+        let blocked = LifecycleReadGuard::acquire(&bundle_dir);
+        assert!(
+            blocked.is_err(),
+            "new job launch must fail before preflight while exclusive lifecycle lock is held"
+        );
+        drop(excl_guard);
+
+        // Once exclusive lock is released, job launches succeed again.
+        let _g3 = LifecycleReadGuard::acquire(&bundle_dir).unwrap();
     }
 }

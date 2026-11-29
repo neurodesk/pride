@@ -91,11 +91,15 @@ pub enum WebappOutputSpec {
         /// Suffix appended to the input NIfTI stem (including `.nii` or `.nii.gz`).
         suffix: String,
     },
-    /// CLI writes into an empty output directory at `<input_stem>_<resolved_option><extension>`
-    /// (e.g. Brainchop `<stem>_mindmap.nii`).
+    /// CLI writes into an empty output directory at `<input_stem>_<resolved_option><suffix><extension>`
+    /// (e.g. Brainchop `<stem>_mindmap.nii`, Brain Extraction `<stem>_synthstrip_brain.nii`).
     DirectoryStemOptionSuffix {
         /// Declared `[[options]]` name whose resolved value is appended after `_`.
         option: String,
+        /// Optional static suffix inserted between `<resolved_option>` and `extension`
+        /// (e.g. `"_brain"` or `"_mask"`; empty by default).
+        #[serde(default)]
+        suffix: String,
         /// NIfTI file extension (strictly `".nii"` or `".nii.gz"`).
         extension: String,
     },
@@ -111,6 +115,22 @@ pub enum WebappOutputSpec {
     },
 }
 
+/// Additional derived output produced by the same `[webapp]` CLI invocation (mapped in order
+/// to `[[outputs]]` entries `1..`, published as `S02_IM_*.dcm`, `S03_IM_*.dcm`, etc.).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WebappExtraOutputSpec {
+    /// Deterministic output filename selector inside `{output_dir}` (must be a directory output kind).
+    pub output: WebappOutputSpec,
+    /// DICOM `ImageType (0008,0008)` value written to derived frames for this output.
+    pub image_type: String,
+    /// DICOM `DerivationDescription (0008,2111)` value written to derived frames for this output.
+    pub derivation_description: String,
+    /// Whether publishing requires at least one non-zero voxel in this output (`true` by default).
+    #[serde(default = "default_true")]
+    pub require_nonzero_voxels: bool,
+}
+
 /// Declarative single-series `dcm2niix` -> NIfTI CLI -> Classic MR DICOM pipeline (`[webapp]`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -123,8 +143,12 @@ pub struct WebappPipelineSpec {
     /// Direct argument vector template; placeholders MUST be whole arguments (`{input}`,
     /// `{output_dir}`, `{output_file}`, or `{opt:<option_name>}`).
     pub args: Vec<String>,
-    /// Deterministic output target and filename selector.
+    /// Deterministic primary output target and filename selector (mapped to `[[outputs]][0]` / `S01`).
     pub output: WebappOutputSpec,
+    /// Optional additional outputs produced in `{output_dir}` by the same CLI invocation
+    /// (mapped in order to `[[outputs]][1..]` / `S02`, `S03`, ...).
+    #[serde(default)]
+    pub extra_outputs: Vec<WebappExtraOutputSpec>,
     /// DICOM output geometry mode (`source-slices` or `nifti-grid`).
     #[serde(default = "default_webapp_grid_mode")]
     pub grid_mode: WebappGridMode,
@@ -146,6 +170,10 @@ pub struct WebappPipelineSpec {
     /// Optional per-app wall-clock timeout in seconds (`1..=86400`; defaults to `DEFAULT_ENGINE_TIMEOUT`).
     #[serde(default)]
     pub timeout_secs: Option<u64>,
+    /// Optional hard Windows Job Object memory ceiling in MiB (`256..=1048576`) enforced on
+    /// scanner consoles so runaway inference jobs cannot starve the host OS.
+    #[serde(default)]
+    pub max_memory_mib: Option<u64>,
     /// Packaging layout of the upstream webapp release archive (`single-top-dir` default, or `flat`).
     #[serde(default)]
     pub archive_layout: WebappArchiveLayout,
@@ -155,6 +183,31 @@ pub struct WebappPipelineSpec {
     /// protocol names while recording the override in DICOM metadata and `job-summary.json`.
     #[serde(default)]
     pub role_override_option: Option<String>,
+}
+
+/// Declarative offline Windows bundle packaging and verification policy (`[packaging]`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PackagingSpec {
+    /// Whether the offline Windows bundle requires app-local pinned Visual C++ 14.40+ DLLs.
+    #[serde(default)]
+    pub requires_vc_runtime: bool,
+    /// Optional extra bundle-confined directory inside `<install_dir>` where app-local VC++
+    /// runtime DLLs must also be staged (e.g. `synthseg/app/node_modules/onnxruntime-node/bin/napi-v6/win32/x64`).
+    #[serde(default)]
+    pub vc_extra_rel_dir: Option<String>,
+    /// Whether ALL `.dll` and `.node` native libraries are forbidden inside the bundle
+    /// (enforced for pure-WASM zero-DLL bundles such as `n4`, `brainchop`, `degibbs`).
+    #[serde(default)]
+    pub disallow_native_libs: bool,
+    /// Optional bundle-confined directory inside `<install_dir>` where upstream native `.dll`
+    /// and `.node` binaries are permitted (e.g. `synthseg`, `totalsegmentator`).
+    #[serde(default)]
+    pub allowed_native_subtree: Option<String>,
+    /// Bundle-confined relative paths inside `<install_dir>` to required non-empty upstream
+    /// license/notice files verified by `verify-bundle.ps1` and `scripts/sync_webapps.py`.
+    #[serde(default)]
+    pub required_notices: Vec<String>,
 }
 
 fn default_dcm2niix_asset_id() -> String {
@@ -372,6 +425,8 @@ pub struct AppManifest {
     /// Optional declarative single-series `neurodesk/webapps` NIfTI pipeline (`[webapp]`).
     #[serde(default)]
     pub webapp: Option<WebappPipelineSpec>,
+    /// Declarative offline Windows bundle packaging and verification policy (`[packaging]`).
+    pub packaging: PackagingSpec,
 }
 
 impl AppManifest {
@@ -566,7 +621,249 @@ impl AppManifest {
         if let Some(ref webapp) = self.webapp {
             self.validate_webapp_spec(webapp, path)?;
         }
+        self.validate_packaging_spec(path)?;
         Ok(())
+    }
+
+    fn validate_packaging_spec(&self, path: &Path) -> Result<()> {
+        let fail = |reason: String| PrideError::InvalidManifest {
+            path: path.to_path_buf(),
+            reason,
+        };
+        let pkg = &self.packaging;
+        if let Some(ref extra) = pkg.vc_extra_rel_dir {
+            if !is_safe_packaging_rel_path(extra) {
+                return Err(fail(format!(
+                    "packaging.vc_extra_rel_dir '{extra}' must be a confined forward-slash relative path"
+                )));
+            }
+            if !pkg.requires_vc_runtime {
+                return Err(fail(
+                    "packaging.vc_extra_rel_dir requires packaging.requires_vc_runtime = true"
+                        .to_string(),
+                ));
+            }
+        }
+        if let Some(ref sub) = pkg.allowed_native_subtree {
+            if !is_safe_packaging_rel_path(sub) {
+                return Err(fail(format!(
+                    "packaging.allowed_native_subtree '{sub}' must be a confined forward-slash relative path"
+                )));
+            }
+        }
+        if pkg.disallow_native_libs
+            && (pkg.requires_vc_runtime
+                || pkg.vc_extra_rel_dir.is_some()
+                || pkg.allowed_native_subtree.is_some())
+        {
+            return Err(fail(
+                "packaging.disallow_native_libs = true forbids requires_vc_runtime, vc_extra_rel_dir, and allowed_native_subtree"
+                    .to_string(),
+            ));
+        }
+        if let (Some(ref sub), Some(ref extra)) =
+            (&pkg.allowed_native_subtree, &pkg.vc_extra_rel_dir)
+        {
+            let sub_prefix = format!("{sub}/");
+            if extra != sub && !extra.starts_with(&sub_prefix) {
+                return Err(fail(format!(
+                    "packaging.vc_extra_rel_dir '{extra}' must lie inside packaging.allowed_native_subtree '{sub}'"
+                )));
+            }
+        }
+        const BUILTIN_ROOT_NOTICES: &[&str] = &[
+            "notice",
+            "neurodesk-pride.license",
+            "third_party_notices.txt",
+            "package-manifest.txt",
+        ];
+        let mut seen_notices = BTreeSet::new();
+        for notice in &pkg.required_notices {
+            if !is_safe_packaging_rel_path(notice) {
+                return Err(fail(format!(
+                    "packaging.required_notices entry '{notice}' must be a confined forward-slash relative path"
+                )));
+            }
+            let lowered = notice.to_lowercase();
+            if BUILTIN_ROOT_NOTICES.contains(&lowered.as_str()) {
+                return Err(fail(format!(
+                    "packaging.required_notices entry '{notice}' is a built-in neurodesk-pride root file and cannot stand in for an upstream license/notice"
+                )));
+            }
+            if !seen_notices.insert(lowered) {
+                return Err(fail(format!(
+                    "duplicate packaging.required_notices entry '{notice}'"
+                )));
+            }
+        }
+        if let Some(ref webapp) = self.webapp {
+            if !pkg.required_notices.iter().any(|n| n == "dcm2niix.LICENSE") {
+                return Err(fail(
+                    "webapp manifests must include 'dcm2niix.LICENSE' in packaging.required_notices"
+                        .to_string(),
+                ));
+            }
+            let cli_dir_prefix = self
+                .assets
+                .iter()
+                .find(|a| a.id == webapp.cli_asset_id)
+                .and_then(|a| a.relative_path.rsplit_once('/').map(|(dir, _)| dir))
+                .map(|dir| format!("{dir}/"));
+            let has_upstream_notice = match cli_dir_prefix {
+                Some(ref prefix) => pkg.required_notices.iter().any(|n| n.starts_with(prefix)),
+                None => pkg.required_notices.iter().any(|n| n != "dcm2niix.LICENSE"),
+            };
+            if !has_upstream_notice {
+                let expected_hint = cli_dir_prefix
+                    .as_deref()
+                    .map_or("upstream", |p| p.trim_end_matches('/'));
+                return Err(fail(format!(
+                    "webapp manifests must declare at least one upstream license/notice file under '{expected_hint}/' in packaging.required_notices"
+                )));
+            }
+        }
+        if let Some(ref sub) = pkg.allowed_native_subtree {
+            let sub_prefix = format!("{sub}/");
+            if !pkg
+                .required_notices
+                .iter()
+                .any(|n| n.starts_with(&sub_prefix))
+            {
+                return Err(fail(format!(
+                    "manifests with packaging.allowed_native_subtree = '{sub}' must declare at least one upstream license/notice file under '{sub}/' in packaging.required_notices"
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    fn validate_webapp_output_spec(
+        &self,
+        webapp: &WebappPipelineSpec,
+        spec: &WebappOutputSpec,
+        allow_file: bool,
+        path: &Path,
+    ) -> Result<bool> {
+        let fail = |reason: String| PrideError::InvalidManifest {
+            path: path.to_path_buf(),
+            reason,
+        };
+        match spec {
+            WebappOutputSpec::File { filename } => {
+                if !allow_file {
+                    return Err(fail(
+                        "webapp.extra_outputs cannot use output kind 'file'; use a directory output kind"
+                            .to_string(),
+                    ));
+                }
+                if !is_safe_nifti_filename(filename) {
+                    return Err(fail(format!(
+                        "unsafe webapp output filename '{filename}': expected a single Windows-safe .nii or .nii.gz filename"
+                    )));
+                }
+                Ok(true)
+            }
+            WebappOutputSpec::DirectoryExact { filename } => {
+                if !is_safe_nifti_filename(filename) {
+                    return Err(fail(format!(
+                        "unsafe webapp output filename '{filename}': expected a single Windows-safe .nii or .nii.gz filename"
+                    )));
+                }
+                Ok(false)
+            }
+            WebappOutputSpec::DirectoryStemSuffix { suffix } => {
+                if !is_safe_nifti_suffix(suffix) {
+                    return Err(fail(format!(
+                        "unsafe webapp output suffix '{suffix}': expected a Windows-safe suffix ending in .nii or .nii.gz"
+                    )));
+                }
+                Ok(false)
+            }
+            WebappOutputSpec::DirectoryStemOptionSuffix {
+                option,
+                suffix,
+                extension,
+            } => {
+                if extension != ".nii" && extension != ".nii.gz" {
+                    return Err(fail(format!(
+                        "invalid webapp directory-stem-option-suffix extension '{extension}': expected '.nii' or '.nii.gz'"
+                    )));
+                }
+                if !suffix.is_empty() && !is_valid_option_token(suffix) {
+                    return Err(fail(format!(
+                        "invalid webapp directory-stem-option-suffix suffix '{suffix}': expected empty or ASCII [A-Za-z0-9_-]+"
+                    )));
+                }
+                let Some(opt) = self.options.iter().find(|o| o.name == *option) else {
+                    return Err(fail(format!(
+                        "webapp output option '{option}' does not match any declared [[options]] entry"
+                    )));
+                };
+                if opt.allowed_values.is_empty() {
+                    return Err(fail(format!(
+                        "webapp output option '{option}' must define a non-empty allowed_values whitelist"
+                    )));
+                }
+                for val in &opt.allowed_values {
+                    if !is_valid_option_token(val) || val.starts_with('-') {
+                        return Err(fail(format!(
+                            "webapp output option '{option}' allowed value '{val}' must be ASCII [A-Za-z0-9_-]+ and not start with '-'"
+                        )));
+                    }
+                    let expanded = format!("input_{val}{suffix}{extension}");
+                    if !is_safe_nifti_filename(&expanded) {
+                        return Err(fail(format!(
+                            "webapp output option '{option}' produces unsafe NIfTI filename '{expanded}'"
+                        )));
+                    }
+                }
+                let expected_arg = format!("{{opt:{option}}}");
+                if !webapp.args.iter().any(|arg| arg == &expected_arg) {
+                    return Err(fail(format!(
+                        "webapp output option '{option}' must also be interpolated in webapp.args as '{expected_arg}' so output naming cannot drift from CLI arguments"
+                    )));
+                }
+                Ok(false)
+            }
+            WebappOutputSpec::DirectoryBidsDerivative { desc } => {
+                if desc.is_empty() || !desc.bytes().all(|b| b.is_ascii_alphanumeric()) {
+                    return Err(fail(format!(
+                        "invalid webapp BIDS derivative desc '{desc}': expected non-empty ASCII alphanumeric"
+                    )));
+                }
+                Ok(false)
+            }
+        }
+    }
+
+    fn expand_webapp_output_candidates(&self, spec: &WebappOutputSpec) -> Vec<String> {
+        const SAMPLE_STEM: &str = "input";
+        match spec {
+            WebappOutputSpec::DirectoryExact { filename } | WebappOutputSpec::File { filename } => {
+                vec![filename.to_lowercase()]
+            }
+            WebappOutputSpec::DirectoryStemSuffix { suffix } => {
+                vec![format!("{SAMPLE_STEM}{suffix}").to_lowercase()]
+            }
+            WebappOutputSpec::DirectoryStemOptionSuffix {
+                option,
+                suffix,
+                extension,
+            } => self
+                .options
+                .iter()
+                .find(|opt| opt.name == *option)
+                .map(|opt| {
+                    opt.allowed_values
+                        .iter()
+                        .map(|val| format!("{SAMPLE_STEM}_{val}{suffix}{extension}").to_lowercase())
+                        .collect()
+                })
+                .unwrap_or_default(),
+            WebappOutputSpec::DirectoryBidsDerivative { desc } => {
+                vec![format!("{SAMPLE_STEM}_desc-{desc}.nii.gz").to_lowercase()]
+            }
+        }
     }
 
     fn validate_webapp_spec(&self, webapp: &WebappPipelineSpec, path: &Path) -> Result<()> {
@@ -587,20 +884,24 @@ impl AppManifest {
                     .to_string(),
             ));
         }
-        if self.outputs.len() != 1 {
+        let expected_outputs = 1 + webapp.extra_outputs.len();
+        if self.outputs.len() != expected_outputs {
             return Err(fail(format!(
-                "webapp pipeline requires exactly 1 declared output; found {}",
+                "webapp pipeline requires exactly {expected_outputs} declared [[outputs]] entries (1 primary + {} extra_outputs); found {}",
+                webapp.extra_outputs.len(),
                 self.outputs.len()
             )));
         }
-        if !matches!(
-            self.outputs[0].encoding,
-            OutputEncodingKind::LabelMap | OutputEncodingKind::IntensityImage
-        ) {
-            return Err(fail(format!(
-                "webapp pipeline supports only label-map or intensity-image outputs, got {:?}",
-                self.outputs[0].encoding
-            )));
+        for output in &self.outputs {
+            if !matches!(
+                output.encoding,
+                OutputEncodingKind::LabelMap | OutputEncodingKind::IntensityImage
+            ) {
+                return Err(fail(format!(
+                    "webapp pipeline supports only label-map or intensity-image outputs, got {:?} for '{}'",
+                    output.encoding, output.id
+                )));
+            }
         }
         if webapp.cli_asset_id == webapp.dcm2niix_asset_id {
             return Err(fail(
@@ -635,6 +936,13 @@ impl AppManifest {
                 )));
             }
         }
+        if let Some(mem_mib) = webapp.max_memory_mib {
+            if !(MIN_WEBAPP_MEMORY_MIB..=MAX_WEBAPP_MEMORY_MIB).contains(&mem_mib) {
+                return Err(fail(format!(
+                    "webapp.max_memory_mib must be in {MIN_WEBAPP_MEMORY_MIB}..={MAX_WEBAPP_MEMORY_MIB}, got {mem_mib}"
+                )));
+            }
+        }
         if webapp.grid_mode == WebappGridMode::NiftiGrid
             && !matches!(
                 webapp.grid_check,
@@ -647,77 +955,47 @@ impl AppManifest {
             )));
         }
 
-        let expects_file = match &webapp.output {
-            WebappOutputSpec::File { filename } => {
-                if !is_safe_nifti_filename(filename) {
-                    return Err(fail(format!(
-                        "unsafe webapp output filename '{filename}': expected a single Windows-safe .nii or .nii.gz filename"
-                    )));
-                }
-                true
+        let expects_file = self.validate_webapp_output_spec(webapp, &webapp.output, true, path)?;
+        if expects_file && !webapp.extra_outputs.is_empty() {
+            return Err(fail(
+                "webapp.extra_outputs requires a directory output kind (cannot combine with kind = \"file\")"
+                    .to_string(),
+            ));
+        }
+        let mut seen_specs: Vec<&WebappOutputSpec> = vec![&webapp.output];
+        let mut seen_resolved_names: BTreeSet<String> = self
+            .expand_webapp_output_candidates(&webapp.output)
+            .into_iter()
+            .collect();
+        for (idx, extra) in webapp.extra_outputs.iter().enumerate() {
+            if extra.image_type.trim().is_empty() || extra.derivation_description.trim().is_empty()
+            {
+                return Err(fail(format!(
+                    "webapp.extra_outputs[{idx}] image_type and derivation_description must not be empty"
+                )));
             }
-            WebappOutputSpec::DirectoryExact { filename } => {
-                if !is_safe_nifti_filename(filename) {
-                    return Err(fail(format!(
-                        "unsafe webapp output filename '{filename}': expected a single Windows-safe .nii or .nii.gz filename"
-                    )));
-                }
-                false
+            self.validate_webapp_output_spec(webapp, &extra.output, false, path)?;
+            if seen_specs.iter().any(|prev| **prev == extra.output) {
+                return Err(fail(format!(
+                    "webapp.extra_outputs[{idx}] duplicates an existing output selector"
+                )));
             }
-            WebappOutputSpec::DirectoryStemSuffix { suffix } => {
-                if !is_safe_nifti_suffix(suffix) {
+            let candidates = self.expand_webapp_output_candidates(&extra.output);
+            for cand in &candidates {
+                if seen_resolved_names.contains(cand) {
                     return Err(fail(format!(
-                        "unsafe webapp output suffix '{suffix}': expected a Windows-safe suffix ending in .nii or .nii.gz"
+                        "webapp.extra_outputs[{idx}] can resolve to the same output filename '{cand}' (case-insensitive) as an earlier output selector"
                     )));
                 }
-                false
             }
-            WebappOutputSpec::DirectoryStemOptionSuffix { option, extension } => {
-                if extension != ".nii" && extension != ".nii.gz" {
-                    return Err(fail(format!(
-                        "invalid webapp directory-stem-option-suffix extension '{extension}': expected '.nii' or '.nii.gz'"
-                    )));
-                }
-                let Some(opt) = self.options.iter().find(|o| o.name == *option) else {
-                    return Err(fail(format!(
-                        "webapp output option '{option}' does not match any declared [[options]] entry"
-                    )));
-                };
-                if opt.allowed_values.is_empty() {
-                    return Err(fail(format!(
-                        "webapp output option '{option}' must define a non-empty allowed_values whitelist"
-                    )));
-                }
-                for val in &opt.allowed_values {
-                    if !is_valid_option_token(val) || val.starts_with('-') {
-                        return Err(fail(format!(
-                            "webapp output option '{option}' allowed value '{val}' must be ASCII [A-Za-z0-9_-]+ and not start with '-'"
-                        )));
-                    }
-                    let expanded = format!("input_{val}{extension}");
-                    if !is_safe_nifti_filename(&expanded) {
-                        return Err(fail(format!(
-                            "webapp output option '{option}' produces unsafe NIfTI filename '{expanded}'"
-                        )));
-                    }
-                }
-                let expected_arg = format!("{{opt:{option}}}");
-                if !webapp.args.iter().any(|arg| arg == &expected_arg) {
-                    return Err(fail(format!(
-                        "webapp output option '{option}' must also be interpolated in webapp.args as '{expected_arg}' so output naming cannot drift from CLI arguments"
-                    )));
-                }
-                false
-            }
-            WebappOutputSpec::DirectoryBidsDerivative { desc } => {
-                if desc.is_empty() || !desc.bytes().all(|b| b.is_ascii_alphanumeric()) {
-                    return Err(fail(format!(
-                        "invalid webapp BIDS derivative desc '{desc}': expected non-empty ASCII alphanumeric"
-                    )));
-                }
-                false
-            }
-        };
+            seen_resolved_names.extend(candidates);
+            seen_specs.push(&extra.output);
+            validate_derivation_description_template(
+                &extra.derivation_description,
+                &self.options,
+                path,
+            )?;
+        }
 
         let mut saw_input = false;
         let mut saw_output_dir = false;
@@ -1331,6 +1609,28 @@ fn is_valid_sha256_hex(raw: &str) -> bool {
 }
 
 const ALLOWED_ASSET_SOURCE_HOSTS: &[&str] = &["github.com", "raw.githubusercontent.com"];
+const MIN_WEBAPP_MEMORY_MIB: u64 = 256;
+const MAX_WEBAPP_MEMORY_MIB: u64 = 1_048_576;
+
+fn is_safe_packaging_rel_path(raw: &str) -> bool {
+    if raw.is_empty()
+        || raw.starts_with('/')
+        || raw.ends_with('/')
+        || raw.contains('\\')
+        || raw.contains(':')
+        || raw.chars().any(char::is_control)
+    {
+        return false;
+    }
+    raw.split('/').all(|seg| {
+        !seg.is_empty()
+            && seg != "."
+            && seg != ".."
+            && !seg.ends_with('.')
+            && !seg.ends_with(' ')
+            && !has_windows_unsafe_filename_chars(seg)
+    })
+}
 
 fn is_allowed_asset_source_url(raw: &str) -> bool {
     if raw.is_empty() || raw.chars().any(|c| c.is_whitespace() || c.is_control()) {
@@ -1389,6 +1689,11 @@ series_description = "MAPSS T1rho (ms)"
 encoding = "quantitative-map"
 ucum_unit = "ms"
 fixed_slope = "0.01"
+
+[packaging]
+requires_vc_runtime = false
+disallow_native_libs = false
+required_notices = []
 "#,
         )
         .unwrap()
@@ -1490,6 +1795,11 @@ require_nonzero_voxels = true
 [webapp.output]
 kind = "directory-stem-suffix"
 suffix = "_demo.nii.gz"
+
+[packaging]
+requires_vc_runtime = false
+disallow_native_libs = true
+required_notices = ["dcm2niix.LICENSE", "demo/LICENSE"]
 "#;
         let parsed: AppManifest = toml::from_str(valid_toml).unwrap();
         parsed.validate(Path::new("app.toml")).unwrap();
@@ -1608,6 +1918,11 @@ role_override_option = "allow_any_series"
 kind = "directory-stem-option-suffix"
 option = "model"
 extension = ".nii"
+
+[packaging]
+requires_vc_runtime = false
+disallow_native_libs = true
+required_notices = ["dcm2niix.LICENSE", "brainchop/LICENSE"]
 "#;
         let parsed: AppManifest = toml::from_str(brainchop_like).unwrap();
         parsed.validate(Path::new("app.toml")).unwrap();
@@ -1629,6 +1944,7 @@ extension = ".nii"
         let mut bad_ext = parsed.clone();
         bad_ext.webapp.as_mut().unwrap().output = WebappOutputSpec::DirectoryStemOptionSuffix {
             option: "model".to_string(),
+            suffix: String::new(),
             extension: ".mgz".to_string(),
         };
         assert!(bad_ext.validate(Path::new("app.toml")).is_err());
@@ -1705,5 +2021,174 @@ extension = ".nii"
                 "should reject asset source_url '{bad_url}'"
             );
         }
+    }
+
+    #[test]
+    fn validates_packaging_policy_max_memory_and_extra_outputs() {
+        let mut m: AppManifest = toml::from_str(
+            r#"
+id = "brain-extraction"
+version = "0.1.0"
+runtime_tier = "portable-onnx"
+
+[pride]
+package_name = "Inline Brain Extraction Pride"
+install_dir = "inlineBrainExtractionPride"
+work_dir_name = "brain-extraction-work"
+
+[inputs]
+min_series = 1
+max_series = 1
+allow_enhanced_mr = false
+
+[[options]]
+name = "method"
+default = "synthstrip"
+allowed_values = ["synthstrip", "bet", "mindgrab"]
+expose_in_xml = true
+
+[[outputs]]
+id = "brain"
+series_description = "Brain Extraction - Brain"
+encoding = "intensity-image"
+
+[[outputs]]
+id = "mask"
+series_description = "Brain Extraction - Mask"
+encoding = "label-map"
+
+[webapp]
+cli_asset_id = "be-cli"
+args = ["{input}", "{output_dir}", "--method", "{opt:method}", "--offline"]
+image_type = "DERIVED\\PRIMARY\\OTHER\\BRAIN_EXTRACTED"
+derivation_description = "Brain extracted ({opt:method})"
+max_memory_mib = 12288
+
+[webapp.output]
+kind = "directory-stem-option-suffix"
+option = "method"
+suffix = "_brain"
+extension = ".nii"
+
+[[webapp.extra_outputs]]
+image_type = "DERIVED\\PRIMARY\\OTHER\\SEGMENTATION"
+derivation_description = "Brain mask ({opt:method})"
+require_nonzero_voxels = true
+
+[webapp.extra_outputs.output]
+kind = "directory-stem-option-suffix"
+option = "method"
+suffix = "_mask"
+extension = ".nii"
+
+[packaging]
+requires_vc_runtime = true
+vc_extra_rel_dir = "brain-extraction/app/node_modules/onnxruntime-node/bin/napi-v6/win32/x64"
+allowed_native_subtree = "brain-extraction"
+required_notices = ["dcm2niix.LICENSE", "brain-extraction/LICENSE", "brain-extraction/NOTICE"]
+
+[[assets]]
+id = "be-cli"
+relative_path = "brain-extraction/brain-extraction.exe"
+
+[[assets]]
+id = "dcm2niix"
+relative_path = "dcm2niix.exe"
+"#,
+        )
+        .unwrap();
+        m.validate(Path::new("app.toml")).unwrap();
+
+        // Contradictory disallow_native_libs + requires_vc_runtime must fail.
+        let mut bad_pkg = m.clone();
+        bad_pkg.packaging.disallow_native_libs = true;
+        assert!(bad_pkg.validate(Path::new("app.toml")).is_err());
+
+        // Path escape in required_notices must fail.
+        let mut bad_notice = m.clone();
+        bad_notice
+            .packaging
+            .required_notices
+            .push("../LICENSE".to_string());
+        assert!(bad_notice.validate(Path::new("app.toml")).is_err());
+
+        // vc_extra_rel_dir outside allowed_native_subtree must fail.
+        let mut bad_vc = m.clone();
+        bad_vc.packaging.vc_extra_rel_dir = Some("other/dir".to_string());
+        assert!(bad_vc.validate(Path::new("app.toml")).is_err());
+
+        // Duplicate extra_outputs selector must fail.
+        let mut dup_out = m.clone();
+        dup_out.webapp.as_mut().unwrap().extra_outputs[0].output =
+            dup_out.webapp.as_ref().unwrap().output.clone();
+        assert!(dup_out.validate(Path::new("app.toml")).is_err());
+
+        // Cross-selector filename collision (`_bet_brain.nii` vs option=method + `_brain`) must fail.
+        let mut cross_collide = m.clone();
+        cross_collide.webapp.as_mut().unwrap().extra_outputs[0].output =
+            WebappOutputSpec::DirectoryStemSuffix {
+                suffix: "_bet_brain.nii".to_string(),
+            };
+        assert!(cross_collide.validate(Path::new("app.toml")).is_err());
+
+        // Case-insensitive filename collision (`_BRAIN` vs `_brain` on NTFS) must fail.
+        let mut case_collide = m.clone();
+        case_collide.webapp.as_mut().unwrap().extra_outputs[0].output =
+            WebappOutputSpec::DirectoryStemOptionSuffix {
+                option: "method".to_string(),
+                suffix: "_BRAIN".to_string(),
+                extension: ".nii".to_string(),
+            };
+        assert!(case_collide.validate(Path::new("app.toml")).is_err());
+
+        // Unicode case-insensitive filename collision (`Ä.nii` vs `ä.nii` on NTFS) must fail.
+        let mut unicode_collide = m.clone();
+        unicode_collide.webapp.as_mut().unwrap().output = WebappOutputSpec::DirectoryExact {
+            filename: "Ä.nii".to_string(),
+        };
+        unicode_collide.webapp.as_mut().unwrap().extra_outputs[0].output =
+            WebappOutputSpec::DirectoryExact {
+                filename: "ä.nii".to_string(),
+            };
+        assert!(unicode_collide.validate(Path::new("app.toml")).is_err());
+
+        // Built-in repo root NOTICE cannot stand in for an upstream webapp notice.
+        let mut builtin_notice = m.clone();
+        builtin_notice.packaging.required_notices =
+            vec!["dcm2niix.LICENSE".to_string(), "NOTICE".to_string()];
+        assert!(builtin_notice.validate(Path::new("app.toml")).is_err());
+
+        // Webapp manifest missing dcm2niix.LICENSE or upstream notice must fail.
+        let mut no_dcm_notice = m.clone();
+        no_dcm_notice.packaging.required_notices = vec![
+            "brain-extraction/LICENSE".to_string(),
+            "brain-extraction/NOTICE".to_string(),
+        ];
+        assert!(no_dcm_notice.validate(Path::new("app.toml")).is_err());
+
+        let mut only_dcm_notice = m.clone();
+        only_dcm_notice.packaging.required_notices = vec!["dcm2niix.LICENSE".to_string()];
+        assert!(only_dcm_notice.validate(Path::new("app.toml")).is_err());
+
+        // Missing [packaging] section altogether must fail deserialization.
+        let missing_pkg_err = toml::from_str::<AppManifest>(
+            r#"
+id = "no-pkg"
+version = "0.1.0"
+runtime_tier = "native-cli"
+[pride]
+package_name = "No Pkg"
+install_dir = "noPkg"
+work_dir_name = "no-pkg-work"
+[inputs]
+min_series = 1
+max_series = 1
+"#,
+        );
+        assert!(missing_pkg_err.is_err());
+
+        // Too-small max_memory_mib must fail.
+        m.webapp.as_mut().unwrap().max_memory_mib = Some(64);
+        assert!(m.validate(Path::new("app.toml")).is_err());
     }
 }
