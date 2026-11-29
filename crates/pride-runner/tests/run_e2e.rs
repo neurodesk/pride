@@ -804,3 +804,583 @@ fn replay_e2e_verifies_preflight_flames_override_and_brainchop_option_suffix() {
         .unwrap()
         .contains("(model=mindmap-fast)"));
 }
+
+#[test]
+fn qiba_msk_cli_self_check_replay_and_parity_verification_e2e() {
+    use dicom::core::Tag;
+    use dicom::object::open_file;
+    use pride_core::manifest::AppManifest;
+    use pride_dicom::philips::{
+        private_tag, PHILIPS_MR_GROUP, PHILIPS_MR_IMAGING_DD_001, PHILIPS_MR_SCALE_INTERCEPT,
+        PHILIPS_MR_SCALE_SLOPE,
+    };
+
+    #[allow(clippy::too_many_arguments)]
+    fn write_philips_slice(
+        path: &Path,
+        study_uid: &str,
+        series_uid: &str,
+        series_desc: &str,
+        for_uid: &str,
+        sop_uid: &str,
+        rows: u16,
+        cols: u16,
+        pixel_mm: f64,
+        slice_z: f64,
+        thickness_mm: f64,
+        trigger_ms: Option<f64>,
+        echo_ms: f64,
+        philips_scale_slope: f64,
+        pixels: Vec<u16>,
+    ) {
+        let mut obj = InMemDicomObject::new_empty();
+        let put = |o: &mut InMemDicomObject, tag, vr, val: String| {
+            o.put_element(DataElement::new(tag, vr, PrimitiveValue::from(val)));
+        };
+        put(
+            &mut obj,
+            tags::SOP_CLASS_UID,
+            VR::UI,
+            CLASSIC_MR_IMAGE_STORAGE.to_string(),
+        );
+        put(
+            &mut obj,
+            tags::SOP_INSTANCE_UID,
+            VR::UI,
+            sop_uid.to_string(),
+        );
+        put(
+            &mut obj,
+            tags::STUDY_INSTANCE_UID,
+            VR::UI,
+            study_uid.to_string(),
+        );
+        put(
+            &mut obj,
+            tags::SERIES_INSTANCE_UID,
+            VR::UI,
+            series_uid.to_string(),
+        );
+        put(
+            &mut obj,
+            tags::FRAME_OF_REFERENCE_UID,
+            VR::UI,
+            for_uid.to_string(),
+        );
+        put(&mut obj, tags::MODALITY, VR::CS, "MR".to_string());
+        put(
+            &mut obj,
+            tags::PATIENT_ID,
+            VR::LO,
+            "QIBA_E2E_01".to_string(),
+        );
+        put(
+            &mut obj,
+            tags::PATIENT_NAME,
+            VR::PN,
+            "QIBA^PHANTOM".to_string(),
+        );
+        put(&mut obj, tags::IMAGE_LATERALITY, VR::CS, "R".to_string());
+        put(
+            &mut obj,
+            tags::IMAGE_TYPE,
+            VR::CS,
+            "ORIGINAL\\PRIMARY\\M_FFE\\M\\FFE".to_string(),
+        );
+        put(
+            &mut obj,
+            tags::SERIES_DESCRIPTION,
+            VR::LO,
+            series_desc.to_string(),
+        );
+        put(
+            &mut obj,
+            tags::PROTOCOL_NAME,
+            VR::LO,
+            series_desc.to_string(),
+        );
+        put(&mut obj, tags::SCANNING_SEQUENCE, VR::CS, "GR".to_string());
+        put(&mut obj, tags::SEQUENCE_VARIANT, VR::CS, "SS".to_string());
+        put(&mut obj, tags::SCAN_OPTIONS, VR::CS, String::new());
+        put(
+            &mut obj,
+            tags::MR_ACQUISITION_TYPE,
+            VR::CS,
+            "3D".to_string(),
+        );
+        put(&mut obj, tags::REPETITION_TIME, VR::DS, "20".to_string());
+        put(&mut obj, tags::ECHO_TRAIN_LENGTH, VR::IS, "1".to_string());
+        put(&mut obj, tags::INSTANCE_NUMBER, VR::IS, "1".to_string());
+        put(
+            &mut obj,
+            tags::IMAGE_POSITION_PATIENT,
+            VR::DS,
+            format!("0\\0\\{slice_z}"),
+        );
+        put(
+            &mut obj,
+            tags::IMAGE_ORIENTATION_PATIENT,
+            VR::DS,
+            "1\\0\\0\\0\\1\\0".to_string(),
+        );
+        put(
+            &mut obj,
+            tags::PIXEL_SPACING,
+            VR::DS,
+            format!("{pixel_mm}\\{pixel_mm}"),
+        );
+        put(
+            &mut obj,
+            tags::SLICE_THICKNESS,
+            VR::DS,
+            thickness_mm.to_string(),
+        );
+        put(&mut obj, tags::ECHO_TIME, VR::DS, echo_ms.to_string());
+        if let Some(tsl) = trigger_ms {
+            put(&mut obj, tags::TRIGGER_TIME, VR::DS, tsl.to_string());
+        }
+        put(&mut obj, tags::RESCALE_SLOPE, VR::DS, "1".to_string());
+        put(&mut obj, tags::RESCALE_INTERCEPT, VR::DS, "0".to_string());
+        put(
+            &mut obj,
+            tags::PHOTOMETRIC_INTERPRETATION,
+            VR::CS,
+            "MONOCHROME2".to_string(),
+        );
+        // Philips private ScaleSlope (2005,100E) + ScaleIntercept (2005,100D)
+        put(
+            &mut obj,
+            Tag(PHILIPS_MR_GROUP, 0x0010),
+            VR::LO,
+            PHILIPS_MR_IMAGING_DD_001.to_string(),
+        );
+        obj.put_element(DataElement::new(
+            private_tag(PHILIPS_MR_GROUP, 0x10, PHILIPS_MR_SCALE_INTERCEPT),
+            VR::FL,
+            PrimitiveValue::from(0.0_f32),
+        ));
+        obj.put_element(DataElement::new(
+            private_tag(PHILIPS_MR_GROUP, 0x10, PHILIPS_MR_SCALE_SLOPE),
+            VR::FL,
+            PrimitiveValue::from(philips_scale_slope as f32),
+        ));
+
+        obj.put_element(DataElement::new(
+            tags::ROWS,
+            VR::US,
+            PrimitiveValue::from(rows),
+        ));
+        obj.put_element(DataElement::new(
+            tags::COLUMNS,
+            VR::US,
+            PrimitiveValue::from(cols),
+        ));
+        obj.put_element(DataElement::new(
+            tags::SAMPLES_PER_PIXEL,
+            VR::US,
+            PrimitiveValue::from(1_u16),
+        ));
+        obj.put_element(DataElement::new(
+            tags::BITS_ALLOCATED,
+            VR::US,
+            PrimitiveValue::from(16_u16),
+        ));
+        obj.put_element(DataElement::new(
+            tags::BITS_STORED,
+            VR::US,
+            PrimitiveValue::from(16_u16),
+        ));
+        obj.put_element(DataElement::new(
+            tags::HIGH_BIT,
+            VR::US,
+            PrimitiveValue::from(15_u16),
+        ));
+        obj.put_element(DataElement::new(
+            tags::PIXEL_REPRESENTATION,
+            VR::US,
+            PrimitiveValue::from(0_u16),
+        ));
+        obj.put_element(DataElement::new(
+            tags::PIXEL_DATA,
+            VR::OW,
+            PrimitiveValue::U16(pixels.into()),
+        ));
+        obj.with_meta(
+            FileMetaTableBuilder::new()
+                .transfer_syntax(uids::EXPLICIT_VR_LITTLE_ENDIAN)
+                .media_storage_sop_class_uid(CLASSIC_MR_IMAGE_STORAGE)
+                .media_storage_sop_instance_uid(sop_uid),
+        )
+        .unwrap()
+        .write_to_file(path)
+        .unwrap();
+    }
+
+    let temp = tempfile::tempdir().unwrap();
+    let repo_root = Path::new(env!("CARGO_MANIFEST_DIR")).join("..").join("..");
+    let bundle_dir = temp.path().join("qiba-bundle");
+    let models_dir = bundle_dir.join("models");
+    fs::create_dir_all(&models_dir).unwrap();
+
+    // Stage synthetic multi-class ONNX model + DOSMA license + pinned app.toml + PACKAGE-MANIFEST.txt.
+    let onnx_path = models_dir.join("goyal_sagittal.onnx");
+    fs::write(
+        &onnx_path,
+        pride_qiba::onnx::build_synthetic_test_onnx_model(),
+    )
+    .unwrap();
+    let onnx_sha = sha256_file(&onnx_path).unwrap();
+    fs::write(
+        models_dir.join("DOSMA.LICENSE"),
+        "GNU GENERAL PUBLIC LICENSE Version 3 (test fixture)\n",
+    )
+    .unwrap();
+
+    let src_manifest = repo_root.join("apps").join("qiba-msk").join("app.toml");
+    let mut raw_toml = fs::read_to_string(&src_manifest).unwrap();
+    raw_toml.push_str(&format!("\nfile_sha256 = \"{onnx_sha}\"\n"));
+    let staged_manifest = bundle_dir.join("app.toml");
+    fs::write(&staged_manifest, &raw_toml).unwrap();
+    AppManifest::load(&staged_manifest).unwrap();
+
+    let mut pkg_lines = vec![
+        "Neurodesk PRIDE package: qiba-msk".to_string(),
+        "Commit: test".to_string(),
+        String::new(),
+        "SHA-256  path".to_string(),
+    ];
+    for rel in [
+        "app.toml",
+        "models/DOSMA.LICENSE",
+        "models/goyal_sagittal.onnx",
+    ] {
+        let h = sha256_file(&bundle_dir.join(rel))
+            .unwrap()
+            .to_ascii_uppercase();
+        pkg_lines.push(format!("{h}  {rel}"));
+    }
+    fs::write(
+        bundle_dir.join("PACKAGE-MANIFEST.txt"),
+        pkg_lines.join("\n") + "\n",
+    )
+    .unwrap();
+
+    // Build synthetic Philips DESS (2 echoes) + MAPSS T1rho (4 TSLs) + MAPSS T2 (4 TEs) study.
+    let study_dir = temp.path().join("qiba-study");
+    fs::create_dir_all(&study_dir).unwrap();
+    let study_uid = "2.25.9800";
+    let for_uid = "2.25.9801";
+
+    for (ei, (te, ss, fp)) in [(5.0, 2.0, 300.0_f64), (25.0, 1.5, 400.0_f64)]
+        .iter()
+        .enumerate()
+    {
+        for k in 0..6 {
+            let sv = (fp * ss).round() as u16;
+            let mut px = vec![sv; 64];
+            if k < 3 {
+                for r in 1..4 {
+                    for c in 1..4 {
+                        px[r * 8 + c] = sv.saturating_mul(6);
+                    }
+                }
+            }
+            write_philips_slice(
+                &study_dir.join(format!("dess_e{ei}_s{k}.dcm")),
+                study_uid,
+                "2.25.9810",
+                "3D_qDESS_sag",
+                for_uid,
+                &format!("2.25.9810.{ei}.{k}"),
+                8,
+                8,
+                0.5,
+                k as f64,
+                1.0,
+                None,
+                *te,
+                *ss,
+                px,
+            );
+        }
+    }
+
+    for (ti, &(tsl, ss)) in [(0.0_f64, 2.0_f64), (10.0, 4.5), (40.0, 1.25), (80.0, 3.0)]
+        .iter()
+        .enumerate()
+    {
+        for (k, &z) in [1.0_f64, 4.0].iter().enumerate() {
+            let mut px = vec![(50.0 * ss).round() as u16; 16];
+            if k == 0 {
+                let s = 900.0 * (-tsl / 42.5_f64).exp();
+                for r in 0..3 {
+                    for c in 0..3 {
+                        px[r * 4 + c] = (s * ss).round() as u16;
+                    }
+                }
+            }
+            write_philips_slice(
+                &study_dir.join(format!("t1rho_c{ti}_s{k}.dcm")),
+                study_uid,
+                "2.25.9820",
+                "MAPSS_T1rho_sag",
+                for_uid,
+                &format!("2.25.9820.{ti}.{k}"),
+                4,
+                4,
+                1.0,
+                z,
+                3.0,
+                Some(tsl),
+                6.0,
+                ss,
+                px,
+            );
+        }
+    }
+
+    for (ti, &(te, ss)) in [(0.0_f64, 1.5_f64), (12.0, 2.5), (24.0, 3.0), (48.0, 1.75)]
+        .iter()
+        .enumerate()
+    {
+        for (k, &z) in [1.0_f64, 4.0].iter().enumerate() {
+            let mut px = vec![(50.0 * ss).round() as u16; 16];
+            if k == 0 {
+                let s = 850.0 * (-te / 32.0_f64).exp();
+                for r in 0..3 {
+                    for c in 0..3 {
+                        px[r * 4 + c] = (s * ss).round() as u16;
+                    }
+                }
+            }
+            write_philips_slice(
+                &study_dir.join(format!("t2_c{ti}_s{k}.dcm")),
+                study_uid,
+                "2.25.9830",
+                "MAPSS_T2_sag",
+                for_uid,
+                &format!("2.25.9830.{ti}.{k}"),
+                4,
+                4,
+                1.0,
+                z,
+                3.0,
+                None,
+                te,
+                ss,
+                px,
+            );
+        }
+    }
+
+    let runner = env!("CARGO_BIN_EXE_pride-runner");
+
+    // 1. CLI `self-check` verifies SHA-256 + PACKAGE-MANIFEST.txt + tract-onnx smoke forward pass.
+    let sc = Command::new(runner)
+        .args([
+            "self-check",
+            "--manifest",
+            staged_manifest.to_str().unwrap(),
+            "--skip-ram-check",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        sc.status.success(),
+        "qiba-msk self-check failed:\nstdout={}\nstderr={}",
+        String::from_utf8_lossy(&sc.stdout),
+        String::from_utf8_lossy(&sc.stderr)
+    );
+
+    // 2. CLI `replay` runs full DESS -> tract-onnx -> projection -> T1rho/T2 fitting -> S01..S04.
+    let replay_out = temp.path().join("qiba-out");
+    let rp = Command::new(runner)
+        .args([
+            "replay",
+            "--manifest",
+            staged_manifest.to_str().unwrap(),
+            "--input-dir",
+            study_dir.to_str().unwrap(),
+            "--output-dir",
+            replay_out.to_str().unwrap(),
+            "--skip-ram-check",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        rp.status.success(),
+        "qiba-msk replay failed:\nstdout={}\nstderr={}",
+        String::from_utf8_lossy(&rp.stdout),
+        String::from_utf8_lossy(&rp.stderr)
+    );
+
+    for expected in [
+        "S01_IM_0001.dcm",
+        "S02_IM_0001.dcm",
+        "S03_IM_0001.dcm",
+        "S04_IM_0001.dcm",
+    ] {
+        assert!(
+            replay_out.join(expected).is_file(),
+            "missing expected QIBA MSK derived DICOM {expected}"
+        );
+    }
+    let qc = open_file(replay_out.join("S04_IM_0001.dcm")).unwrap();
+    assert_eq!(
+        qc.element(tags::BURNED_IN_ANNOTATION)
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .trim(),
+        "YES"
+    );
+    assert_eq!(
+        qc.element(tags::QUALITY_CONTROL_IMAGE)
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .trim(),
+        "YES"
+    );
+    let metrics_path = temp
+        .path()
+        .join("qiba-out.work")
+        .join("qiba-msk-metrics.json");
+    assert!(metrics_path.is_file(), "missing qiba-msk-metrics.json");
+    let metrics_doc: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(&metrics_path).unwrap()).unwrap();
+    assert_eq!(metrics_doc["dess_echo_count"], 2);
+    assert!(metrics_doc["t2_times_ms"].is_array());
+
+    // 3. Verify `scripts/verify-qiba-parity.py` generates & validates PARITY-FIXTURE.json live
+    //    against the real `pride-runner` binary using an axis-permuted/flipped NIfTI reference
+    //    (and rejects a 100 mm shifted NIfTI reference fail-closed) when python3 is available.
+    #[cfg(unix)]
+    if Command::new("python3")
+        .arg("--version")
+        .output()
+        .is_ok_and(|o| o.status.success())
+    {
+        // Read S01 label pixels from replay_out (4x4x2, LPS origin=(0,0,1), step=(1,1,3)) and
+        // serialize an axis-permuted/flipped NIfTI reference (shape 2x4x4: x=SI flipped, y=AP, z=RL).
+        let mut s01_slices: Vec<Vec<u16>> = Vec::new();
+        for idx in 1..=2 {
+            let dcm = open_file(replay_out.join(format!("S01_IM_{idx:04}.dcm"))).unwrap();
+            let bytes = dcm.element(tags::PIXEL_DATA).unwrap().to_bytes().unwrap();
+            let px: Vec<u16> = bytes
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|&c| u16::from_le_bytes(c))
+                .collect();
+            s01_slices.push(px);
+        }
+        // MAPSS LPS pixel (c, r, s) -> LPS (c, r, 1 + 3*s) -> RAS (-c, -r, 1 + 3*s).
+        // Permuted NIfTI (nx=2, ny=4, nz=4): x = 1 - s (RAS Z = 4 - 3*x), y = r (RAS Y = -y), z = c (RAS X = -z).
+        let mut perm_arr = ndarray::Array3::<u16>::zeros((2, 4, 4));
+        let mut native_arr = ndarray::Array3::<u16>::zeros((4, 4, 2));
+        for s in 0..2 {
+            for r in 0..4 {
+                for c in 0..4 {
+                    let val = s01_slices[s][r * 4 + c];
+                    perm_arr[[1 - s, r, c]] = val;
+                    native_arr[[c, r, s]] = val;
+                }
+            }
+        }
+        let perm_nii = temp.path().join("dosma_ref_permuted.nii.gz");
+        let perm_hdr = nifti::NiftiHeader {
+            sform_code: 1,
+            srow_x: [0.0, 0.0, -1.0, 0.0],
+            srow_y: [0.0, -1.0, 0.0, 0.0],
+            srow_z: [-3.0, 0.0, 0.0, 4.0],
+            xyzt_units: 2,
+            ..Default::default()
+        };
+        nifti::writer::WriterOptions::new(&perm_nii)
+            .reference_header(&perm_hdr)
+            .write_nifti(&perm_arr)
+            .unwrap();
+
+        let parity_script = repo_root.join("scripts").join("verify-qiba-parity.py");
+        let parity_out = temp.path().join("PARITY-FIXTURE.json");
+        let py = Command::new("python3")
+            .args([
+                parity_script.to_str().unwrap(),
+                "--model",
+                onnx_path.to_str().unwrap(),
+                "--reference-labels",
+                perm_nii.to_str().unwrap(),
+                "--runner",
+                runner,
+                "--manifest",
+                src_manifest.to_str().unwrap(),
+                "--input-dir",
+                study_dir.to_str().unwrap(),
+                "--output",
+                parity_out.to_str().unwrap(),
+                "--skip-ram-check",
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            py.status.success(),
+            "verify-qiba-parity.py failed on axis-permuted NIfTI:\nstdout={}\nstderr={}",
+            String::from_utf8_lossy(&py.stdout),
+            String::from_utf8_lossy(&py.stderr)
+        );
+        let parity_doc: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&parity_out).unwrap()).unwrap();
+        assert_eq!(parity_doc["status"], "passed");
+        assert_eq!(parity_doc["rust_tract_onnx_verified"], true);
+        assert_eq!(parity_doc["replay_metrics_present"], true);
+        assert_eq!(parity_doc["spatial_alignment_verified"], true);
+        assert_eq!(parity_doc["model_sha256"], onnx_sha);
+        assert_eq!(parity_doc["min_cartilage_dice"], 1.0);
+
+        // 100 mm shifted NIfTI reference must fail closed!
+        let shifted_nii = temp.path().join("dosma_ref_shifted.nii.gz");
+        let shifted_hdr = nifti::NiftiHeader {
+            sform_code: 1,
+            srow_x: [-1.0, 0.0, 0.0, 100.0],
+            srow_y: [0.0, -1.0, 0.0, 0.0],
+            srow_z: [0.0, 0.0, 3.0, 1.0],
+            xyzt_units: 2,
+            ..Default::default()
+        };
+        nifti::writer::WriterOptions::new(&shifted_nii)
+            .reference_header(&shifted_hdr)
+            .write_nifti(&native_arr)
+            .unwrap();
+        let bad_parity_out = temp.path().join("BAD-PARITY.json");
+        let py_bad = Command::new("python3")
+            .args([
+                parity_script.to_str().unwrap(),
+                "--model",
+                onnx_path.to_str().unwrap(),
+                "--reference-labels",
+                shifted_nii.to_str().unwrap(),
+                "--runner",
+                runner,
+                "--manifest",
+                src_manifest.to_str().unwrap(),
+                "--input-dir",
+                study_dir.to_str().unwrap(),
+                "--output",
+                bad_parity_out.to_str().unwrap(),
+                "--skip-ram-check",
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            !py_bad.status.success(),
+            "expected 100 mm shifted reference NIfTI to fail parity verification"
+        );
+        assert!(
+            String::from_utf8_lossy(&py_bad.stderr).contains("Physical LPS misalignment"),
+            "expected Physical LPS misalignment error, got stderr={}",
+            String::from_utf8_lossy(&py_bad.stderr)
+        );
+        assert!(!bad_parity_out.exists());
+    }
+}

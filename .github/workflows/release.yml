@@ -112,7 +112,7 @@ jobs:
         shell: pwsh
         run: ./scripts/export-vc-runtime.ps1 -FromPinnedRedist -OutDir dist\vc-runtime -Force
 
-      - name: Assemble and verify offline Windows bundles (probe, qsmxt, synthseg, synthsr, flames, brain-extraction, musclemap, totalsegmentator, n4, brainchop, degibbs)
+      - name: Assemble and verify offline Windows bundles (probe, qsmxt, synthseg, synthsr, flames, brain-extraction, musclemap, totalsegmentator, tumour-report, bison, n4, brainchop, degibbs)
         shell: pwsh
         env:
           BUNDLE_TAG: ${{ needs.resolve-target.outputs.bundle_tag }}
@@ -160,7 +160,7 @@ jobs:
           #    Standard 8 GiB windows-2022 runners have <6144-12288 MiB free RAM, so CI passes -SkipRamCheck
           #    while scanner installs enforce each app's manifest min_free_ram_mib by default. Remove each
           #    staging dist\<app> directory immediately after zipping and verifying to keep disk usage lean.
-          foreach ($WebappApp in @('synthseg', 'synthsr', 'flames', 'brain-extraction', 'musclemap', 'totalsegmentator')) {
+          foreach ($WebappApp in @('synthseg', 'synthsr', 'flames', 'brain-extraction', 'musclemap', 'totalsegmentator', 'tumour-report', 'bison')) {
               $AppZip = "dist\release\neurodesk-pride-$WebappApp-$Tag-windows-x64.zip"
               ./scripts/build-bundle.ps1 -App $WebappApp -OutDir "dist\$WebappApp" `
                   -DownloadCacheDir $DownloadCache `
@@ -273,6 +273,8 @@ jobs:
               @{ App = 'synthsr';          Runtimes = @('none', 'vc2019') }
               @{ App = 'musclemap';        Runtimes = @('none', 'vc2019') }
               @{ App = 'totalsegmentator'; Runtimes = @('none', 'vc2019') }
+              @{ App = 'tumour-report';    Runtimes = @('none', 'vc2019') }
+              @{ App = 'bison';            Runtimes = @('none', 'vc2019') }
           )
           foreach ($Check in $ContainerChecks) {
               $TargetApp = $Check.App

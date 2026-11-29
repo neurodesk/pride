@@ -183,6 +183,12 @@ pub struct WebappPipelineSpec {
     /// protocol names while recording the override in DICOM metadata and `job-summary.json`.
     #[serde(default)]
     pub role_override_option: Option<String>,
+    /// Whether to emit an additional derived-pixels-only 512x512 burned-in segmentation QC report
+    /// frame (`DerivedOutputMode::BurnedInReport`, zero source MR pixels with patient-linked DICOM
+    /// header) summarized from the first `LabelMap` output. When `true`, `[[outputs]]` must include
+    /// one trailing `encoding = "burned-in-report"` entry.
+    #[serde(default)]
+    pub emit_qc_report: bool,
 }
 
 /// Declarative offline Windows bundle packaging and verification policy (`[packaging]`).
@@ -878,29 +884,47 @@ impl AppManifest {
                     .to_string(),
             ));
         }
-        if self.inputs.allow_enhanced_mr {
-            return Err(fail(
-                "webapp pipeline requires inputs.allow_enhanced_mr = false (Classic MR only)"
-                    .to_string(),
-            ));
-        }
-        let expected_outputs = 1 + webapp.extra_outputs.len();
+        let volume_output_count = 1 + webapp.extra_outputs.len();
+        let expected_outputs = volume_output_count + usize::from(webapp.emit_qc_report);
         if self.outputs.len() != expected_outputs {
             return Err(fail(format!(
-                "webapp pipeline requires exactly {expected_outputs} declared [[outputs]] entries (1 primary + {} extra_outputs); found {}",
+                "webapp pipeline requires exactly {expected_outputs} declared [[outputs]] entries (1 primary + {} extra_outputs{}); found {}",
                 webapp.extra_outputs.len(),
+                if webapp.emit_qc_report {
+                    " + 1 trailing burned-in-report"
+                } else {
+                    ""
+                },
                 self.outputs.len()
             )));
         }
-        for output in &self.outputs {
-            if !matches!(
-                output.encoding,
-                OutputEncodingKind::LabelMap | OutputEncodingKind::IntensityImage
-            ) {
-                return Err(fail(format!(
-                    "webapp pipeline supports only label-map or intensity-image outputs, got {:?} for '{}'",
-                    output.encoding, output.id
-                )));
+        let mut has_label_map_output = false;
+        for output in &self.outputs[..volume_output_count] {
+            match output.encoding {
+                OutputEncodingKind::LabelMap => has_label_map_output = true,
+                OutputEncodingKind::IntensityImage => {}
+                other => {
+                    return Err(fail(format!(
+                        "webapp pipeline volume outputs support only label-map or intensity-image, got {other:?} for '{}'",
+                        output.id
+                    )));
+                }
+            }
+        }
+        if webapp.emit_qc_report {
+            if !has_label_map_output {
+                return Err(fail(
+                    "webapp.emit_qc_report = true requires at least one label-map volume output"
+                        .to_string(),
+                ));
+            }
+            if let Some(qc_out) = self.outputs.get(volume_output_count) {
+                if qc_out.encoding != OutputEncodingKind::BurnedInReport {
+                    return Err(fail(format!(
+                        "webapp.emit_qc_report = true requires trailing [[outputs]] entry '{}' to have encoding = \"burned-in-report\", got {:?}",
+                        qc_out.id, qc_out.encoding
+                    )));
+                }
             }
         }
         if webapp.cli_asset_id == webapp.dcm2niix_asset_id {
@@ -2189,6 +2213,82 @@ max_series = 1
 
         // Too-small max_memory_mib must fail.
         m.webapp.as_mut().unwrap().max_memory_mib = Some(64);
+        assert!(m.validate(Path::new("app.toml")).is_err());
+    }
+
+    #[test]
+    fn validates_webapp_emit_qc_report_and_allow_enhanced_mr() {
+        let mut m: AppManifest = toml::from_str(
+            r#"
+id = "tumour-report"
+version = "0.1.0"
+runtime_tier = "portable-onnx"
+
+[pride]
+package_name = "Inline Tumour Report Pride"
+install_dir = "inlineTumourReportPride"
+work_dir_name = "tumour-report-work"
+
+[inputs]
+min_series = 1
+max_series = 1
+allow_enhanced_mr = true
+
+[[outputs]]
+id = "tumour_mask"
+series_description = "Tumour Mask"
+encoding = "label-map"
+
+[[outputs]]
+id = "qc_report"
+series_description = "Tumour QC Report"
+encoding = "burned-in-report"
+
+[webapp]
+cli_asset_id = "tumour-cli"
+args = ["{input}", "{output_dir}", "--offline"]
+image_type = "DERIVED\\PRIMARY\\OTHER\\SEGMENTATION"
+derivation_description = "Tumour segmentation"
+emit_qc_report = true
+
+[webapp.output]
+kind = "directory-stem-suffix"
+suffix = "_tumour_mask.nii"
+
+[packaging]
+requires_vc_runtime = true
+allowed_native_subtree = "tumour-report"
+required_notices = ["dcm2niix.LICENSE", "tumour-report/LICENSE"]
+
+[[assets]]
+id = "tumour-cli"
+relative_path = "tumour-report/tumour-report.exe"
+
+[[assets]]
+id = "dcm2niix"
+relative_path = "dcm2niix.exe"
+"#,
+        )
+        .unwrap();
+        m.validate(Path::new("app.toml")).unwrap();
+
+        // Missing trailing burned-in-report entry must fail when emit_qc_report = true.
+        let mut missing_qc = m.clone();
+        missing_qc.outputs.pop();
+        assert!(missing_qc.validate(Path::new("app.toml")).is_err());
+
+        // Trailing entry with wrong encoding must fail.
+        let mut wrong_qc_enc = m.clone();
+        wrong_qc_enc.outputs[1].encoding = OutputEncodingKind::LabelMap;
+        assert!(wrong_qc_enc.validate(Path::new("app.toml")).is_err());
+
+        // emit_qc_report = true with only IntensityImage volume outputs (no LabelMap) must fail.
+        let mut no_label = m.clone();
+        no_label.outputs[0].encoding = OutputEncodingKind::IntensityImage;
+        assert!(no_label.validate(Path::new("app.toml")).is_err());
+
+        // BurnedInReport output without emit_qc_report = true must fail.
+        m.webapp.as_mut().unwrap().emit_qc_report = false;
         assert!(m.validate(Path::new("app.toml")).is_err());
     }
 }

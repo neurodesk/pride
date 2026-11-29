@@ -9,6 +9,7 @@
     [string]$VcRuntimeChecksums,
     [string]$ModelPath,
     [string]$ModelSha256,
+    [string]$ModelLicense,
     [string]$ParityFixture,
     [string]$DownloadCacheDir,
     [string]$Zip,
@@ -166,7 +167,7 @@ function Assert-ValidParityFixture([string]$FixturePath, [string]$ExpectedModelS
         throw "DOSMA parity fixture '$FixturePath' must be a JSON object"
     }
     $Props = @($Doc.PSObject.Properties.Name)
-    foreach ($Required in @('schema_version', 'model_sha256', 'status', 'rust_tract_onnx_verified', 'min_cartilage_dice')) {
+    foreach ($Required in @('schema_version', 'model_sha256', 'status', 'rust_tract_onnx_verified', 'replay_metrics_present', 'spatial_alignment_verified', 'min_cartilage_dice')) {
         if ($Props -notcontains $Required) {
             throw "DOSMA parity fixture '$FixturePath' is missing required field '$Required'"
         }
@@ -184,9 +185,11 @@ function Assert-ValidParityFixture([string]$FixturePath, [string]$ExpectedModelS
     if ($Status -isnot [string] -or -not [String]::Equals($Status, 'passed', [StringComparison]::Ordinal)) {
         throw "DOSMA parity fixture '$FixturePath' status must be literal string 'passed', got '$Status'"
     }
-    $RustVerified = $Doc.rust_tract_onnx_verified
-    if ($RustVerified -isnot [bool] -or -not $RustVerified) {
-        throw "DOSMA parity fixture '$FixturePath' must record literal boolean rust_tract_onnx_verified = true"
+    foreach ($BoolField in @('rust_tract_onnx_verified', 'replay_metrics_present', 'spatial_alignment_verified')) {
+        $BoolVal = $Doc.$BoolField
+        if ($BoolVal -isnot [bool] -or -not $BoolVal) {
+            throw "DOSMA parity fixture '$FixturePath' must record literal boolean $BoolField = true"
+        }
     }
     $RawDice = $Doc.min_cartilage_dice
     if ($RawDice -isnot [double] -and $RawDice -isnot [decimal] -and $RawDice -isnot [int] -and $RawDice -isnot [long]) {
@@ -440,6 +443,37 @@ if ($App -eq 'qiba-msk') {
     if ([string]::IsNullOrWhiteSpace($ModelSha256) -or $ModelSha256 -notmatch '^[0-9A-Fa-f]{64}$') {
         throw "-App qiba-msk requires explicit -ModelSha256 (64 hex characters) to pin models/goyal_sagittal.onnx"
     }
+    if ([string]::IsNullOrWhiteSpace($ModelLicense)) {
+        throw "-App qiba-msk requires -ModelLicense pointing to the non-empty upstream DOSMA GPL-3.0 license file staged to models/DOSMA.LICENSE"
+    }
+    $ModelLicenseFull = Resolve-PSProviderPath $ModelLicense
+    Assert-NoReparsePointInPath $ModelLicenseFull 'DOSMA model license'
+    if (-not (Test-Path -LiteralPath $ModelLicenseFull -PathType Leaf)) {
+        throw "DOSMA model license file not found: $ModelLicense"
+    }
+    if ((Get-Item -LiteralPath $ModelLicenseFull).Length -le 0) {
+        throw "DOSMA model license file must not be empty: $ModelLicense"
+    }
+    $ModelLicenseLines = @((Get-Content -LiteralPath $ModelLicenseFull -Raw -Encoding UTF8) -split "`r?`n")
+    $HasGplHeader = $false
+    $HasGplV3Line = $false
+    $HasOtherGplHeader = $false
+    foreach ($RawLicLine in $ModelLicenseLines) {
+        $TrimmedLicLine = $RawLicLine.Trim([char]' ', [char]"`t")
+        if ([String]::Equals($TrimmedLicLine, 'GNU GENERAL PUBLIC LICENSE', [StringComparison]::Ordinal)) {
+            $HasGplHeader = $true
+        }
+        elseif ([String]::Equals($TrimmedLicLine, 'Version 3, 29 June 2007', [StringComparison]::Ordinal)) {
+            $HasGplV3Line = $true
+        }
+        elseif ([String]::Equals($TrimmedLicLine, 'GNU LESSER GENERAL PUBLIC LICENSE', [StringComparison]::OrdinalIgnoreCase) `
+            -or [String]::Equals($TrimmedLicLine, 'GNU AFFERO GENERAL PUBLIC LICENSE', [StringComparison]::OrdinalIgnoreCase)) {
+            $HasOtherGplHeader = $true
+        }
+    }
+    if (-not ($HasGplHeader -and $HasGplV3Line) -or $HasOtherGplHeader) {
+        throw "DOSMA model license file '$ModelLicense' must contain the GNU General Public License Version 3 text (exact lines 'GNU GENERAL PUBLIC LICENSE' and 'Version 3, 29 June 2007')"
+    }
     if ([string]::IsNullOrWhiteSpace($ParityFixture)) {
         throw "-App qiba-msk bundle release is gated on a verified DOSMA Python parity fixture: pass -ParityFixture pointing to the reviewed golden parity report JSON"
     }
@@ -472,7 +506,7 @@ if ($AppRequiresVcRuntime -and [string]::IsNullOrWhiteSpace($VcRuntimeDirFull)) 
     throw "-App $App requires pinned Visual C++ 14.40+ runtime DLLs: pass -VcRuntimeDir and -VcRuntimeChecksums (stage via ./scripts/export-vc-runtime.ps1 -FromPinnedRedist)"
 }
 if ($AppIsZeroDllWasm -and -not [string]::IsNullOrWhiteSpace($VcRuntimeDirFull)) {
-    throw "-App $App is a zero-DLL WASM bundle and must not be built with -VcRuntimeDir"
+    throw "-App $App is a zero-DLL bundle (packaging.disallow_native_libs = true) and must not be built with -VcRuntimeDir"
 }
 
 if ($VcRuntimeDirFull) {
@@ -608,6 +642,8 @@ try {
         [void][IO.Directory]::CreateDirectory($ModelsDir)
         $StagedModel = Join-Path $ModelsDir 'goyal_sagittal.onnx'
         Copy-Item -LiteralPath $ModelPathFull -Destination $StagedModel
+        $StagedLicense = Join-Path $ModelsDir 'DOSMA.LICENSE'
+        Copy-Item -LiteralPath $ModelLicenseFull -Destination $StagedLicense
         $ModelHashLower = (Get-FileHash -LiteralPath $StagedModel -Algorithm SHA256).Hash.ToLowerInvariant()
         if ($ModelHashLower -ne $ModelSha256.ToLowerInvariant()) {
             throw "SHA-256 mismatch for ONNX model ${ModelPath}: expected $ModelSha256, got $ModelHashLower"

@@ -11,7 +11,7 @@ work_dir_name = "flames-work"
 [inputs]
 min_series = 1
 max_series = 1
-allow_enhanced_mr = false
+allow_enhanced_mr = true
 
 [[inputs.roles]]
 id = "flair"

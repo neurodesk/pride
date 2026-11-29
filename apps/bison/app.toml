@@ -1,0 +1,92 @@
+id = "bison"
+version = "0.1.0"
+runtime_tier = "portable-onnx"
+
+[pride]
+package_name = "Inline BISON Pride"
+install_dir = "inlineBisonPride"
+entrypoint = "pride-launch.pl"
+work_dir_name = "bison-work"
+
+[inputs]
+min_series = 1
+max_series = 1
+allow_enhanced_mr = true
+
+[self_check]
+command = "bison/bison.exe"
+args = ["self-check"]
+min_free_ram_mib = 6144
+
+[[outputs]]
+id = "tissue_labels"
+series_description = "BISON Tissue Labels"
+encoding = "label-map"
+
+[[outputs]]
+id = "brain_mask"
+series_description = "BISON Brain Mask"
+encoding = "label-map"
+
+[[outputs]]
+id = "qc_report"
+series_description = "BISON QC Summary"
+encoding = "burned-in-report"
+
+[webapp]
+cli_asset_id = "bison-cli"
+dcm2niix_asset_id = "dcm2niix"
+args = ["--t1", "{input}", "--output", "{output_dir}", "--offline"]
+grid_mode = "source-slices"
+grid_check = "exact-input"
+image_type = "DERIVED\\PRIMARY\\OTHER\\SEGMENTATION"
+derivation_description = "Derived from Neurodesk BISON (T1w 8-class brain tissue segmentation); unsigned 16-bit label map"
+min_in_bounds_percent = 50
+require_nonzero_voxels = true
+timeout_secs = 3600
+archive_layout = "single-top-dir"
+emit_qc_report = true
+
+[webapp.output]
+kind = "directory-stem-suffix"
+suffix = "_bison-labels.nii.gz"
+
+[[webapp.extra_outputs]]
+image_type = "DERIVED\\PRIMARY\\OTHER\\SEGMENTATION"
+derivation_description = "Derived from Neurodesk BISON; unsigned 16-bit binary brain mask"
+require_nonzero_voxels = true
+
+[webapp.extra_outputs.output]
+kind = "directory-stem-suffix"
+suffix = "_bison-mask.nii.gz"
+
+[packaging]
+requires_vc_runtime = true
+vc_extra_rel_dir = "bison/app/node_modules/onnxruntime-node/bin/napi-v6/win32/x64"
+allowed_native_subtree = "bison"
+required_notices = [
+  "dcm2niix.LICENSE",
+  "bison/LICENSE",
+  "bison/NOTICE",
+  "bison/models/models/LICENCE-BISON.txt",
+  "bison/models/templates/COPYING",
+  "bison/licenses/node/LICENSE",
+  "bison/licenses/onnxruntime/LICENSE",
+  "bison/licenses/npm/THIRD_PARTY.txt",
+]
+
+[[assets]]
+id = "bison-cli"
+relative_path = "bison/bison.exe"
+file_sha256 = "04348050f19cc84c56c94a05c62e3c62466ebe06dea316a7220ee91a24133071"
+archive_sha256 = "2cb9679c663d90f5baf99bb78443978079b797526db6114021902131b0e11ac7"
+source_url = "https://github.com/neurodesk/webapps/releases/download/bison-v0.2.20261119/bison-0.2.20261119-windows-x64.zip"
+license = "Apache-2.0 (wrapper & Greedy/ANTs WASM) AND BSD-style (BISON models & MNI ICBM 2009c templates; see bison/LICENSE, bison/NOTICE, bison/models/models/LICENCE-BISON.txt, bison/models/templates/COPYING, bison/licenses/node/LICENSE, bison/licenses/onnxruntime/LICENSE, and bison/licenses/npm/THIRD_PARTY.txt)"
+
+[[assets]]
+id = "dcm2niix"
+relative_path = "dcm2niix.exe"
+file_sha256 = "583b3066cdc961f33662562be15fbd925411b3ff6126aa822a8050550449cb0a"
+archive_sha256 = "71ab03724075c2bf95841588a12efa64c89aff5cc52a36b04d40ac378e9c31fd"
+source_url = "https://github.com/rordenlab/dcm2niix/releases/download/v1.0.20261029/dcm2niix_win.zip"
+license = "BSD-2-Clause (see dcm2niix.LICENSE)"

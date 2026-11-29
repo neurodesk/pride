@@ -76,6 +76,7 @@ class TestSyncWebapps(unittest.TestCase):
         self.assertEqual(
             set(by_id.keys()),
             {
+                "bison",
                 "brain-extraction",
                 "brainchop",
                 "degibbs",
@@ -85,6 +86,7 @@ class TestSyncWebapps(unittest.TestCase):
                 "synthseg",
                 "synthsr",
                 "totalsegmentator",
+                "tumour-report",
             },
         )
         self.assertEqual(by_id["flames"].tag_prefix, "white-matter-lesions")
@@ -96,6 +98,9 @@ class TestSyncWebapps(unittest.TestCase):
         self.assertIn("licenses/onnxruntime/LICENSE", by_id["musclemap"].required_notices)
         self.assertIn("licenses/node/LICENSE", by_id["degibbs"].required_notices)
         self.assertIn("THIRD_PARTY_NOTICES.md", by_id["synthsr"].required_notices)
+        self.assertIn("models/models/LICENCE-BISON.txt", by_id["bison"].required_notices)
+        self.assertIn("models/templates/COPYING", by_id["bison"].required_notices)
+        self.assertIn("licenses/onnxruntime/LICENSE", by_id["tumour-report"].required_notices)
 
     def test_select_latest_tag_numeric_ordering_and_no_downgrade(self) -> None:
         tags = [

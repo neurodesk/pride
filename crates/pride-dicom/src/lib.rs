@@ -11,6 +11,7 @@ pub mod philips;
 pub mod pixels;
 pub mod probe;
 pub mod provenance;
+pub mod qc_report;
 pub mod writer;
 
 use std::path::PathBuf;

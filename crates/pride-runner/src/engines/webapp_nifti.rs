@@ -28,9 +28,13 @@ use pride_core::roles::{
 };
 use pride_dicom::catalog::MrStorageKind;
 use pride_dicom::grid::{norm, NiftiVolume};
+use pride_dicom::qc_report::{
+    render_segmentation_qc_report_512, summarize_label_volume, QC_REPORT_HEIGHT, QC_REPORT_WIDTH,
+};
 use pride_dicom::writer::{
-    validate_derived_classic_mr_files_for_mode, write_derived_classic_series_with_report,
-    write_nifti_grid_classic_series_aligned, DerivedOutputMode,
+    validate_derived_classic_mr_files_for_mode, validate_reference_stack,
+    write_burned_in_classic_report_with_uid, write_derived_classic_series_with_report_opts,
+    write_nifti_grid_classic_series_aligned_opts, DerivedOutputMode,
 };
 
 use super::{resolve_bundled_asset, EngineContext, EngineOutcome};
@@ -120,25 +124,55 @@ pub fn run(ctx: &EngineContext<'_>) -> Result<EngineOutcome> {
             })?;
         }
     }
+    let allow_enhanced_mr = ctx.manifest.inputs.allow_enhanced_mr;
     let mut reference_slices = Vec::with_capacity(frames.len());
     let mut seen_paths = BTreeSet::new();
+    let mut saw_classic = false;
+    let mut saw_enhanced = false;
     for frame in frames {
-        if frame.storage_kind != MrStorageKind::ClassicMr {
-            bail!(
-                "app '{}' requires Classic MR Image Storage; found {:?} at {}",
-                ctx.manifest.id,
-                frame.storage_kind,
-                frame.path.display()
-            );
+        match frame.storage_kind {
+            MrStorageKind::ClassicMr => saw_classic = true,
+            MrStorageKind::EnhancedMr => {
+                if !allow_enhanced_mr {
+                    bail!(
+                        "app '{}' requires Classic MR Image Storage; found {:?} at {}",
+                        ctx.manifest.id,
+                        frame.storage_kind,
+                        frame.path.display()
+                    );
+                }
+                saw_enhanced = true;
+            }
         }
         if seen_paths.insert(frame.path.clone()) {
             reference_slices.push(frame.path.clone());
         }
     }
+    if saw_classic && saw_enhanced {
+        bail!(
+            "app '{}' exported series '{}' mixes Classic MR and Enhanced MR storage objects",
+            ctx.manifest.id,
+            series_uid
+        );
+    }
     reference_slices.sort();
     if reference_slices.is_empty() {
-        bail!("no Classic MR slices found for app '{}'", ctx.manifest.id);
+        bail!("no MR reference files found for app '{}'", ctx.manifest.id);
     }
+    let input_storage_kind = if saw_enhanced {
+        "enhanced-mr"
+    } else {
+        "classic-mr"
+    };
+
+    // Fail fast BEFORE invoking dcm2niix or long-running webapp inference on multi-stack,
+    // multi-dynamic, mixed-echo, incomplete-concatenation, or geometrically invalid MR inputs.
+    validate_reference_stack(&reference_slices, allow_enhanced_mr).with_context(|| {
+        format!(
+            "validating reference {} stack before invoking dcm2niix / '{}'",
+            input_storage_kind, ctx.manifest.id
+        )
+    })?;
 
     let child_tmp = ctx.workspace.work_dir.join("tmp");
     fs::create_dir(&child_tmp).with_context(|| {
@@ -255,7 +289,8 @@ pub fn run(ctx: &EngineContext<'_>) -> Result<EngineOutcome> {
         );
     }
 
-    let expected_output_count = 1 + webapp.extra_outputs.len();
+    let volume_output_count = 1 + webapp.extra_outputs.len();
+    let expected_output_count = volume_output_count + usize::from(webapp.emit_qc_report);
     if ctx.manifest.outputs.len() != expected_output_count {
         bail!(
             "app '{}' declares {} [[outputs]] entries, expected {expected_output_count}",
@@ -263,6 +298,29 @@ pub fn run(ctx: &EngineContext<'_>) -> Result<EngineOutcome> {
             ctx.manifest.outputs.len()
         );
     }
+    let qc_output_spec = if webapp.emit_qc_report {
+        let spec = ctx
+            .manifest
+            .outputs
+            .get(volume_output_count)
+            .with_context(|| {
+                format!(
+                    "missing trailing burned-in QC [[outputs]] entry for app '{}'",
+                    ctx.manifest.id
+                )
+            })?;
+        if spec.encoding != OutputEncodingKind::BurnedInReport {
+            bail!(
+                "app '{}' webapp.emit_qc_report = true requires trailing [[outputs]] entry '{}' to have encoding = \"burned-in-report\", got {:?}",
+                ctx.manifest.id,
+                spec.id,
+                spec.encoding
+            );
+        }
+        Some(spec)
+    } else {
+        None
+    };
 
     struct WebappOutputJob<'a> {
         series_idx: usize,
@@ -273,7 +331,7 @@ pub fn run(ctx: &EngineContext<'_>) -> Result<EngineOutcome> {
         req_nonzero: bool,
     }
 
-    let mut output_jobs: Vec<WebappOutputJob<'_>> = Vec::with_capacity(expected_output_count);
+    let mut output_jobs: Vec<WebappOutputJob<'_>> = Vec::with_capacity(volume_output_count);
     output_jobs.push(WebappOutputJob {
         series_idx: 1,
         out_spec: output_spec,
@@ -354,6 +412,7 @@ pub fn run(ctx: &EngineContext<'_>) -> Result<EngineOutcome> {
     let mut modes_by_prefix: BTreeMap<String, DerivedOutputMode> = BTreeMap::new();
     let mut series_reports: Vec<(String, pride_dicom::writer::DerivedSeriesReport)> =
         Vec::with_capacity(resolved_outputs.len());
+    let mut qc_label_source: Option<(String, NiftiVolume, f64)> = None;
 
     for (job, output_nifti) in resolved_outputs {
         let WebappOutputJob {
@@ -411,20 +470,22 @@ pub fn run(ctx: &EngineContext<'_>) -> Result<EngineOutcome> {
         };
 
         let report = match webapp.grid_mode {
-            WebappGridMode::SourceSlices => write_derived_classic_series_with_report(
+            WebappGridMode::SourceSlices => write_derived_classic_series_with_report_opts(
                 &output_volume,
                 &reference_slices,
                 &ctx.workspace.derived_dir,
                 series_idx,
                 &mode,
+                allow_enhanced_mr,
             ),
-            WebappGridMode::NiftiGrid => write_nifti_grid_classic_series_aligned(
+            WebappGridMode::NiftiGrid => write_nifti_grid_classic_series_aligned_opts(
                 &output_volume,
                 &reference_slices,
                 &ctx.workspace.derived_dir,
                 series_idx,
                 &mode,
                 true,
+                allow_enhanced_mr,
             ),
         }
         .with_context(|| {
@@ -479,8 +540,82 @@ pub fn run(ctx: &EngineContext<'_>) -> Result<EngineOutcome> {
             );
         }
 
+        if webapp.emit_qc_report
+            && qc_label_source.is_none()
+            && out_spec.encoding == OutputEncodingKind::LabelMap
+        {
+            qc_label_source = Some((out_spec.id.clone(), output_volume, coverage));
+        }
+
         modes_by_prefix.insert(format!("S{series_idx:02}_"), mode);
         series_reports.push((out_spec.id.clone(), report));
+    }
+
+    let grid_mode_label = match webapp.grid_mode {
+        WebappGridMode::SourceSlices => "source-slices",
+        WebappGridMode::NiftiGrid => "nifti-grid",
+    };
+
+    let mut qc_report_info: Option<(String, pride_dicom::qc_report::SegmentationQcSummary)> = None;
+    if let Some(qc_spec) = qc_output_spec {
+        let (qc_src_id, qc_vol, qc_cov) = qc_label_source.ok_or_else(|| {
+            anyhow::anyhow!(
+                "app '{}' enabled webapp.emit_qc_report = true but produced no label-map volume to summarize",
+                ctx.manifest.id
+            )
+        })?;
+        let qc_summary = summarize_label_volume(
+            &qc_vol,
+            &ctx.manifest.id,
+            &ctx.manifest.version,
+            &qc_src_id,
+            grid_mode_label,
+            qc_cov,
+        )
+        .with_context(|| {
+            format!(
+                "summarizing segmentation volume '{}' for '{}' QC report",
+                qc_src_id, ctx.manifest.id
+            )
+        })?;
+        let qc_pixels =
+            render_segmentation_qc_report_512(&qc_vol, &qc_summary).with_context(|| {
+                format!(
+                    "rendering 512x512 burned-in QC report for '{}'",
+                    ctx.manifest.id
+                )
+            })?;
+        let mut qc_desc = format!(
+            "Neurodesk PRIDE {} {} derived-pixels-only segmentation QC report (derived from '{}'; zero source MR pixels)",
+            ctx.manifest.id, ctx.manifest.version, qc_src_id
+        );
+        if let Some(opt_name) = role_override_active {
+            qc_desc.push_str(&format!(" [role check overridden: {opt_name}=true]"));
+        }
+        let qc_mode = DerivedOutputMode::BurnedInReport {
+            series_description: qc_spec.series_description.clone(),
+            image_type: "DERIVED\\SECONDARY\\QC".to_string(),
+            derivation_description: qc_desc,
+        };
+        let qc_series_idx = volume_output_count + 1;
+        let (_qc_path, qc_series_uid) = write_burned_in_classic_report_with_uid(
+            &qc_pixels,
+            QC_REPORT_WIDTH,
+            QC_REPORT_HEIGHT,
+            &reference_slices[0],
+            &ctx.workspace.derived_dir,
+            qc_series_idx,
+            &qc_mode,
+            allow_enhanced_mr,
+        )
+        .with_context(|| {
+            format!(
+                "writing burned-in QC report DICOM for '{}'",
+                ctx.manifest.id
+            )
+        })?;
+        modes_by_prefix.insert(format!("S{qc_series_idx:02}_"), qc_mode);
+        qc_report_info = Some((qc_series_uid, qc_summary));
     }
 
     let expected_study_uid = frames
@@ -530,6 +665,7 @@ pub fn run(ctx: &EngineContext<'_>) -> Result<EngineOutcome> {
         )
     })?;
 
+    let total_output_series = series_reports.len() + usize::from(qc_report_info.is_some());
     let (_, primary_report) = series_reports
         .first()
         .context("webapp pipeline produced no derived DICOM series reports")?;
@@ -538,7 +674,7 @@ pub fn run(ctx: &EngineContext<'_>) -> Result<EngineOutcome> {
         "Published {} '{}' derived DICOM image(s) across {} series (primary coverage={:.1}%, valid_voxels={}, nonzero_voxels={}) to {}; originals retained in {}",
         published.len(),
         ctx.manifest.id,
-        series_reports.len(),
+        total_output_series,
         coverage * 100.0,
         primary_report.valid_voxels,
         primary_report.nonzero_voxels,
@@ -548,15 +684,13 @@ pub fn run(ctx: &EngineContext<'_>) -> Result<EngineOutcome> {
 
     let mut metrics = BTreeMap::new();
     metrics.insert(
-        "grid_mode".to_string(),
-        serde_json::json!(match webapp.grid_mode {
-            WebappGridMode::SourceSlices => "source-slices",
-            WebappGridMode::NiftiGrid => "nifti-grid",
-        }),
+        "input_storage_kind".to_string(),
+        serde_json::json!(input_storage_kind),
     );
+    metrics.insert("grid_mode".to_string(), serde_json::json!(grid_mode_label));
     metrics.insert(
         "output_series_count".to_string(),
-        serde_json::json!(series_reports.len()),
+        serde_json::json!(total_output_series),
     );
     metrics.insert(
         "total_voxels".to_string(),
@@ -588,6 +722,33 @@ pub fn run(ctx: &EngineContext<'_>) -> Result<EngineOutcome> {
             serde_json::json!(rep.nonzero_voxels),
         );
     }
+    let mut published_series_uids: Vec<String> = series_reports
+        .into_iter()
+        .map(|(_, rep)| rep.series_instance_uid)
+        .collect();
+    if let Some((qc_uid, qc_summary)) = qc_report_info {
+        metrics.insert(
+            "qc_source_output".to_string(),
+            serde_json::json!(qc_summary.output_id),
+        );
+        metrics.insert(
+            "qc_foreground_voxels".to_string(),
+            serde_json::json!(qc_summary.foreground_voxels),
+        );
+        metrics.insert(
+            "qc_foreground_volume_ml".to_string(),
+            serde_json::json!(qc_summary.foreground_volume_ml),
+        );
+        metrics.insert(
+            "qc_label_count".to_string(),
+            serde_json::json!(qc_summary.labels.len()),
+        );
+        metrics.insert(
+            "qc_report_series_uid".to_string(),
+            serde_json::json!(qc_uid.clone()),
+        );
+        published_series_uids.push(qc_uid);
+    }
     if webapp.role_override_option.is_some() {
         metrics.insert(
             "role_override_requested".to_string(),
@@ -601,11 +762,6 @@ pub fn run(ctx: &EngineContext<'_>) -> Result<EngineOutcome> {
     for (k, v) in ctx.resolved_options {
         metrics.insert(format!("option_{k}"), serde_json::json!(v));
     }
-
-    let published_series_uids = series_reports
-        .into_iter()
-        .map(|(_, rep)| rep.series_instance_uid)
-        .collect();
 
     Ok(EngineOutcome {
         published,
@@ -2359,6 +2515,445 @@ mod tests {
             let outcome = run(&ctx).unwrap();
             assert_eq!(outcome.published.len(), 2);
             assert_eq!(outcome.published_series_uids.len(), 1);
+        }
+    }
+
+    #[cfg(unix)]
+    fn write_enhanced_t1w_stack(
+        path: &Path,
+        study_uid: &str,
+        series_uid: &str,
+        for_uid: &str,
+        sop_uid: &str,
+        z_positions: &[f64],
+    ) {
+        use dicom::core::value::DataSetSequence;
+        use dicom::core::{DataElement, PrimitiveValue, VR};
+        use dicom::dictionary_std::{tags, uids};
+        use dicom::object::{FileMetaTableBuilder, InMemDicomObject};
+        use pride_dicom::ENHANCED_MR_IMAGE_STORAGE;
+
+        let num_frames = z_positions.len();
+        let mut obj = InMemDicomObject::new_empty();
+        obj.put_element(DataElement::new(
+            tags::SOP_CLASS_UID,
+            VR::UI,
+            ENHANCED_MR_IMAGE_STORAGE,
+        ));
+        obj.put_element(DataElement::new(tags::SOP_INSTANCE_UID, VR::UI, sop_uid));
+        obj.put_element(DataElement::new(
+            tags::STUDY_INSTANCE_UID,
+            VR::UI,
+            study_uid,
+        ));
+        obj.put_element(DataElement::new(
+            tags::SERIES_INSTANCE_UID,
+            VR::UI,
+            series_uid,
+        ));
+        obj.put_element(DataElement::new(
+            tags::FRAME_OF_REFERENCE_UID,
+            VR::UI,
+            for_uid,
+        ));
+        obj.put_element(DataElement::new(tags::PATIENT_ID, VR::LO, "ENH-TEST-01"));
+        obj.put_element(DataElement::new(tags::MODALITY, VR::CS, "MR"));
+        obj.put_element(DataElement::new(
+            tags::SERIES_DESCRIPTION,
+            VR::LO,
+            "T1W_3D_ENHANCED",
+        ));
+        obj.put_element(DataElement::new(
+            tags::IMAGE_TYPE,
+            VR::CS,
+            "ORIGINAL\\PRIMARY\\M_FFE\\M\\FFE",
+        ));
+        obj.put_element(DataElement::new(
+            tags::NUMBER_OF_FRAMES,
+            VR::IS,
+            num_frames.to_string(),
+        ));
+        obj.put_element(DataElement::new(
+            tags::ROWS,
+            VR::US,
+            PrimitiveValue::from(2_u16),
+        ));
+        obj.put_element(DataElement::new(
+            tags::COLUMNS,
+            VR::US,
+            PrimitiveValue::from(2_u16),
+        ));
+        obj.put_element(DataElement::new(
+            tags::BITS_ALLOCATED,
+            VR::US,
+            PrimitiveValue::from(16_u16),
+        ));
+        obj.put_element(DataElement::new(
+            tags::BITS_STORED,
+            VR::US,
+            PrimitiveValue::from(16_u16),
+        ));
+        obj.put_element(DataElement::new(
+            tags::HIGH_BIT,
+            VR::US,
+            PrimitiveValue::from(15_u16),
+        ));
+        obj.put_element(DataElement::new(
+            tags::PIXEL_REPRESENTATION,
+            VR::US,
+            PrimitiveValue::from(0_u16),
+        ));
+        obj.put_element(DataElement::new(
+            tags::SAMPLES_PER_PIXEL,
+            VR::US,
+            PrimitiveValue::from(1_u16),
+        ));
+        obj.put_element(DataElement::new(
+            tags::PHOTOMETRIC_INTERPRETATION,
+            VR::CS,
+            "MONOCHROME2",
+        ));
+
+        let shared_ori = InMemDicomObject::from_element_iter([DataElement::new(
+            tags::IMAGE_ORIENTATION_PATIENT,
+            VR::DS,
+            "1\\0\\0\\0\\1\\0",
+        )]);
+        let shared_pm = InMemDicomObject::from_element_iter([
+            DataElement::new(tags::PIXEL_SPACING, VR::DS, "1\\1"),
+            DataElement::new(tags::SLICE_THICKNESS, VR::DS, "2"),
+        ]);
+        let shared_fg = InMemDicomObject::from_element_iter([
+            DataElement::new(
+                tags::PLANE_ORIENTATION_SEQUENCE,
+                VR::SQ,
+                DataSetSequence::from(vec![shared_ori]),
+            ),
+            DataElement::new(
+                tags::PIXEL_MEASURES_SEQUENCE,
+                VR::SQ,
+                DataSetSequence::from(vec![shared_pm]),
+            ),
+        ]);
+        obj.put_element(DataElement::new(
+            tags::SHARED_FUNCTIONAL_GROUPS_SEQUENCE,
+            VR::SQ,
+            DataSetSequence::from(vec![shared_fg]),
+        ));
+
+        let per_frames: Vec<InMemDicomObject> = z_positions
+            .iter()
+            .enumerate()
+            .map(|(idx, &z)| {
+                let pos = InMemDicomObject::from_element_iter([DataElement::new(
+                    tags::IMAGE_POSITION_PATIENT,
+                    VR::DS,
+                    format!("0\\0\\{z}"),
+                )]);
+                let fc = InMemDicomObject::from_element_iter([
+                    DataElement::new(tags::STACK_ID, VR::SH, "1"),
+                    DataElement::new(
+                        tags::IN_STACK_POSITION_NUMBER,
+                        VR::UL,
+                        PrimitiveValue::from((idx + 1) as u32),
+                    ),
+                ]);
+                InMemDicomObject::from_element_iter([
+                    DataElement::new(
+                        tags::PLANE_POSITION_SEQUENCE,
+                        VR::SQ,
+                        DataSetSequence::from(vec![pos]),
+                    ),
+                    DataElement::new(
+                        tags::FRAME_CONTENT_SEQUENCE,
+                        VR::SQ,
+                        DataSetSequence::from(vec![fc]),
+                    ),
+                ])
+            })
+            .collect();
+        obj.put_element(DataElement::new(
+            tags::PER_FRAME_FUNCTIONAL_GROUPS_SEQUENCE,
+            VR::SQ,
+            DataSetSequence::from(per_frames),
+        ));
+        obj.put_element(DataElement::new(
+            tags::PIXEL_DATA,
+            VR::OW,
+            PrimitiveValue::U16(vec![500_u16; num_frames * 4].into()),
+        ));
+
+        obj.with_meta(
+            FileMetaTableBuilder::new()
+                .transfer_syntax(uids::EXPLICIT_VR_LITTLE_ENDIAN)
+                .media_storage_sop_class_uid(ENHANCED_MR_IMAGE_STORAGE)
+                .media_storage_sop_instance_uid(sop_uid),
+        )
+        .unwrap()
+        .write_to_file(path)
+        .unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn tumour_report_and_bison_emit_three_series_with_qc_report_and_enhanced_mr_support() {
+        use std::os::unix::fs::PermissionsExt;
+
+        use dicom::core::Tag;
+        use dicom::dictionary_std::tags;
+        use dicom::object::open_file;
+        use pride_core::args::JobInvocation;
+        use pride_core::paths::PrideEnvironment;
+        use pride_dicom::probe::probe_directory;
+        use pride_dicom::{CLASSIC_MR_IMAGE_STORAGE, ENHANCED_MR_IMAGE_STORAGE};
+
+        // 1. Tumour Report: Classic MR -> S01 tumour_mask (all-zero allowed) + S02 brain_mask + S03 QC report.
+        for (case_label, tumour_fill) in [("positive", 1.0_f32), ("healthy_zero", 0.0_f32)] {
+            let temp = tempfile::tempdir().unwrap();
+            let bundle = temp.path().join("bundle");
+            let input_root = temp.path().join("in");
+            let output_root = temp.path().join("out");
+            fs::create_dir_all(bundle.join("tumour-report")).unwrap();
+            fs::create_dir_all(&input_root).unwrap();
+            fs::create_dir_all(&output_root).unwrap();
+
+            let src_nii = bundle.join("src.nii.gz");
+            write_nifti(&src_nii, (2, 2, 2), 2.0, 0.0, 100.0);
+            let tumour_nii = bundle.join("tumour.nii");
+            write_nifti(&tumour_nii, (2, 2, 2), 2.0, 0.0, tumour_fill);
+            let brain_nii = bundle.join("brain.nii");
+            write_nifti(&brain_nii, (2, 2, 2), 2.0, 0.0, 1.0);
+
+            let dcm2niix = bundle.join("dcm2niix");
+            write_mock_dcm2niix(&dcm2niix, &src_nii, "y");
+
+            let cli_exe = bundle.join("tumour-report").join("tumour-report");
+            fs::write(
+                &cli_exe,
+                format!(
+                    "#!/bin/sh\nset -eu\n[ \"$3\" = \"--tumour-type\" ]\n[ \"$4\" = \"meningioma\" ]\n[ \"$5\" = \"--offline\" ]\ncp \"{}\" \"$2/input_tumour_mask.nii\"\ncp \"{}\" \"$2/input_brain_mask.nii\"\n",
+                    tumour_nii.display(),
+                    brain_nii.display()
+                ),
+            )
+            .unwrap();
+            fs::set_permissions(&cli_exe, fs::Permissions::from_mode(0o755)).unwrap();
+
+            let env = PrideEnvironment {
+                input_root,
+                output_root,
+                exporter: dcm2niix,
+            };
+            let guid = format!("tr-{case_label}");
+            let ws = pride_core::paths::JobWorkspace::prepare(&env, &guid, "tumour-report-work")
+                .unwrap();
+            let exp = ws.input_dir.join("DICOM_0001");
+            fs::create_dir_all(&exp).unwrap();
+            write_t1w_slice(
+                &exp.join("t0.dcm"),
+                "2.25.9301",
+                "2.25.9302",
+                "2.25.9303",
+                "2.25.9310",
+                0.0,
+            );
+            write_t1w_slice(
+                &exp.join("t1.dcm"),
+                "2.25.9301",
+                "2.25.9302",
+                "2.25.9303",
+                "2.25.9311",
+                2.0,
+            );
+
+            let (cat, rep) = probe_directory(&exp, false).unwrap();
+            let inv =
+                JobInvocation::parse(&guid, "2.25.9302", &["tumour_type=meningioma".to_string()])
+                    .unwrap();
+            let manifest = load_test_manifest(
+                "tumour-report",
+                "tumour-report-cli",
+                "tumour-report/tumour-report.exe",
+            );
+            let opts = manifest.resolve_options(&inv).unwrap();
+            let role_override_applied = std::sync::atomic::AtomicBool::new(false);
+            let ctx = EngineContext {
+                manifest: &manifest,
+                bundle_dir: &bundle,
+                workspace: &ws,
+                export_dir: &exp,
+                catalog: &cat,
+                probe_report: &rep,
+                invocation: &inv,
+                resolved_options: &opts,
+                role_override_applied: &role_override_applied,
+            };
+            let outcome = run(&ctx).unwrap();
+            // 2 slices S01 + 2 slices S02 + 1 burned-in QC frame S03 = 5 files across 3 series.
+            assert_eq!(outcome.published.len(), 5);
+            assert_eq!(outcome.published_series_uids.len(), 3);
+            assert_eq!(outcome.metrics["output_series_count"], serde_json::json!(3));
+            assert_eq!(
+                outcome.metrics["input_storage_kind"],
+                serde_json::json!("classic-mr")
+            );
+            assert_eq!(
+                outcome.metrics["qc_source_output"],
+                serde_json::json!("tumour_mask")
+            );
+            let qc_file = ws.output_dir.join("S03_IM_0001.dcm");
+            assert!(qc_file.is_file());
+            let qc_obj = open_file(&qc_file).unwrap();
+            assert_eq!(
+                qc_obj
+                    .element(tags::BURNED_IN_ANNOTATION)
+                    .unwrap()
+                    .to_str()
+                    .unwrap()
+                    .trim(),
+                "YES"
+            );
+            assert_eq!(
+                qc_obj
+                    .element(tags::QUALITY_CONTROL_IMAGE)
+                    .unwrap()
+                    .to_str()
+                    .unwrap()
+                    .trim(),
+                "YES"
+            );
+            assert_eq!(
+                qc_obj.element(tags::ROWS).unwrap().to_int::<u16>().unwrap(),
+                512
+            );
+            assert_eq!(
+                qc_obj
+                    .element(tags::COLUMNS)
+                    .unwrap()
+                    .to_int::<u16>()
+                    .unwrap(),
+                512
+            );
+        }
+
+        // 2. BISON on single-stack 3D Enhanced MR -> Classic MR S01 + S02 + S03 QC report.
+        {
+            let temp = tempfile::tempdir().unwrap();
+            let bundle = temp.path().join("bundle");
+            let input_root = temp.path().join("in");
+            let output_root = temp.path().join("out");
+            fs::create_dir_all(bundle.join("bison")).unwrap();
+            fs::create_dir_all(&input_root).unwrap();
+            fs::create_dir_all(&output_root).unwrap();
+
+            let src_nii = bundle.join("src.nii.gz");
+            write_nifti(&src_nii, (2, 2, 2), 2.0, 0.0, 100.0);
+            let labels_nii = bundle.join("labels.nii.gz");
+            write_nifti(&labels_nii, (2, 2, 2), 2.0, 0.0, 3.0);
+            let mask_nii = bundle.join("mask.nii.gz");
+            write_nifti(&mask_nii, (2, 2, 2), 2.0, 0.0, 1.0);
+
+            let dcm2niix = bundle.join("dcm2niix");
+            write_mock_dcm2niix(&dcm2niix, &src_nii, "y");
+
+            let cli_exe = bundle.join("bison").join("bison");
+            fs::write(
+                &cli_exe,
+                format!(
+                    "#!/bin/sh\nset -eu\n[ \"$1\" = \"--t1\" ]\n[ \"$3\" = \"--output\" ]\n[ \"$5\" = \"--offline\" ]\ncp \"{}\" \"$4/input_bison-labels.nii.gz\"\ncp \"{}\" \"$4/input_bison-mask.nii.gz\"\n",
+                    labels_nii.display(),
+                    mask_nii.display()
+                ),
+            )
+            .unwrap();
+            fs::set_permissions(&cli_exe, fs::Permissions::from_mode(0o755)).unwrap();
+
+            let env = PrideEnvironment {
+                input_root,
+                output_root,
+                exporter: dcm2niix,
+            };
+            let ws =
+                pride_core::paths::JobWorkspace::prepare(&env, "bison-enh", "bison-work").unwrap();
+            let exp = ws.input_dir.join("DICOM_0001");
+            fs::create_dir_all(&exp).unwrap();
+            let enh_sop = "2.25.9410";
+            write_enhanced_t1w_stack(
+                &exp.join("enhanced.dcm"),
+                "2.25.9401",
+                "2.25.9402",
+                "2.25.9403",
+                enh_sop,
+                &[0.0, 2.0],
+            );
+
+            let (cat, rep) = probe_directory(&exp, true).unwrap();
+            let inv = JobInvocation::parse("bison-enh", "2.25.9402", &[]).unwrap();
+            let manifest = load_test_manifest("bison", "bison-cli", "bison/bison.exe");
+            let opts = manifest.resolve_options(&inv).unwrap();
+            let role_override_applied = std::sync::atomic::AtomicBool::new(false);
+            let ctx = EngineContext {
+                manifest: &manifest,
+                bundle_dir: &bundle,
+                workspace: &ws,
+                export_dir: &exp,
+                catalog: &cat,
+                probe_report: &rep,
+                invocation: &inv,
+                resolved_options: &opts,
+                role_override_applied: &role_override_applied,
+            };
+            let outcome = run(&ctx).unwrap();
+            assert_eq!(outcome.published.len(), 5);
+            assert_eq!(outcome.published_series_uids.len(), 3);
+            assert_eq!(
+                outcome.metrics["input_storage_kind"],
+                serde_json::json!("enhanced-mr")
+            );
+            let s01_0 = open_file(ws.output_dir.join("S01_IM_0001.dcm")).unwrap();
+            assert_eq!(
+                s01_0
+                    .element(tags::SOP_CLASS_UID)
+                    .unwrap()
+                    .to_str()
+                    .unwrap()
+                    .trim_end_matches('\0'),
+                CLASSIC_MR_IMAGE_STORAGE
+            );
+            let src_item = s01_0
+                .element(tags::SOURCE_IMAGE_SEQUENCE)
+                .unwrap()
+                .items()
+                .unwrap()
+                .first()
+                .unwrap();
+            assert_eq!(
+                src_item
+                    .element(Tag(0x0008, 0x1150))
+                    .unwrap()
+                    .to_str()
+                    .unwrap()
+                    .trim_end_matches('\0'),
+                ENHANCED_MR_IMAGE_STORAGE
+            );
+            assert_eq!(
+                src_item
+                    .element(Tag(0x0008, 0x1155))
+                    .unwrap()
+                    .to_str()
+                    .unwrap()
+                    .trim_end_matches('\0'),
+                enh_sop
+            );
+            assert_eq!(
+                src_item
+                    .element(tags::REFERENCED_FRAME_NUMBER)
+                    .unwrap()
+                    .to_str()
+                    .unwrap()
+                    .trim(),
+                "1"
+            );
         }
     }
 }

@@ -141,10 +141,34 @@ fn decode_valid_label_sample(v: f32) -> Option<u16> {
 struct ValidatedSourceSlice {
     input_index: usize,
     object: InMemDicomObject,
+    source_sop_class_uid: String,
     sop_instance_uid: String,
+    referenced_frame_number: Option<usize>,
     plane: PlaneGeometry,
     position_lps: [f64; 3],
     projection: f64,
+}
+
+fn build_source_image_sequence_item(slice: &ValidatedSourceSlice) -> InMemDicomObject {
+    let mut elements = Vec::with_capacity(3);
+    elements.push(DataElement::new(
+        Tag(0x0008, 0x1150),
+        VR::UI,
+        slice.source_sop_class_uid.as_str(),
+    ));
+    elements.push(DataElement::new(
+        Tag(0x0008, 0x1155),
+        VR::UI,
+        slice.sop_instance_uid.as_str(),
+    ));
+    if let Some(frame_number) = slice.referenced_frame_number {
+        elements.push(DataElement::new(
+            tags::REFERENCED_FRAME_NUMBER,
+            VR::IS,
+            frame_number.to_string(),
+        ));
+    }
+    InMemDicomObject::from_element_iter(elements)
 }
 
 const STALE_STANDARD_TAGS: &[Tag] = &[
@@ -170,6 +194,15 @@ const STALE_STANDARD_TAGS: &[Tag] = &[
     tags::NUMBER_OF_FRAMES,
     tags::SHARED_FUNCTIONAL_GROUPS_SEQUENCE,
     tags::PER_FRAME_FUNCTIONAL_GROUPS_SEQUENCE,
+    tags::DIMENSION_ORGANIZATION_SEQUENCE,
+    tags::DIMENSION_INDEX_SEQUENCE,
+    tags::DIMENSION_ORGANIZATION_TYPE,
+    tags::FRAME_INCREMENT_POINTER,
+    tags::CONCATENATION_UID,
+    tags::IN_CONCATENATION_NUMBER,
+    tags::IN_CONCATENATION_TOTAL_NUMBER,
+    tags::SOP_INSTANCE_UID_OF_CONCATENATION_SOURCE,
+    tags::CONCATENATION_FRAME_OFFSET_NUMBER,
     Tag(0x0008, 0x9205), // PixelPresentation (Enhanced MR only)
     Tag(0x0008, 0x9206), // VolumetricProperties (Enhanced MR only)
     Tag(0x0008, 0x9207), // VolumeBasedCalculationTechnique (Enhanced MR only)
@@ -269,13 +302,38 @@ pub fn write_derived_classic_series_with_report(
     series_index: usize,
     mode: &DerivedOutputMode,
 ) -> Result<DerivedSeriesReport> {
+    write_derived_classic_series_with_report_opts(
+        volume,
+        reference_slice_paths,
+        output_dir,
+        series_index,
+        mode,
+        false,
+    )
+}
+
+/// Write a 3D NIfTI volume as a derived Classic MR series from either a Classic MR slice stack or
+/// (when `allow_enhanced_mr` is `true`) a validated single-stack 3D Enhanced MR reference, and
+/// return a [`DerivedSeriesReport`].
+///
+/// # Errors
+/// Returns [`DicomError`] if any source slice or Enhanced MR frame fails upfront validation,
+/// geometry is inconsistent, output files already exist, or writing fails.
+pub fn write_derived_classic_series_with_report_opts(
+    volume: &NiftiVolume,
+    reference_slice_paths: &[PathBuf],
+    output_dir: &Path,
+    series_index: usize,
+    mode: &DerivedOutputMode,
+    allow_enhanced_mr: bool,
+) -> Result<DerivedSeriesReport> {
     if reference_slice_paths.is_empty() {
         return Err(DicomError::InvalidGeometry {
             reason: "reference slice list is empty".to_string(),
         });
     }
 
-    let slices = load_and_validate_stack(reference_slice_paths)?;
+    let slices = load_and_validate_stack_with_options(reference_slice_paths, allow_enhanced_mr)?;
 
     // Sample each slice using its own validated header geometry (`slice.plane`) before creating
     // output_dir or writing anything to disk so derived pixels always agree with their header.
@@ -469,6 +527,7 @@ pub fn write_derived_classic_series_with_report(
 
     let write_result: Result<()> = (|| {
         for (idx, (slice, pixels)) in slices.into_iter().zip(pixel_slices).enumerate() {
+            let source_item = build_source_image_sequence_item(&slice);
             let mut object = slice.object;
             strip_stale_source_tags(&mut object);
 
@@ -549,10 +608,6 @@ pub fn write_derived_classic_series_with_report(
             put_str(&mut object, tags::ECHO_TIME, VR::DS, "");
             ensure_classic_mr_required_tags(&mut object);
 
-            let source_item = InMemDicomObject::from_element_iter([
-                DataElement::new(Tag(0x0008, 0x1150), VR::UI, CLASSIC_MR_IMAGE_STORAGE),
-                DataElement::new(Tag(0x0008, 0x1155), VR::UI, slice.sop_instance_uid),
-            ]);
             object.put_element(DataElement::new(
                 tags::SOURCE_IMAGE_SEQUENCE,
                 VR::SQ,
@@ -777,12 +832,39 @@ pub fn write_nifti_grid_classic_series_aligned(
     mode: &DerivedOutputMode,
     preserve_source_for_if_overlapping: bool,
 ) -> Result<DerivedSeriesReport> {
+    write_nifti_grid_classic_series_aligned_opts(
+        volume,
+        reference_slice_paths,
+        output_dir,
+        series_index,
+        mode,
+        preserve_source_for_if_overlapping,
+        false,
+    )
+}
+
+/// Write a 3D NIfTI volume directly on its own orthogonal physical LPS voxel grid from either a
+/// Classic MR slice stack or (when `allow_enhanced_mr` is `true`) a validated single-stack 3D
+/// Enhanced MR reference.
+///
+/// # Errors
+/// Returns [`DicomError`] if the source stack is invalid, the NIfTI grid is non-orthogonal or has
+/// invalid dimensions, output files already exist, or writing fails.
+pub fn write_nifti_grid_classic_series_aligned_opts(
+    volume: &NiftiVolume,
+    reference_slice_paths: &[PathBuf],
+    output_dir: &Path,
+    series_index: usize,
+    mode: &DerivedOutputMode,
+    preserve_source_for_if_overlapping: bool,
+    allow_enhanced_mr: bool,
+) -> Result<DerivedSeriesReport> {
     if reference_slice_paths.is_empty() {
         return Err(DicomError::InvalidGeometry {
             reason: "reference slice list is empty".to_string(),
         });
     }
-    let slices = load_and_validate_stack(reference_slice_paths)?;
+    let slices = load_and_validate_stack_with_options(reference_slice_paths, allow_enhanced_mr)?;
     let (nx, ny, nz) = volume.shape();
     if nx == 0 || ny == 0 || nz == 0 {
         return Err(DicomError::InvalidGeometry {
@@ -1249,14 +1331,7 @@ pub fn write_nifti_grid_classic_series_aligned(
             ensure_classic_mr_required_tags(&mut object);
 
             if let Some(src_idx) = matched_idx {
-                let source_item = InMemDicomObject::from_element_iter([
-                    DataElement::new(Tag(0x0008, 0x1150), VR::UI, CLASSIC_MR_IMAGE_STORAGE),
-                    DataElement::new(
-                        Tag(0x0008, 0x1155),
-                        VR::UI,
-                        slices[src_idx].sop_instance_uid.as_str(),
-                    ),
-                ]);
+                let source_item = build_source_image_sequence_item(&slices[src_idx]);
                 object.put_element(DataElement::new(
                     tags::SOURCE_IMAGE_SEQUENCE,
                     VR::SQ,
@@ -1542,6 +1617,7 @@ pub fn write_cell_exact_classic_series(
 
     let write_result: Result<()> = (|| {
         for (idx, (slice, pixels)) in slices.into_iter().zip(pixel_slices).enumerate() {
+            let source_item = build_source_image_sequence_item(&slice);
             let mut object = slice.object;
             strip_stale_source_tags(&mut object);
 
@@ -1622,10 +1698,6 @@ pub fn write_cell_exact_classic_series(
             put_str(&mut object, tags::ECHO_TIME, VR::DS, "");
             ensure_classic_mr_required_tags(&mut object);
 
-            let source_item = InMemDicomObject::from_element_iter([
-                DataElement::new(Tag(0x0008, 0x1150), VR::UI, CLASSIC_MR_IMAGE_STORAGE),
-                DataElement::new(Tag(0x0008, 0x1155), VR::UI, slice.sop_instance_uid),
-            ]);
             object.put_element(DataElement::new(
                 tags::SOURCE_IMAGE_SEQUENCE,
                 VR::SQ,
@@ -1755,6 +1827,37 @@ pub fn write_burned_in_classic_report(
     series_index: usize,
     mode: &DerivedOutputMode,
 ) -> Result<PathBuf> {
+    let (out_path, _) = write_burned_in_classic_report_with_uid(
+        pixels,
+        rows,
+        columns,
+        reference_slice_path,
+        output_dir,
+        series_index,
+        mode,
+        false,
+    )?;
+    Ok(out_path)
+}
+
+/// Write a single burned-in monochrome QC summary frame as a Classic MR Standard Extended image
+/// from either a Classic MR slice or (when `allow_enhanced_mr` is `true`) a validated Enhanced MR
+/// reference file, returning `(written_path, new_series_instance_uid)`.
+///
+/// # Errors
+/// Returns [`DicomError`] if `mode` is not [`DerivedOutputMode::BurnedInReport`], if `pixels.len()`
+/// does not equal `rows * columns`, if the reference file is invalid, or if output already exists.
+#[allow(clippy::too_many_arguments)]
+pub fn write_burned_in_classic_report_with_uid(
+    pixels: &[u16],
+    rows: u16,
+    columns: u16,
+    reference_slice_path: &Path,
+    output_dir: &Path,
+    series_index: usize,
+    mode: &DerivedOutputMode,
+    allow_enhanced_mr: bool,
+) -> Result<(PathBuf, String)> {
     let DerivedOutputMode::BurnedInReport {
         series_description,
         image_type,
@@ -1779,7 +1882,10 @@ pub fn write_burned_in_classic_report(
         });
     }
 
-    let mut slices = load_and_validate_stack(&[reference_slice_path.to_path_buf()])?;
+    let mut slices = load_and_validate_stack_with_options(
+        &[reference_slice_path.to_path_buf()],
+        allow_enhanced_mr,
+    )?;
     let mut object = slices.remove(0).object;
     strip_stale_source_tags(&mut object);
     object.remove_element(tags::SOURCE_IMAGE_SEQUENCE);
@@ -1918,7 +2024,7 @@ pub fn write_burned_in_classic_report(
             detail: err.to_string(),
         });
     }
-    Ok(out_path)
+    Ok((out_path, new_series_uid))
 }
 
 /// Ensure mandatory Classic MR Image Module Type 1/2/2C attributes and Type 2 `SliceThickness` are
@@ -2374,6 +2480,30 @@ pub fn validate_derived_classic_mr_files(
                 "PerFrameFunctionalGroupsSequence",
             ),
             (tags::NUMBER_OF_FRAMES, "NumberOfFrames"),
+            (
+                tags::DIMENSION_ORGANIZATION_SEQUENCE,
+                "DimensionOrganizationSequence",
+            ),
+            (tags::DIMENSION_INDEX_SEQUENCE, "DimensionIndexSequence"),
+            (
+                tags::DIMENSION_ORGANIZATION_TYPE,
+                "DimensionOrganizationType",
+            ),
+            (tags::FRAME_INCREMENT_POINTER, "FrameIncrementPointer"),
+            (tags::CONCATENATION_UID, "ConcatenationUID"),
+            (tags::IN_CONCATENATION_NUMBER, "InConcatenationNumber"),
+            (
+                tags::IN_CONCATENATION_TOTAL_NUMBER,
+                "InConcatenationTotalNumber",
+            ),
+            (
+                tags::SOP_INSTANCE_UID_OF_CONCATENATION_SOURCE,
+                "SOPInstanceUIDOfConcatenationSource",
+            ),
+            (
+                tags::CONCATENATION_FRAME_OFFSET_NUMBER,
+                "ConcatenationFrameOffsetNumber",
+            ),
         ] {
             if inner.element(tag).is_ok() {
                 return Err(DicomError::InvalidAttribute {
@@ -2393,6 +2523,56 @@ pub fn validate_derived_classic_mr_files(
                         "Enhanced-only tag (0008,{elem:04X}) must not be present in Classic MR output"
                     ),
                 });
+            }
+        }
+        if let Ok(src_seq) = inner.element(tags::SOURCE_IMAGE_SEQUENCE) {
+            let items = src_seq
+                .items()
+                .filter(|items| !items.is_empty())
+                .ok_or_else(|| DicomError::InvalidAttribute {
+                    path: path.clone(),
+                    attribute: "SourceImageSequence",
+                    detail: "SourceImageSequence must be a non-empty DICOM Sequence (VR=SQ)"
+                        .to_string(),
+                })?;
+            for item in items {
+                let ref_class = read_trimmed_str(item, Tag(0x0008, 0x1150)).ok_or_else(|| {
+                    DicomError::InvalidAttribute {
+                        path: path.clone(),
+                        attribute: "ReferencedSOPClassUID",
+                        detail: "SourceImageSequence item missing ReferencedSOPClassUID"
+                            .to_string(),
+                    }
+                })?;
+                let ref_sop = read_trimmed_str(item, Tag(0x0008, 0x1155)).ok_or_else(|| {
+                    DicomError::InvalidAttribute {
+                        path: path.clone(),
+                        attribute: "ReferencedSOPInstanceUID",
+                        detail: "SourceImageSequence item missing ReferencedSOPInstanceUID"
+                            .to_string(),
+                    }
+                })?;
+                if !is_valid_dicom_uid(&ref_class) || !is_valid_dicom_uid(&ref_sop) {
+                    return Err(DicomError::InvalidAttribute {
+                        path: path.clone(),
+                        attribute: "SourceImageSequence",
+                        detail: format!(
+                            "invalid UID in SourceImageSequence (class='{ref_class}', sop='{ref_sop}')"
+                        ),
+                    });
+                }
+                if ref_class == ENHANCED_MR_IMAGE_STORAGE {
+                    let valid_frame = read_trimmed_str(item, tags::REFERENCED_FRAME_NUMBER)
+                        .and_then(|s| s.parse::<usize>().ok())
+                        .is_some_and(|n| n >= 1);
+                    if !valid_frame {
+                        return Err(DicomError::InvalidAttribute {
+                            path: path.clone(),
+                            attribute: "ReferencedFrameNumber",
+                            detail: "SourceImageSequence referencing Enhanced MR requires a positive 1-based ReferencedFrameNumber (0008,1160)".to_string(),
+                        });
+                    }
+                }
             }
         }
 
@@ -2731,7 +2911,48 @@ pub fn validate_derived_classic_mr_files_for_mode(
                     });
                 }
             }
-            DerivedOutputMode::BurnedInReport { .. } => {}
+            DerivedOutputMode::BurnedInReport { .. } => {
+                if read_trimmed_str(&obj, tags::BURNED_IN_ANNOTATION).as_deref() != Some("YES") {
+                    return Err(DicomError::InvalidAttribute {
+                        path: path.clone(),
+                        attribute: "BurnedInAnnotation",
+                        detail: "BurnedInReport output requires BurnedInAnnotation = YES"
+                            .to_string(),
+                    });
+                }
+                if read_trimmed_str(&obj, tags::QUALITY_CONTROL_IMAGE).as_deref() != Some("YES") {
+                    return Err(DicomError::InvalidAttribute {
+                        path: path.clone(),
+                        attribute: "QualityControlImage",
+                        detail: "BurnedInReport output requires QualityControlImage = YES"
+                            .to_string(),
+                    });
+                }
+                let rs: Option<f64> =
+                    read_trimmed_str(&obj, tags::RESCALE_SLOPE).and_then(|s| s.parse().ok());
+                let ri: Option<f64> =
+                    read_trimmed_str(&obj, tags::RESCALE_INTERCEPT).and_then(|s| s.parse().ok());
+                if rs.map(|v| (v - 1.0).abs() > 1e-6).unwrap_or(true)
+                    || ri.map(|v| v.abs() > 1e-6).unwrap_or(true)
+                {
+                    return Err(DicomError::InvalidAttribute {
+                        path: path.clone(),
+                        attribute: "RescaleSlope",
+                        detail: format!(
+                            "BurnedInReport output requires identity scaling (1/0), got slope={rs:?} intercept={ri:?}"
+                        ),
+                    });
+                }
+                if obj.element(tags::REAL_WORLD_VALUE_MAPPING_SEQUENCE).is_ok() {
+                    return Err(DicomError::InvalidAttribute {
+                        path: path.clone(),
+                        attribute: "RealWorldValueMappingSequence",
+                        detail:
+                            "BurnedInReport output must not include RealWorldValueMappingSequence"
+                                .to_string(),
+                    });
+                }
+            }
         }
     }
     if matches!(
@@ -2757,22 +2978,181 @@ pub fn validate_derived_classic_mr_files_for_mode(
     Ok(())
 }
 
+fn first_seq_item(object: &InMemDicomObject, tag: Tag) -> Option<&InMemDicomObject> {
+    object.element(tag).ok()?.items()?.first()
+}
+
+fn format_ds_array(values: &[f64]) -> String {
+    values
+        .iter()
+        .map(|v| format_ds(*v))
+        .collect::<Vec<_>>()
+        .join("\\")
+}
+
+fn read_finite_f64(object: &InMemDicomObject, tag: Tag) -> Option<f64> {
+    let elem = object.element(tag).ok()?;
+    let val = elem
+        .to_float64()
+        .ok()
+        .or_else(|| read_trimmed_str(object, tag).and_then(|s| s.parse::<f64>().ok()))?;
+    val.is_finite().then_some(val)
+}
+
+fn read_usize_attr(object: &InMemDicomObject, tag: Tag) -> Option<usize> {
+    let elem = object.element(tag).ok()?;
+    elem.to_int::<u32>()
+        .ok()
+        .and_then(|v| usize::try_from(v).ok())
+        .or_else(|| read_trimmed_str(object, tag).and_then(|s| s.parse::<usize>().ok()))
+}
+
+fn read_clean_ds_or_format(object: &InMemDicomObject, tag: Tag, fallback: &[f64]) -> String {
+    if let Some(raw) = read_trimmed_str(object, tag) {
+        let parts: Vec<&str> = raw.split('\\').map(str::trim).collect();
+        if parts.len() == fallback.len() && parts.iter().all(|p| !p.is_empty() && p.len() <= 16) {
+            return parts.join("\\");
+        }
+    }
+    format_ds_array(fallback)
+}
+
+/// Validate a Classic MR slice stack or (when `allow_enhanced_mr` is `true`) a single-stack 3D
+/// Enhanced MR reference before invoking downstream converters or inference CLIs.
+///
+/// Rejects mixed SOP classes, multi-stack, multi-dynamic, mixed-echo-time, mixed-frame-type,
+/// incomplete concatenation, duplicate-position, and uneven-spacing stacks fail-closed, returning
+/// the validated slice/frame count on success.
+///
+/// # Errors
+/// Returns [`DicomError`] if any file or frame fails integrity or geometry checks.
+pub fn validate_reference_stack(paths: &[PathBuf], allow_enhanced_mr: bool) -> Result<usize> {
+    if paths.is_empty() {
+        return Err(DicomError::InvalidGeometry {
+            reason: "reference slice list is empty".to_string(),
+        });
+    }
+    let slices = load_and_validate_stack_with_options(paths, allow_enhanced_mr)?;
+    Ok(slices.len())
+}
+
+struct StackGeometryTracker {
+    expected_dims: Option<(usize, usize)>,
+    min_row_dir: Option<[f64; 3]>,
+    max_row_dir: Option<[f64; 3]>,
+    min_col_dir: Option<[f64; 3]>,
+    max_col_dir: Option<[f64; 3]>,
+    min_row_sp: Option<f64>,
+    max_row_sp: Option<f64>,
+    min_col_sp: Option<f64>,
+    max_col_sp: Option<f64>,
+}
+
+impl StackGeometryTracker {
+    fn new() -> Self {
+        Self {
+            expected_dims: None,
+            min_row_dir: None,
+            max_row_dir: None,
+            min_col_dir: None,
+            max_col_dir: None,
+            min_row_sp: None,
+            max_row_sp: None,
+            min_col_sp: None,
+            max_col_sp: None,
+        }
+    }
+
+    fn record(
+        &mut self,
+        path: &Path,
+        rows: usize,
+        columns: usize,
+        row_dir: [f64; 3],
+        col_dir: [f64; 3],
+        spacing: [f64; 2],
+    ) -> Result<()> {
+        match self.expected_dims {
+            Some(prev) if prev != (rows, columns) => {
+                return Err(DicomError::InvalidGeometry {
+                    reason: format!(
+                        "slice '{}' dimensions ({rows}x{columns}) differ from series ({}x{})",
+                        path.display(),
+                        prev.0,
+                        prev.1
+                    ),
+                });
+            }
+            None => self.expected_dims = Some((rows, columns)),
+            _ => {}
+        }
+        let mut lo_r = self.min_row_dir.unwrap_or(row_dir);
+        let mut hi_r = self.max_row_dir.unwrap_or(row_dir);
+        let mut lo_c = self.min_col_dir.unwrap_or(col_dir);
+        let mut hi_c = self.max_col_dir.unwrap_or(col_dir);
+        for axis in 0..3 {
+            lo_r[axis] = lo_r[axis].min(row_dir[axis]);
+            hi_r[axis] = hi_r[axis].max(row_dir[axis]);
+            lo_c[axis] = lo_c[axis].min(col_dir[axis]);
+            hi_c[axis] = hi_c[axis].max(col_dir[axis]);
+        }
+        self.min_row_dir = Some(lo_r);
+        self.max_row_dir = Some(hi_r);
+        self.min_col_dir = Some(lo_c);
+        self.max_col_dir = Some(hi_c);
+        let lo_rs = self.min_row_sp.map_or(spacing[0], |v| v.min(spacing[0]));
+        let hi_rs = self.max_row_sp.map_or(spacing[0], |v| v.max(spacing[0]));
+        let lo_cs = self.min_col_sp.map_or(spacing[1], |v| v.min(spacing[1]));
+        let hi_cs = self.max_col_sp.map_or(spacing[1], |v| v.max(spacing[1]));
+        self.min_row_sp = Some(lo_rs);
+        self.max_row_sp = Some(hi_rs);
+        self.min_col_sp = Some(lo_cs);
+        self.max_col_sp = Some(hi_cs);
+        let ori_spread = (0..3)
+            .map(|i| (hi_r[i] - lo_r[i]).max(hi_c[i] - lo_c[i]))
+            .fold(0.0_f64, f64::max);
+        if ori_spread > ORIENTATION_TOLERANCE
+            || (hi_rs - lo_rs) > PIXEL_SPACING_TOLERANCE_MM
+            || (hi_cs - lo_cs) > PIXEL_SPACING_TOLERANCE_MM
+        {
+            return Err(DicomError::InvalidGeometry {
+                reason: format!(
+                    "slice '{}' plane geometry differs from series",
+                    path.display()
+                ),
+            });
+        }
+        Ok(())
+    }
+}
+
 fn load_and_validate_stack(paths: &[PathBuf]) -> Result<Vec<ValidatedSourceSlice>> {
+    load_and_validate_stack_with_options(paths, false)
+}
+
+fn load_and_validate_stack_with_options(
+    paths: &[PathBuf],
+    allow_enhanced_mr: bool,
+) -> Result<Vec<ValidatedSourceSlice>> {
     let mut loaded = Vec::with_capacity(paths.len());
     let mut seen_sops: BTreeSet<String> = BTreeSet::new();
-    let mut expected_dims: Option<(usize, usize)> = None;
-    let mut min_row_dir: Option<[f64; 3]> = None;
-    let mut max_row_dir: Option<[f64; 3]> = None;
-    let mut min_col_dir: Option<[f64; 3]> = None;
-    let mut max_col_dir: Option<[f64; 3]> = None;
-    let mut min_row_sp: Option<f64> = None;
-    let mut max_row_sp: Option<f64> = None;
-    let mut min_col_sp: Option<f64> = None;
-    let mut max_col_sp: Option<f64> = None;
+    let mut geom = StackGeometryTracker::new();
+    let mut expected_sop_class: Option<String> = None;
     let mut expected_series: Option<String> = None;
     let mut expected_study: Option<String> = None;
     let mut expected_for: Option<String> = None;
     let mut expected_patient: Option<PatientIdentity> = None;
+    let mut expected_stack_id: Option<Option<String>> = None;
+    let mut expected_temporal_pos: Option<Option<String>> = None;
+    let mut expected_effective_te: Option<Option<f64>> = None;
+    let mut expected_echo_number: Option<Option<String>> = None;
+    let mut expected_frame_type: Option<Option<String>> = None;
+    let mut expected_concat_uid: Option<String> = None;
+    let mut expected_concat_source_sop: Option<Option<String>> = None;
+    let mut expected_concat_total: Option<usize> = None;
+    // Map InConcatenationNumber -> (ConcatenationFrameOffsetNumber, NumberOfFrames)
+    let mut seen_concat_parts: BTreeMap<usize, (usize, usize)> = BTreeMap::new();
+    let mut saw_non_concat_enhanced = false;
 
     for (input_index, path) in paths.iter().enumerate() {
         let raw_meta = read_raw_part10_meta(path)?.ok_or_else(|| DicomError::InvalidAttribute {
@@ -2792,11 +3172,26 @@ fn load_and_validate_stack(paths: &[PathBuf]) -> Result<Vec<ValidatedSourceSlice
                 detail: "missing or empty".to_string(),
             }
         })?;
-        if sop_class != CLASSIC_MR_IMAGE_STORAGE {
+        let is_enhanced = if sop_class == CLASSIC_MR_IMAGE_STORAGE {
+            false
+        } else if allow_enhanced_mr && sop_class == ENHANCED_MR_IMAGE_STORAGE {
+            true
+        } else {
             return Err(DicomError::UnsupportedSopClass {
                 path: path.clone(),
                 sop_class,
             });
+        };
+        match &expected_sop_class {
+            Some(prev) if prev != &sop_class => {
+                return Err(DicomError::InvalidGeometry {
+                    reason: format!(
+                        "cannot mix SOP Class UIDs within reference stack: {prev} vs {sop_class}"
+                    ),
+                });
+            }
+            None => expected_sop_class = Some(sop_class.clone()),
+            _ => {}
         }
         let meta_ts = raw_meta.transfer_syntax().trim_end_matches(['\0', ' ']);
         if let Err(detail) = validate_mr_pixel_data(path, inner, &sop_class, Some(meta_ts)) {
@@ -2930,112 +3325,513 @@ fn load_and_validate_stack(paths: &[PathBuf]) -> Result<Vec<ValidatedSourceSlice
                 attribute: "Columns",
                 detail: "missing or zero".to_string(),
             })?;
-        let iop =
-            read_fixed_floats::<6>(inner, tags::IMAGE_ORIENTATION_PATIENT).ok_or_else(|| {
-                DicomError::InvalidAttribute {
+
+        if !is_enhanced {
+            let iop = read_fixed_floats::<6>(inner, tags::IMAGE_ORIENTATION_PATIENT).ok_or_else(
+                || DicomError::InvalidAttribute {
                     path: path.clone(),
                     attribute: "ImageOrientationPatient",
                     detail: "missing or invalid".to_string(),
-                }
-            })?;
-        let row_dir = [iop[0], iop[1], iop[2]];
-        let col_dir = [iop[3], iop[4], iop[5]];
-        if (norm(row_dir) - 1.0).abs() > ORIENTATION_TOLERANCE
-            || (norm(col_dir) - 1.0).abs() > ORIENTATION_TOLERANCE
-            || dot(row_dir, col_dir).abs() > ORIENTATION_TOLERANCE
-        {
-            return Err(DicomError::InvalidGeometry {
-                reason: format!(
-                    "non-orthonormal ImageOrientationPatient in '{}'",
-                    path.display()
-                ),
-            });
-        }
-
-        let spacing = read_fixed_floats::<2>(inner, tags::PIXEL_SPACING)
-            .filter(|s| s[0] > 0.0 && s[1] > 0.0)
-            .ok_or_else(|| DicomError::InvalidAttribute {
-                path: path.clone(),
-                attribute: "PixelSpacing",
-                detail: "missing or non-positive".to_string(),
-            })?;
-        let pos = read_fixed_floats::<3>(inner, tags::IMAGE_POSITION_PATIENT).ok_or_else(|| {
-            DicomError::InvalidAttribute {
-                path: path.clone(),
-                attribute: "ImagePositionPatient",
-                detail: "missing or invalid".to_string(),
-            }
-        })?;
-
-        let plane = PlaneGeometry {
-            rows,
-            columns,
-            row_direction: row_dir,
-            column_direction: col_dir,
-            row_spacing_mm: spacing[0],
-            column_spacing_mm: spacing[1],
-        };
-        match expected_dims {
-            Some(prev) if prev != (rows, columns) => {
+                },
+            )?;
+            let row_dir = [iop[0], iop[1], iop[2]];
+            let col_dir = [iop[3], iop[4], iop[5]];
+            if (norm(row_dir) - 1.0).abs() > ORIENTATION_TOLERANCE
+                || (norm(col_dir) - 1.0).abs() > ORIENTATION_TOLERANCE
+                || dot(row_dir, col_dir).abs() > ORIENTATION_TOLERANCE
+            {
                 return Err(DicomError::InvalidGeometry {
                     reason: format!(
-                        "slice '{}' dimensions ({rows}x{columns}) differ from series ({}x{})",
-                        path.display(),
-                        prev.0,
-                        prev.1
+                        "non-orthonormal ImageOrientationPatient in '{}'",
+                        path.display()
                     ),
                 });
             }
-            None => expected_dims = Some((rows, columns)),
-            _ => {}
+
+            let spacing = read_fixed_floats::<2>(inner, tags::PIXEL_SPACING)
+                .filter(|s| s[0] > 0.0 && s[1] > 0.0)
+                .ok_or_else(|| DicomError::InvalidAttribute {
+                    path: path.clone(),
+                    attribute: "PixelSpacing",
+                    detail: "missing or non-positive".to_string(),
+                })?;
+            let pos =
+                read_fixed_floats::<3>(inner, tags::IMAGE_POSITION_PATIENT).ok_or_else(|| {
+                    DicomError::InvalidAttribute {
+                        path: path.clone(),
+                        attribute: "ImagePositionPatient",
+                        detail: "missing or invalid".to_string(),
+                    }
+                })?;
+
+            let plane = PlaneGeometry {
+                rows,
+                columns,
+                row_direction: row_dir,
+                column_direction: col_dir,
+                row_spacing_mm: spacing[0],
+                column_spacing_mm: spacing[1],
+            };
+            geom.record(path, rows, columns, row_dir, col_dir, spacing)?;
+
+            let mut template = obj.into_inner();
+            template.remove_element(tags::PIXEL_DATA);
+            loaded.push(ValidatedSourceSlice {
+                input_index,
+                object: template,
+                source_sop_class_uid: sop_class,
+                sop_instance_uid: sop_uid,
+                referenced_frame_number: None,
+                plane,
+                position_lps: pos,
+                projection: 0.0,
+            });
+            continue;
         }
-        let mut lo_r = min_row_dir.unwrap_or(row_dir);
-        let mut hi_r = max_row_dir.unwrap_or(row_dir);
-        let mut lo_c = min_col_dir.unwrap_or(col_dir);
-        let mut hi_c = max_col_dir.unwrap_or(col_dir);
-        for axis in 0..3 {
-            lo_r[axis] = lo_r[axis].min(row_dir[axis]);
-            hi_r[axis] = hi_r[axis].max(row_dir[axis]);
-            lo_c[axis] = lo_c[axis].min(col_dir[axis]);
-            hi_c[axis] = hi_c[axis].max(col_dir[axis]);
+
+        // Enhanced MR Image Storage: unpack validated single-stack 3D frames into clean Classic MR
+        // per-frame templates carrying exact per-frame geometry and 1-based ReferencedFrameNumber.
+        let has_concat_attrs = inner.element(tags::CONCATENATION_UID).is_ok()
+            || inner.element(tags::IN_CONCATENATION_NUMBER).is_ok()
+            || inner.element(tags::IN_CONCATENATION_TOTAL_NUMBER).is_ok()
+            || inner
+                .element(tags::SOP_INSTANCE_UID_OF_CONCATENATION_SOURCE)
+                .is_ok()
+            || inner
+                .element(tags::CONCATENATION_FRAME_OFFSET_NUMBER)
+                .is_ok();
+        let num_frames = read_trimmed_str(inner, tags::NUMBER_OF_FRAMES)
+            .and_then(|s| s.parse::<usize>().ok())
+            .filter(|&n| n > 0)
+            .ok_or_else(|| DicomError::InvalidAttribute {
+                path: path.clone(),
+                attribute: "NumberOfFrames",
+                detail: "missing or non-positive".to_string(),
+            })?;
+
+        if has_concat_attrs {
+            if saw_non_concat_enhanced {
+                return Err(DicomError::InvalidGeometry {
+                    reason: format!(
+                        "Enhanced MR '{}' mixes concatenated and non-concatenated instances in one reference stack",
+                        path.display()
+                    ),
+                });
+            }
+            let concat_uid = read_trimmed_str(inner, tags::CONCATENATION_UID).ok_or_else(|| {
+                DicomError::InvalidAttribute {
+                    path: path.clone(),
+                    attribute: "ConcatenationUID",
+                    detail: "concatenated Enhanced MR instance is missing ConcatenationUID"
+                        .to_string(),
+                }
+            })?;
+            let concat_total = read_usize_attr(inner, tags::IN_CONCATENATION_TOTAL_NUMBER)
+                .filter(|&n| n >= 1)
+                .ok_or_else(|| DicomError::InvalidAttribute {
+                    path: path.clone(),
+                    attribute: "InConcatenationTotalNumber",
+                    detail: "concatenated Enhanced MR instance is missing positive InConcatenationTotalNumber"
+                        .to_string(),
+                })?;
+            let concat_num = read_usize_attr(inner, tags::IN_CONCATENATION_NUMBER)
+                .filter(|&n| n >= 1 && n <= concat_total)
+                .ok_or_else(|| DicomError::InvalidAttribute {
+                    path: path.clone(),
+                    attribute: "InConcatenationNumber",
+                    detail: format!(
+                        "concatenated Enhanced MR instance InConcatenationNumber must be in 1..={concat_total}"
+                    ),
+                })?;
+            let frame_offset = read_usize_attr(inner, tags::CONCATENATION_FRAME_OFFSET_NUMBER)
+                .ok_or_else(|| DicomError::InvalidAttribute {
+                    path: path.clone(),
+                    attribute: "ConcatenationFrameOffsetNumber",
+                    detail: "concatenated Enhanced MR instance is missing ConcatenationFrameOffsetNumber"
+                        .to_string(),
+                })?;
+            let concat_source_sop =
+                read_trimmed_str(inner, tags::SOP_INSTANCE_UID_OF_CONCATENATION_SOURCE);
+            match &expected_concat_uid {
+                Some(prev) if prev != &concat_uid => {
+                    return Err(DicomError::InvalidGeometry {
+                        reason: format!(
+                            "Enhanced MR '{}' has conflicting ConcatenationUID '{concat_uid}' (expected '{prev}')",
+                            path.display()
+                        ),
+                    });
+                }
+                None => expected_concat_uid = Some(concat_uid),
+                _ => {}
+            }
+            match &expected_concat_source_sop {
+                Some(prev) if prev != &concat_source_sop => {
+                    return Err(DicomError::InvalidGeometry {
+                        reason: format!(
+                            "Enhanced MR '{}' has conflicting SOPInstanceUIDOfConcatenationSource ({prev:?} vs {concat_source_sop:?})",
+                            path.display()
+                        ),
+                    });
+                }
+                None => expected_concat_source_sop = Some(concat_source_sop),
+                _ => {}
+            }
+            match expected_concat_total {
+                Some(prev) if prev != concat_total => {
+                    return Err(DicomError::InvalidGeometry {
+                        reason: format!(
+                            "Enhanced MR '{}' has conflicting InConcatenationTotalNumber {concat_total} (expected {prev})",
+                            path.display()
+                        ),
+                    });
+                }
+                None => expected_concat_total = Some(concat_total),
+                _ => {}
+            }
+            if seen_concat_parts
+                .insert(concat_num, (frame_offset, num_frames))
+                .is_some()
+            {
+                return Err(DicomError::InvalidGeometry {
+                    reason: format!(
+                        "duplicate Enhanced MR concatenation part {concat_num} in reference stack"
+                    ),
+                });
+            }
+        } else {
+            if expected_concat_uid.is_some() {
+                return Err(DicomError::InvalidGeometry {
+                    reason: format!(
+                        "Enhanced MR '{}' mixes concatenated and non-concatenated instances in one reference stack",
+                        path.display()
+                    ),
+                });
+            }
+            saw_non_concat_enhanced = true;
         }
-        min_row_dir = Some(lo_r);
-        max_row_dir = Some(hi_r);
-        min_col_dir = Some(lo_c);
-        max_col_dir = Some(hi_c);
-        let lo_rs = min_row_sp.map_or(spacing[0], |v| v.min(spacing[0]));
-        let hi_rs = max_row_sp.map_or(spacing[0], |v| v.max(spacing[0]));
-        let lo_cs = min_col_sp.map_or(spacing[1], |v| v.min(spacing[1]));
-        let hi_cs = max_col_sp.map_or(spacing[1], |v| v.max(spacing[1]));
-        min_row_sp = Some(lo_rs);
-        max_row_sp = Some(hi_rs);
-        min_col_sp = Some(lo_cs);
-        max_col_sp = Some(hi_cs);
-        let ori_spread = (0..3)
-            .map(|i| (hi_r[i] - lo_r[i]).max(hi_c[i] - lo_c[i]))
-            .fold(0.0_f64, f64::max);
-        if ori_spread > ORIENTATION_TOLERANCE
-            || (hi_rs - lo_rs) > PIXEL_SPACING_TOLERANCE_MM
-            || (hi_cs - lo_cs) > PIXEL_SPACING_TOLERANCE_MM
-        {
-            return Err(DicomError::InvalidGeometry {
-                reason: format!(
-                    "slice '{}' plane geometry differs from series",
-                    path.display()
+        let shared_items = inner
+            .element(tags::SHARED_FUNCTIONAL_GROUPS_SEQUENCE)
+            .ok()
+            .and_then(|el| el.items())
+            .filter(|items| items.len() == 1)
+            .ok_or_else(|| DicomError::InvalidAttribute {
+                path: path.clone(),
+                attribute: "SharedFunctionalGroupsSequence",
+                detail: "missing or does not contain exactly one item".to_string(),
+            })?;
+        let shared_fg = &shared_items[0];
+        let per_frame_fgs = inner
+            .element(tags::PER_FRAME_FUNCTIONAL_GROUPS_SEQUENCE)
+            .ok()
+            .and_then(|el| el.items())
+            .filter(|items| items.len() == num_frames)
+            .ok_or_else(|| DicomError::InvalidAttribute {
+                path: path.clone(),
+                attribute: "PerFrameFunctionalGroupsSequence",
+                detail: format!(
+                    "missing or item count does not equal NumberOfFrames ({num_frames})"
                 ),
+            })?;
+
+        struct EnhancedFrameMeta {
+            frame_number: usize,
+            plane: PlaneGeometry,
+            position_lps: [f64; 3],
+            iop_ds: String,
+            ipp_ds: String,
+            pixel_spacing_ds: String,
+            slice_thickness_ds: Option<String>,
+            spacing_between_slices_ds: Option<String>,
+            repetition_time_ds: Option<String>,
+            flip_angle_ds: Option<String>,
+            echo_train_length_is: Option<String>,
+        }
+
+        let mut frame_metas: Vec<EnhancedFrameMeta> = Vec::with_capacity(num_frames);
+        for (frame_idx, per_frame) in per_frame_fgs.iter().enumerate() {
+            let fg = |seq_tag: Tag| {
+                first_seq_item(per_frame, seq_tag).or_else(|| first_seq_item(shared_fg, seq_tag))
+            };
+
+            let frame_content = fg(tags::FRAME_CONTENT_SEQUENCE);
+            let stack_id = frame_content.and_then(|fc| read_trimmed_str(fc, tags::STACK_ID));
+            match &expected_stack_id {
+                Some(prev) if prev != &stack_id => {
+                    return Err(DicomError::InvalidGeometry {
+                        reason: format!(
+                            "Enhanced MR '{}' contains multiple StackID values ({prev:?} vs {stack_id:?}); multi-stack Enhanced MR is not supported",
+                            path.display()
+                        ),
+                    });
+                }
+                None => expected_stack_id = Some(stack_id),
+                _ => {}
+            }
+            let temporal_pos =
+                frame_content.and_then(|fc| read_trimmed_str(fc, tags::TEMPORAL_POSITION_INDEX));
+            match &expected_temporal_pos {
+                Some(prev) if prev != &temporal_pos => {
+                    return Err(DicomError::InvalidGeometry {
+                        reason: format!(
+                            "Enhanced MR '{}' contains multiple TemporalPositionIndex values ({prev:?} vs {temporal_pos:?}); multi-dynamic Enhanced MR is not supported",
+                            path.display()
+                        ),
+                    });
+                }
+                None => expected_temporal_pos = Some(temporal_pos),
+                _ => {}
+            }
+
+            let mr_echo = fg(tags::MR_ECHO_SEQUENCE);
+            let effective_te =
+                mr_echo.and_then(|me| read_finite_f64(me, tags::EFFECTIVE_ECHO_TIME));
+            match expected_effective_te {
+                Some(Some(prev)) => match effective_te {
+                    Some(curr) if (curr - prev).abs() <= 1e-3 => {}
+                    other => {
+                        return Err(DicomError::InvalidGeometry {
+                            reason: format!(
+                                "Enhanced MR '{}' contains multiple EffectiveEchoTime values ({prev} ms vs {other:?} ms); multi-echo Enhanced MR is not supported",
+                                path.display()
+                            ),
+                        });
+                    }
+                },
+                Some(None) if effective_te.is_some() => {
+                    return Err(DicomError::InvalidGeometry {
+                        reason: format!(
+                            "Enhanced MR '{}' inconsistently specifies EffectiveEchoTime across frames ({effective_te:?} ms)",
+                            path.display()
+                        ),
+                    });
+                }
+                None => expected_effective_te = Some(effective_te),
+                _ => {}
+            }
+            let echo_num = mr_echo
+                .and_then(|me| read_trimmed_str(me, tags::ECHO_NUMBERS))
+                .or_else(|| frame_content.and_then(|fc| read_trimmed_str(fc, tags::ECHO_NUMBERS)));
+            match &expected_echo_number {
+                Some(prev) if prev != &echo_num => {
+                    return Err(DicomError::InvalidGeometry {
+                        reason: format!(
+                            "Enhanced MR '{}' contains multiple EchoNumbers ({prev:?} vs {echo_num:?}); multi-echo Enhanced MR is not supported",
+                            path.display()
+                        ),
+                    });
+                }
+                None => expected_echo_number = Some(echo_num),
+                _ => {}
+            }
+            let frame_type = fg(tags::MR_IMAGE_FRAME_TYPE_SEQUENCE)
+                .and_then(|ft| read_trimmed_str(ft, tags::FRAME_TYPE));
+            match &expected_frame_type {
+                Some(prev) if prev != &frame_type => {
+                    return Err(DicomError::InvalidGeometry {
+                        reason: format!(
+                            "Enhanced MR '{}' contains mixed MRImageFrameTypeSequence FrameType values ({prev:?} vs {frame_type:?})",
+                            path.display()
+                        ),
+                    });
+                }
+                None => expected_frame_type = Some(frame_type),
+                _ => {}
+            }
+
+            let plane_ori = fg(tags::PLANE_ORIENTATION_SEQUENCE).ok_or_else(|| {
+                DicomError::InvalidAttribute {
+                    path: path.clone(),
+                    attribute: "PlaneOrientationSequence",
+                    detail: format!("missing for Enhanced MR frame {}", frame_idx + 1),
+                }
+            })?;
+            let iop = read_fixed_floats::<6>(plane_ori, tags::IMAGE_ORIENTATION_PATIENT)
+                .ok_or_else(|| DicomError::InvalidAttribute {
+                    path: path.clone(),
+                    attribute: "ImageOrientationPatient",
+                    detail: format!("missing or invalid in Enhanced MR frame {}", frame_idx + 1),
+                })?;
+            let row_dir = [iop[0], iop[1], iop[2]];
+            let col_dir = [iop[3], iop[4], iop[5]];
+            if (norm(row_dir) - 1.0).abs() > ORIENTATION_TOLERANCE
+                || (norm(col_dir) - 1.0).abs() > ORIENTATION_TOLERANCE
+                || dot(row_dir, col_dir).abs() > ORIENTATION_TOLERANCE
+            {
+                return Err(DicomError::InvalidGeometry {
+                    reason: format!(
+                        "non-orthonormal ImageOrientationPatient in Enhanced MR '{}' frame {}",
+                        path.display(),
+                        frame_idx + 1
+                    ),
+                });
+            }
+
+            let plane_pos =
+                fg(tags::PLANE_POSITION_SEQUENCE).ok_or_else(|| DicomError::InvalidAttribute {
+                    path: path.clone(),
+                    attribute: "PlanePositionSequence",
+                    detail: format!("missing for Enhanced MR frame {}", frame_idx + 1),
+                })?;
+            let pos = read_fixed_floats::<3>(plane_pos, tags::IMAGE_POSITION_PATIENT).ok_or_else(
+                || DicomError::InvalidAttribute {
+                    path: path.clone(),
+                    attribute: "ImagePositionPatient",
+                    detail: format!("missing or invalid in Enhanced MR frame {}", frame_idx + 1),
+                },
+            )?;
+
+            let pixel_measures =
+                fg(tags::PIXEL_MEASURES_SEQUENCE).ok_or_else(|| DicomError::InvalidAttribute {
+                    path: path.clone(),
+                    attribute: "PixelMeasuresSequence",
+                    detail: format!("missing for Enhanced MR frame {}", frame_idx + 1),
+                })?;
+            let spacing = read_fixed_floats::<2>(pixel_measures, tags::PIXEL_SPACING)
+                .filter(|s| s[0] > 0.0 && s[1] > 0.0)
+                .ok_or_else(|| DicomError::InvalidAttribute {
+                    path: path.clone(),
+                    attribute: "PixelSpacing",
+                    detail: format!(
+                        "missing or non-positive in Enhanced MR frame {}",
+                        frame_idx + 1
+                    ),
+                })?;
+
+            geom.record(path, rows, columns, row_dir, col_dir, spacing)?;
+
+            let mr_timing = fg(tags::MR_TIMING_AND_RELATED_PARAMETERS_SEQUENCE);
+            frame_metas.push(EnhancedFrameMeta {
+                frame_number: frame_idx + 1,
+                plane: PlaneGeometry {
+                    rows,
+                    columns,
+                    row_direction: row_dir,
+                    column_direction: col_dir,
+                    row_spacing_mm: spacing[0],
+                    column_spacing_mm: spacing[1],
+                },
+                position_lps: pos,
+                iop_ds: read_clean_ds_or_format(plane_ori, tags::IMAGE_ORIENTATION_PATIENT, &iop),
+                ipp_ds: read_clean_ds_or_format(plane_pos, tags::IMAGE_POSITION_PATIENT, &pos),
+                pixel_spacing_ds: read_clean_ds_or_format(
+                    pixel_measures,
+                    tags::PIXEL_SPACING,
+                    &spacing,
+                ),
+                slice_thickness_ds: read_finite_f64(pixel_measures, tags::SLICE_THICKNESS)
+                    .map(|v| read_clean_ds_or_format(pixel_measures, tags::SLICE_THICKNESS, &[v])),
+                spacing_between_slices_ds: read_finite_f64(
+                    pixel_measures,
+                    tags::SPACING_BETWEEN_SLICES,
+                )
+                .map(|v| {
+                    read_clean_ds_or_format(pixel_measures, tags::SPACING_BETWEEN_SLICES, &[v])
+                }),
+                repetition_time_ds: mr_timing
+                    .and_then(|t| read_finite_f64(t, tags::REPETITION_TIME))
+                    .map(format_ds),
+                flip_angle_ds: mr_timing
+                    .and_then(|t| read_finite_f64(t, tags::FLIP_ANGLE))
+                    .map(format_ds),
+                echo_train_length_is: mr_timing
+                    .and_then(|t| read_usize_attr(t, tags::ECHO_TRAIN_LENGTH))
+                    .map(|v| v.to_string()),
             });
         }
 
-        let mut template = obj.into_inner();
-        template.remove_element(tags::PIXEL_DATA);
-        loaded.push(ValidatedSourceSlice {
-            input_index,
-            object: template,
-            sop_instance_uid: sop_uid,
-            plane,
-            position_lps: pos,
-            projection: 0.0,
-        });
+        // Strip pixel data and multi-frame functional group sequences once before cloning per-frame
+        // Classic MR templates so memory stays O(N) rather than O(N^2).
+        let mut base_template = obj.into_inner();
+        base_template.remove_element(tags::PIXEL_DATA);
+        strip_stale_source_tags(&mut base_template);
+
+        for fm in frame_metas {
+            let mut template = base_template.clone();
+            put_str(
+                &mut template,
+                tags::IMAGE_ORIENTATION_PATIENT,
+                VR::DS,
+                fm.iop_ds,
+            );
+            put_str(
+                &mut template,
+                tags::IMAGE_POSITION_PATIENT,
+                VR::DS,
+                fm.ipp_ds,
+            );
+            put_str(
+                &mut template,
+                tags::PIXEL_SPACING,
+                VR::DS,
+                fm.pixel_spacing_ds,
+            );
+            if let Some(st) = fm.slice_thickness_ds {
+                put_str(&mut template, tags::SLICE_THICKNESS, VR::DS, st);
+            }
+            if let Some(sbs) = fm.spacing_between_slices_ds {
+                put_str(&mut template, tags::SPACING_BETWEEN_SLICES, VR::DS, sbs);
+            }
+            if template.element(tags::REPETITION_TIME).is_err() {
+                if let Some(tr) = fm.repetition_time_ds {
+                    put_str(&mut template, tags::REPETITION_TIME, VR::DS, tr);
+                }
+            }
+            if template.element(tags::FLIP_ANGLE).is_err() {
+                if let Some(fa) = fm.flip_angle_ds {
+                    put_str(&mut template, tags::FLIP_ANGLE, VR::DS, fa);
+                }
+            }
+            if template.element(tags::ECHO_TRAIN_LENGTH).is_err() {
+                if let Some(etl) = fm.echo_train_length_is {
+                    put_str(&mut template, tags::ECHO_TRAIN_LENGTH, VR::IS, etl);
+                }
+            }
+            loaded.push(ValidatedSourceSlice {
+                input_index,
+                object: template,
+                source_sop_class_uid: sop_class.clone(),
+                sop_instance_uid: sop_uid.clone(),
+                referenced_frame_number: Some(fm.frame_number),
+                plane: fm.plane,
+                position_lps: fm.position_lps,
+                projection: 0.0,
+            });
+        }
+    }
+
+    if let Some(total_parts) = expected_concat_total {
+        if seen_concat_parts.len() != total_parts {
+            return Err(DicomError::InvalidGeometry {
+                reason: format!(
+                    "incomplete Enhanced MR concatenation: received {} of {total_parts} part(s) ({:?})",
+                    seen_concat_parts.len(),
+                    seen_concat_parts.keys().collect::<Vec<_>>()
+                ),
+            });
+        }
+        let mut expected_offset = 0usize;
+        for part_num in 1..=total_parts {
+            let Some(&(offset, count)) = seen_concat_parts.get(&part_num) else {
+                return Err(DicomError::InvalidGeometry {
+                    reason: format!(
+                        "incomplete Enhanced MR concatenation: missing part {part_num} of {total_parts}"
+                    ),
+                });
+            };
+            if offset != expected_offset {
+                return Err(DicomError::InvalidGeometry {
+                    reason: format!(
+                        "invalid Enhanced MR concatenation frame offset for part {part_num}: got {offset}, expected {expected_offset} (missing or overlapping logical frames)"
+                    ),
+                });
+            }
+            expected_offset =
+                expected_offset
+                    .checked_add(count)
+                    .ok_or_else(|| DicomError::InvalidGeometry {
+                        reason: "Enhanced MR concatenation total frame count overflow".to_string(),
+                    })?;
+        }
     }
 
     if loaded.is_empty() {
@@ -3047,9 +3843,12 @@ fn load_and_validate_stack(paths: &[PathBuf]) -> Result<Vec<ValidatedSourceSlice
     // Compute one deterministic, input-order-independent normalized stack normal from the
     // bounding-box midpoints of the validated row and column directions so sorting and slice
     // spacing validation never distort origins by projecting onto per-slice differing normals.
-    let (Some(lo_r), Some(hi_r), Some(lo_c), Some(hi_c)) =
-        (min_row_dir, max_row_dir, min_col_dir, max_col_dir)
-    else {
+    let (Some(lo_r), Some(hi_r), Some(lo_c), Some(hi_c)) = (
+        geom.min_row_dir,
+        geom.max_row_dir,
+        geom.min_col_dir,
+        geom.max_col_dir,
+    ) else {
         return Err(DicomError::InvalidGeometry {
             reason: "no valid slice orientation".to_string(),
         });
@@ -6086,5 +6885,630 @@ mod tests {
         )
         .unwrap_err();
         assert!(err.to_string().contains("ImageComments"), "got {err}");
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn write_synthetic_enhanced_mr_file(
+        path: &Path,
+        study_uid: &str,
+        series_uid: &str,
+        for_uid: &str,
+        sop_uid: &str,
+        frame_z: &[f64],
+        stack_ids: Option<&[&str]>,
+        temporal_positions: Option<&[u32]>,
+    ) {
+        let num_frames = frame_z.len();
+        let rows = 2_u16;
+        let cols = 2_u16;
+        let mut obj = InMemDicomObject::new_empty();
+        put_str(
+            &mut obj,
+            tags::SOP_CLASS_UID,
+            VR::UI,
+            ENHANCED_MR_IMAGE_STORAGE,
+        );
+        put_str(&mut obj, tags::SOP_INSTANCE_UID, VR::UI, sop_uid);
+        put_str(&mut obj, tags::STUDY_INSTANCE_UID, VR::UI, study_uid);
+        put_str(&mut obj, tags::SERIES_INSTANCE_UID, VR::UI, series_uid);
+        put_str(&mut obj, tags::FRAME_OF_REFERENCE_UID, VR::UI, for_uid);
+        put_str(&mut obj, tags::PATIENT_ID, VR::LO, "ENH-PAT-01");
+        put_str(&mut obj, tags::MODALITY, VR::CS, "MR");
+        put_str(
+            &mut obj,
+            tags::IMAGE_TYPE,
+            VR::CS,
+            "ORIGINAL\\PRIMARY\\M_FFE\\M\\FFE",
+        );
+        put_str(
+            &mut obj,
+            tags::NUMBER_OF_FRAMES,
+            VR::IS,
+            num_frames.to_string(),
+        );
+        put_str(&mut obj, Tag(0x0008, 0x9205), VR::CS, "MONOCHROME");
+        put_str(&mut obj, tags::DIMENSION_ORGANIZATION_TYPE, VR::CS, "3D");
+        put_u16(&mut obj, tags::ROWS, rows);
+        put_u16(&mut obj, tags::COLUMNS, cols);
+        put_u16(&mut obj, tags::BITS_ALLOCATED, 16);
+        put_u16(&mut obj, tags::BITS_STORED, 16);
+        put_u16(&mut obj, tags::HIGH_BIT, 15);
+        put_u16(&mut obj, tags::PIXEL_REPRESENTATION, 0);
+        put_u16(&mut obj, tags::SAMPLES_PER_PIXEL, 1);
+        put_str(
+            &mut obj,
+            tags::PHOTOMETRIC_INTERPRETATION,
+            VR::CS,
+            "MONOCHROME2",
+        );
+
+        let shared_ori = InMemDicomObject::from_element_iter([DataElement::new(
+            tags::IMAGE_ORIENTATION_PATIENT,
+            VR::DS,
+            "1\\0\\0\\0\\1\\0",
+        )]);
+        let shared_pm = InMemDicomObject::from_element_iter([
+            DataElement::new(tags::PIXEL_SPACING, VR::DS, "1\\1"),
+            DataElement::new(tags::SLICE_THICKNESS, VR::DS, "2"),
+            DataElement::new(tags::SPACING_BETWEEN_SLICES, VR::DS, "2"),
+        ]);
+        let shared_timing = InMemDicomObject::from_element_iter([
+            DataElement::new(tags::REPETITION_TIME, VR::FD, PrimitiveValue::from(8.5_f64)),
+            DataElement::new(tags::FLIP_ANGLE, VR::FD, PrimitiveValue::from(8.0_f64)),
+        ]);
+        let shared_fg = InMemDicomObject::from_element_iter([
+            DataElement::new(
+                tags::PLANE_ORIENTATION_SEQUENCE,
+                VR::SQ,
+                DataSetSequence::from(vec![shared_ori]),
+            ),
+            DataElement::new(
+                tags::PIXEL_MEASURES_SEQUENCE,
+                VR::SQ,
+                DataSetSequence::from(vec![shared_pm]),
+            ),
+            DataElement::new(
+                tags::MR_TIMING_AND_RELATED_PARAMETERS_SEQUENCE,
+                VR::SQ,
+                DataSetSequence::from(vec![shared_timing]),
+            ),
+        ]);
+        obj.put_element(DataElement::new(
+            tags::SHARED_FUNCTIONAL_GROUPS_SEQUENCE,
+            VR::SQ,
+            DataSetSequence::from(vec![shared_fg]),
+        ));
+
+        let mut per_frames = Vec::with_capacity(num_frames);
+        for (i, &z) in frame_z.iter().enumerate() {
+            let pos_item = InMemDicomObject::from_element_iter([DataElement::new(
+                tags::IMAGE_POSITION_PATIENT,
+                VR::DS,
+                format!("0\\0\\{z}"),
+            )]);
+            let mut fc_elems = vec![DataElement::new(
+                tags::IN_STACK_POSITION_NUMBER,
+                VR::UL,
+                PrimitiveValue::from((i + 1) as u32),
+            )];
+            if let Some(sids) = stack_ids {
+                fc_elems.push(DataElement::new(tags::STACK_ID, VR::SH, sids[i]));
+            }
+            if let Some(tpos) = temporal_positions {
+                fc_elems.push(DataElement::new(
+                    tags::TEMPORAL_POSITION_INDEX,
+                    VR::UL,
+                    PrimitiveValue::from(tpos[i]),
+                ));
+            }
+            let fc_item = InMemDicomObject::from_element_iter(fc_elems);
+            per_frames.push(InMemDicomObject::from_element_iter([
+                DataElement::new(
+                    tags::PLANE_POSITION_SEQUENCE,
+                    VR::SQ,
+                    DataSetSequence::from(vec![pos_item]),
+                ),
+                DataElement::new(
+                    tags::FRAME_CONTENT_SEQUENCE,
+                    VR::SQ,
+                    DataSetSequence::from(vec![fc_item]),
+                ),
+            ]));
+        }
+        obj.put_element(DataElement::new(
+            tags::PER_FRAME_FUNCTIONAL_GROUPS_SEQUENCE,
+            VR::SQ,
+            DataSetSequence::from(per_frames),
+        ));
+
+        let pixels = vec![100_u16; num_frames * usize::from(rows) * usize::from(cols)];
+        obj.put_element(DataElement::new(
+            tags::PIXEL_DATA,
+            VR::OW,
+            PrimitiveValue::U16(pixels.into()),
+        ));
+
+        let file = obj
+            .with_meta(
+                FileMetaTableBuilder::new()
+                    .transfer_syntax(uids::EXPLICIT_VR_LITTLE_ENDIAN)
+                    .media_storage_sop_class_uid(ENHANCED_MR_IMAGE_STORAGE)
+                    .media_storage_sop_instance_uid(sop_uid),
+            )
+            .unwrap();
+        file.write_to_file(path).unwrap();
+    }
+
+    #[test]
+    fn enhanced_mr_single_stack_writes_clean_classic_mr_with_referenced_frame_number_and_rejects_multistack(
+    ) {
+        let dir = tempfile::tempdir().unwrap();
+        let study_uid = "1.2.826.0.1.3680043.10.54321.1";
+        let series_uid = "1.2.826.0.1.3680043.10.54321.2";
+        let for_uid = "1.2.826.0.1.3680043.10.54321.3";
+        let enh_sop = "1.2.826.0.1.3680043.10.54321.4";
+        let enh_path = dir.path().join("enhanced_3d.dcm");
+        // Deliberately write frames in reverse Z order so we verify ReferencedFrameNumber follows
+        // the original 1-based Enhanced MR frame index after geometric sorting!
+        write_synthetic_enhanced_mr_file(
+            &enh_path,
+            study_uid,
+            series_uid,
+            for_uid,
+            enh_sop,
+            &[4.0, 2.0, 0.0],
+            Some(&["1", "1", "1"]),
+            Some(&[1, 1, 1]),
+        );
+
+        let nii_path = dir.path().join("labels.nii.gz");
+        let hdr = nifti::NiftiHeader {
+            sform_code: 1,
+            srow_x: [-1.0, 0.0, 0.0, 0.0],
+            srow_y: [0.0, -1.0, 0.0, 0.0],
+            srow_z: [0.0, 0.0, 2.0, 0.0],
+            ..Default::default()
+        };
+        let mut lbl = ndarray::Array3::<f32>::zeros((2, 2, 3));
+        lbl[[0, 0, 0]] = 1.0;
+        lbl[[1, 1, 1]] = 2.0;
+        lbl[[0, 1, 2]] = 3.0;
+        nifti::writer::WriterOptions::new(&nii_path)
+            .reference_header(&hdr)
+            .write_nifti(&lbl)
+            .unwrap();
+        let vol = NiftiVolume::read(&nii_path).unwrap();
+
+        let mode = DerivedOutputMode::LabelMap {
+            series_description: "Enhanced Derived Labels".to_string(),
+            image_type: "DERIVED\\PRIMARY\\OTHER\\SEGMENTATION".to_string(),
+            derivation_description: "From Enhanced MR".to_string(),
+            emit_voxel_count_comment: false,
+        };
+
+        // 1. Default allow_enhanced_mr = false must reject Enhanced MR fail-closed.
+        let err_disabled = write_derived_classic_series_with_report(
+            &vol,
+            std::slice::from_ref(&enh_path),
+            &dir.path().join("out_disabled"),
+            1,
+            &mode,
+        )
+        .unwrap_err();
+        assert!(
+            matches!(err_disabled, DicomError::UnsupportedSopClass { .. }),
+            "expected UnsupportedSopClass, got {err_disabled}"
+        );
+
+        // 2. allow_enhanced_mr = true writes 3 clean Classic MR slices with 1-based ReferencedFrameNumber.
+        let out_dir = dir.path().join("out_source_slices");
+        let rep = write_derived_classic_series_with_report_opts(
+            &vol,
+            std::slice::from_ref(&enh_path),
+            &out_dir,
+            1,
+            &mode,
+            true,
+        )
+        .unwrap();
+        assert_eq!(rep.files.len(), 3);
+        assert_eq!(rep.nonzero_voxels, 3);
+        validate_derived_classic_mr_files_for_mode(&rep.files, study_uid, &mode).unwrap();
+
+        // Sorted Z order is [0.0, 2.0, 4.0], which were Enhanced MR frames [3, 2, 1].
+        let expected_frames = ["3", "2", "1"];
+        for (idx, path) in rep.files.iter().enumerate() {
+            let obj = open_file(path).unwrap();
+            assert_eq!(
+                read_trimmed_str(&obj, tags::SOP_CLASS_UID).as_deref(),
+                Some(CLASSIC_MR_IMAGE_STORAGE)
+            );
+            assert_eq!(
+                read_trimmed_str(&obj, tags::FRAME_OF_REFERENCE_UID).as_deref(),
+                Some(for_uid)
+            );
+            assert!(obj.element(tags::NUMBER_OF_FRAMES).is_err());
+            assert!(obj
+                .element(tags::SHARED_FUNCTIONAL_GROUPS_SEQUENCE)
+                .is_err());
+            assert!(obj
+                .element(tags::PER_FRAME_FUNCTIONAL_GROUPS_SEQUENCE)
+                .is_err());
+            assert!(obj.element(tags::DIMENSION_ORGANIZATION_TYPE).is_err());
+            let src_item = obj
+                .element(tags::SOURCE_IMAGE_SEQUENCE)
+                .unwrap()
+                .items()
+                .unwrap()
+                .first()
+                .unwrap();
+            assert_eq!(
+                read_trimmed_str(src_item, Tag(0x0008, 0x1150)).as_deref(),
+                Some(ENHANCED_MR_IMAGE_STORAGE)
+            );
+            assert_eq!(
+                read_trimmed_str(src_item, Tag(0x0008, 0x1155)).as_deref(),
+                Some(enh_sop)
+            );
+            assert_eq!(
+                read_trimmed_str(src_item, tags::REFERENCED_FRAME_NUMBER).as_deref(),
+                Some(expected_frames[idx])
+            );
+        }
+
+        // 3. BurnedInReport from Enhanced MR succeeds and passes strict mode validation.
+        let qc_mode = DerivedOutputMode::BurnedInReport {
+            series_description: "Enhanced QC".to_string(),
+            image_type: "DERIVED\\SECONDARY\\QC".to_string(),
+            derivation_description: "QC from Enhanced MR".to_string(),
+        };
+        let (qc_path, qc_uid) = write_burned_in_classic_report_with_uid(
+            &vec![1024_u16; 16 * 16],
+            16,
+            16,
+            &enh_path,
+            &out_dir,
+            2,
+            &qc_mode,
+            true,
+        )
+        .unwrap();
+        assert!(!qc_uid.is_empty());
+        validate_derived_classic_mr_files_for_mode(&[qc_path], study_uid, &qc_mode).unwrap();
+
+        // 4. Validator rejects Enhanced MR SourceImageSequence missing ReferencedFrameNumber.
+        let mut missing_frame = open_file(&rep.files[0]).unwrap();
+        let bad_src = InMemDicomObject::from_element_iter([
+            DataElement::new(Tag(0x0008, 0x1150), VR::UI, ENHANCED_MR_IMAGE_STORAGE),
+            DataElement::new(Tag(0x0008, 0x1155), VR::UI, enh_sop),
+        ]);
+        missing_frame.put_element(DataElement::new(
+            tags::SOURCE_IMAGE_SEQUENCE,
+            VR::SQ,
+            DataSetSequence::from(vec![bad_src]),
+        ));
+        let bad_src_path = dir.path().join("bad_src_frame.dcm");
+        missing_frame.write_to_file(&bad_src_path).unwrap();
+        let err_missing_frame =
+            validate_derived_classic_mr_files_for_mode(&[bad_src_path], study_uid, &mode)
+                .unwrap_err();
+        assert!(
+            err_missing_frame
+                .to_string()
+                .contains("ReferencedFrameNumber"),
+            "got {err_missing_frame}"
+        );
+
+        // 5. Multi-stack, multi-dynamic, and duplicate-position (multi-echo) Enhanced MR fail closed.
+        let multi_stack = dir.path().join("enh_multistack.dcm");
+        write_synthetic_enhanced_mr_file(
+            &multi_stack,
+            study_uid,
+            series_uid,
+            for_uid,
+            "1.2.826.0.1.3680043.10.54321.5",
+            &[0.0, 2.0],
+            Some(&["1", "2"]),
+            None,
+        );
+        let err_stack = write_derived_classic_series_with_report_opts(
+            &vol,
+            &[multi_stack],
+            &dir.path().join("out_ms"),
+            1,
+            &mode,
+            true,
+        )
+        .unwrap_err();
+        assert!(err_stack.to_string().contains("StackID"), "got {err_stack}");
+
+        let multi_dyn = dir.path().join("enh_multidyn.dcm");
+        write_synthetic_enhanced_mr_file(
+            &multi_dyn,
+            study_uid,
+            series_uid,
+            for_uid,
+            "1.2.826.0.1.3680043.10.54321.6",
+            &[0.0, 2.0],
+            Some(&["1", "1"]),
+            Some(&[1, 2]),
+        );
+        let err_dyn = write_derived_classic_series_with_report_opts(
+            &vol,
+            &[multi_dyn],
+            &dir.path().join("out_md"),
+            1,
+            &mode,
+            true,
+        )
+        .unwrap_err();
+        assert!(
+            err_dyn.to_string().contains("TemporalPositionIndex"),
+            "got {err_dyn}"
+        );
+
+        let multi_echo = dir.path().join("enh_multiecho.dcm");
+        write_synthetic_enhanced_mr_file(
+            &multi_echo,
+            study_uid,
+            series_uid,
+            for_uid,
+            "1.2.826.0.1.3680043.10.54321.7",
+            &[0.0, 0.0, 2.0, 2.0],
+            Some(&["1", "1", "1", "1"]),
+            None,
+        );
+        let err_echo = write_derived_classic_series_with_report_opts(
+            &vol,
+            &[multi_echo],
+            &dir.path().join("out_me"),
+            1,
+            &mode,
+            true,
+        )
+        .unwrap_err();
+        assert!(
+            err_echo.to_string().contains("duplicate or zero-spaced"),
+            "got {err_echo}"
+        );
+    }
+
+    #[test]
+    fn enhanced_mr_rejects_mixed_echo_times_incomplete_concatenation_formats_ds_and_rejects_malformed_source_seq(
+    ) {
+        let dir = tempfile::tempdir().unwrap();
+        let study_uid = "1.2.826.0.1.3680043.10.65432.1";
+        let series_uid = "1.2.826.0.1.3680043.10.65432.2";
+        let for_uid = "1.2.826.0.1.3680043.10.65432.3";
+
+        let nii_path = dir.path().join("labels.nii.gz");
+        let hdr = nifti::NiftiHeader {
+            sform_code: 1,
+            srow_x: [-1.0, 0.0, 0.0, 0.0],
+            srow_y: [0.0, -1.0, 0.0, 0.0],
+            srow_z: [0.0, 0.0, 2.0, 0.0],
+            ..Default::default()
+        };
+        let lbl = ndarray::Array3::<f32>::from_elem((2, 2, 3), 1.0);
+        nifti::writer::WriterOptions::new(&nii_path)
+            .reference_header(&hdr)
+            .write_nifti(&lbl)
+            .unwrap();
+        let vol = NiftiVolume::read(&nii_path).unwrap();
+        let mode = DerivedOutputMode::LabelMap {
+            series_description: "Labels".to_string(),
+            image_type: "DERIVED\\PRIMARY\\OTHER\\SEGMENTATION".to_string(),
+            derivation_description: "Test".to_string(),
+            emit_voxel_count_comment: false,
+        };
+
+        // 1. Mixed EffectiveEchoTime (5, 10, 5 ms) across evenly spaced frames must fail closed.
+        let mixed_te_path = dir.path().join("mixed_te.dcm");
+        write_synthetic_enhanced_mr_file(
+            &mixed_te_path,
+            study_uid,
+            series_uid,
+            for_uid,
+            "1.2.826.0.1.3680043.10.65432.10",
+            &[0.0, 2.0, 4.0],
+            Some(&["1", "1", "1"]),
+            None,
+        );
+        {
+            let mut obj = open_file(&mixed_te_path).unwrap();
+            let pf_items = obj
+                .element(tags::PER_FRAME_FUNCTIONAL_GROUPS_SEQUENCE)
+                .unwrap()
+                .items()
+                .unwrap()
+                .to_vec();
+            let mut updated_pf = Vec::new();
+            for (mut item, te) in pf_items.into_iter().zip([5.0_f64, 10.0, 5.0]) {
+                let echo_item = InMemDicomObject::from_element_iter([DataElement::new(
+                    tags::EFFECTIVE_ECHO_TIME,
+                    VR::FD,
+                    PrimitiveValue::from(te),
+                )]);
+                item.put_element(DataElement::new(
+                    tags::MR_ECHO_SEQUENCE,
+                    VR::SQ,
+                    DataSetSequence::from(vec![echo_item]),
+                ));
+                updated_pf.push(item);
+            }
+            obj.put_element(DataElement::new(
+                tags::PER_FRAME_FUNCTIONAL_GROUPS_SEQUENCE,
+                VR::SQ,
+                DataSetSequence::from(updated_pf),
+            ));
+            obj.write_to_file(&mixed_te_path).unwrap();
+        }
+        let err_te =
+            validate_reference_stack(std::slice::from_ref(&mixed_te_path), true).unwrap_err();
+        assert!(
+            err_te.to_string().contains("EffectiveEchoTime"),
+            "expected EffectiveEchoTime rejection, got {err_te}"
+        );
+
+        // 2. Incomplete Enhanced MR concatenation (part 1 of 2) must fail closed; complete 2-part
+        //    concatenation succeeds and strips all concatenation tags (including source UID & offset).
+        let concat_uid = "1.2.826.0.1.3680043.10.65432.99";
+        let part1_path = dir.path().join("concat_p1.dcm");
+        let part2_path = dir.path().join("concat_p2.dcm");
+        write_synthetic_enhanced_mr_file(
+            &part1_path,
+            study_uid,
+            series_uid,
+            for_uid,
+            "1.2.826.0.1.3680043.10.65432.21",
+            &[0.0, 2.0],
+            Some(&["1", "1"]),
+            None,
+        );
+        write_synthetic_enhanced_mr_file(
+            &part2_path,
+            study_uid,
+            series_uid,
+            for_uid,
+            "1.2.826.0.1.3680043.10.65432.22",
+            &[4.0],
+            Some(&["1"]),
+            None,
+        );
+        for (p, part_num, offset) in [(&part1_path, 1_u16, 0_u32), (&part2_path, 2_u16, 2_u32)] {
+            let mut obj = open_file(p).unwrap();
+            put_str(&mut obj, tags::CONCATENATION_UID, VR::UI, concat_uid);
+            put_u16(&mut obj, tags::IN_CONCATENATION_NUMBER, part_num);
+            put_u16(&mut obj, tags::IN_CONCATENATION_TOTAL_NUMBER, 2);
+            put_str(
+                &mut obj,
+                tags::SOP_INSTANCE_UID_OF_CONCATENATION_SOURCE,
+                VR::UI,
+                "1.2.826.0.1.3680043.10.65432.20",
+            );
+            obj.put_element(DataElement::new(
+                tags::CONCATENATION_FRAME_OFFSET_NUMBER,
+                VR::UL,
+                PrimitiveValue::from(offset),
+            ));
+            // Also inject a float32-derived FD RepetitionTime (8.1_f32 as f64 -> 17 chars in Display)
+            // so we verify format_ds enforces the 16-byte VR DS limit!
+            let mut shared = obj
+                .element(tags::SHARED_FUNCTIONAL_GROUPS_SEQUENCE)
+                .unwrap()
+                .items()
+                .unwrap()[0]
+                .clone();
+            let timing = InMemDicomObject::from_element_iter([
+                DataElement::new(
+                    tags::REPETITION_TIME,
+                    VR::FD,
+                    PrimitiveValue::from(f64::from(8.1_f32)),
+                ),
+                DataElement::new(
+                    tags::FLIP_ANGLE,
+                    VR::FD,
+                    PrimitiveValue::from(f64::from(12.3_f32)),
+                ),
+            ]);
+            shared.put_element(DataElement::new(
+                tags::MR_TIMING_AND_RELATED_PARAMETERS_SEQUENCE,
+                VR::SQ,
+                DataSetSequence::from(vec![timing]),
+            ));
+            obj.put_element(DataElement::new(
+                tags::SHARED_FUNCTIONAL_GROUPS_SEQUENCE,
+                VR::SQ,
+                DataSetSequence::from(vec![shared]),
+            ));
+            obj.write_to_file(p).unwrap();
+        }
+
+        let err_partial =
+            validate_reference_stack(std::slice::from_ref(&part1_path), true).unwrap_err();
+        assert!(
+            err_partial
+                .to_string()
+                .contains("incomplete Enhanced MR concatenation"),
+            "expected incomplete concatenation rejection, got {err_partial}"
+        );
+
+        // 2b. Concatenation parts with gapped (0, 9) or overlapping (0, 0) frame offsets must fail.
+        for bad_offset in [9_u32, 0_u32] {
+            let bad_p2 = dir.path().join(format!("concat_p2_off_{bad_offset}.dcm"));
+            fs::copy(&part2_path, &bad_p2).unwrap();
+            let mut obj = open_file(&bad_p2).unwrap();
+            obj.put_element(DataElement::new(
+                tags::CONCATENATION_FRAME_OFFSET_NUMBER,
+                VR::UL,
+                PrimitiveValue::from(bad_offset),
+            ));
+            obj.write_to_file(&bad_p2).unwrap();
+            let err_off =
+                validate_reference_stack(&[part1_path.clone(), bad_p2], true).unwrap_err();
+            assert!(
+                err_off
+                    .to_string()
+                    .contains("invalid Enhanced MR concatenation frame offset"),
+                "expected frame offset rejection for offset={bad_offset}, got {err_off}"
+            );
+        }
+
+        let out_concat = dir.path().join("out_concat");
+        let rep = write_derived_classic_series_with_report_opts(
+            &vol,
+            &[part1_path, part2_path],
+            &out_concat,
+            1,
+            &mode,
+            true,
+        )
+        .unwrap();
+        assert_eq!(rep.files.len(), 3);
+        validate_derived_classic_mr_files_for_mode(&rep.files, study_uid, &mode).unwrap();
+        for f in &rep.files {
+            let obj = open_file(f).unwrap();
+            assert!(obj.element(tags::CONCATENATION_UID).is_err());
+            assert!(obj
+                .element(tags::SOP_INSTANCE_UID_OF_CONCATENATION_SOURCE)
+                .is_err());
+            assert!(obj
+                .element(tags::CONCATENATION_FRAME_OFFSET_NUMBER)
+                .is_err());
+            let tr = read_trimmed_str(&obj, tags::REPETITION_TIME).unwrap();
+            let fa = read_trimmed_str(&obj, tags::FLIP_ANGLE).unwrap();
+            assert!(
+                tr.len() <= 16 && fa.len() <= 16,
+                "RepetitionTime '{tr}' / FlipAngle '{fa}' must fit DICOM 16-byte VR DS"
+            );
+        }
+
+        // 3. Malformed non-SQ (LO) and empty SQ SourceImageSequence must both fail validation.
+        let mut malformed = open_file(&rep.files[0]).unwrap();
+        put_str(&mut malformed, tags::SOURCE_IMAGE_SEQUENCE, VR::LO, "BOGUS");
+        let bad_seq_path = dir.path().join("bad_source_seq_lo.dcm");
+        malformed.write_to_file(&bad_seq_path).unwrap();
+        let err_lo = validate_derived_classic_mr_files_for_mode(&[bad_seq_path], study_uid, &mode)
+            .unwrap_err();
+        assert!(
+            err_lo.to_string().contains("SourceImageSequence"),
+            "expected SourceImageSequence VR=SQ rejection, got {err_lo}"
+        );
+
+        let mut empty_sq = open_file(&rep.files[0]).unwrap();
+        empty_sq.put_element(DataElement::new(
+            tags::SOURCE_IMAGE_SEQUENCE,
+            VR::SQ,
+            DataSetSequence::from(Vec::<InMemDicomObject>::new()),
+        ));
+        let empty_sq_path = dir.path().join("bad_source_seq_empty.dcm");
+        empty_sq.write_to_file(&empty_sq_path).unwrap();
+        let err_empty =
+            validate_derived_classic_mr_files_for_mode(&[empty_sq_path], study_uid, &mode)
+                .unwrap_err();
+        assert!(
+            err_empty.to_string().contains("SourceImageSequence"),
+            "expected empty SourceImageSequence rejection, got {err_empty}"
+        );
     }
 }

@@ -27,7 +27,7 @@ Philips PRIDE scanner host with no VC++ runtime or with Visual C++ 2015-2019 14.
   `dcm2niix.exe -v`, and `qsmxt.exe` subcommand CLI contract checks.
 #>
 param(
-    [ValidateSet('synthseg', 'qsmxt', 'synthsr', 'flames', 'n4', 'brainchop', 'totalsegmentator', 'degibbs', 'brain-extraction', 'musclemap')]
+    [ValidateSet('synthseg', 'qsmxt', 'synthsr', 'flames', 'n4', 'brainchop', 'totalsegmentator', 'degibbs', 'brain-extraction', 'musclemap', 'tumour-report', 'bison')]
     [string]$App = 'synthseg',
     [ValidateSet('none', 'vc2019')]
     [string]$SystemRuntime = 'none',
@@ -82,6 +82,8 @@ $PackageDirMap = @{
     'degibbs'          = 'inlineDegibbsPride'
     'brain-extraction' = 'inlineBrainExtractionPride'
     'musclemap'        = 'inlineMuscleMapPride'
+    'tumour-report'    = 'inlineTumourReportPride'
+    'bison'            = 'inlineBisonPride'
     'qsmxt'            = 'inlineQSMxTPride'
 }
 $PackageDir = Join-Path $Bundle $PackageDirMap[$App]
@@ -89,7 +91,7 @@ $RunnerExe = Join-Path $PackageDir 'pride-runner.exe'
 $ManifestPath = Join-Path $PackageDir 'app.toml'
 $OrtBindingRel = 'app\node_modules\onnxruntime-node\bin\napi-v6\win32\x64'
 
-if ($App -in @('synthseg', 'flames', 'totalsegmentator', 'brain-extraction', 'musclemap')) {
+if ($App -in @('synthseg', 'flames', 'totalsegmentator', 'brain-extraction', 'musclemap', 'tumour-report', 'bison')) {
     $AppSubDir = Join-Path $PackageDir $App
     $ExeName = "$App.exe"
     "--- Negative control: $App without the bundle app-local Visual C++ DLLs"
@@ -230,13 +232,15 @@ if ($App -ne 'qsmxt') {
 }
 'Bundled dcm2niix.exe smoke check passed (exit 3).'
 
-if ($App -in @('synthseg', 'synthsr', 'flames', 'n4', 'brainchop', 'totalsegmentator', 'degibbs', 'brain-extraction', 'musclemap')) {
+if ($App -in @('synthseg', 'synthsr', 'flames', 'n4', 'brainchop', 'totalsegmentator', 'degibbs', 'brain-extraction', 'musclemap', 'tumour-report', 'bison')) {
     $DefaultPhantomMap = @{
         'synthseg'         = 'C:\e2e\phantoms\brain-160mm'
         'n4'               = 'C:\e2e\phantoms\brain-160mm'
         'brainchop'        = 'C:\e2e\phantoms\brain-160mm'
         'degibbs'          = 'C:\e2e\phantoms\brain-160mm'
         'brain-extraction' = 'C:\e2e\phantoms\brain-160mm'
+        'tumour-report'    = 'C:\e2e\phantoms\brain-160mm'
+        'bison'            = 'C:\e2e\phantoms\brain-160mm'
         'flames'           = 'C:\e2e\phantoms\flair-160mm'
         'synthsr'          = 'C:\e2e\phantoms\t1w-32mm'
         'totalsegmentator' = 'C:\e2e\phantoms\abdomen-mr'
@@ -298,20 +302,21 @@ if ($App -in @('synthseg', 'synthsr', 'flames', 'n4', 'brainchop', 'totalsegment
         throw "pride-runner.exe replay failed for $App ($SystemRuntime) with exit code $ReplayExit after $([math]::Round($Sw.Elapsed.TotalSeconds, 1))s"
     }
 
-    $ExpectedSeriesCount = if ($App -eq 'brain-extraction') { 2 } else { 1 }
+    $ExpectedVolumeSeries = if ($App -in @('brain-extraction', 'tumour-report', 'bison')) { 2 } else { 1 }
+    $ExpectedQcFrames = if ($App -in @('tumour-report', 'bison')) { 1 } else { 0 }
     $PublishedAll = @(Get-ChildItem -LiteralPath $ReplayOut -Force)
     $PublishedDicoms = @($PublishedAll | Where-Object { -not $_.PSIsContainer -and $_.Name -match '^S0[1-9]_IM_\d{4}\.dcm$' })
     if ($PublishedAll.Count -eq 0 -or $PublishedDicoms.Count -ne $PublishedAll.Count) {
         throw "Published directory $ReplayOut must contain only S0N_IM_XXXX.dcm files (found $($PublishedAll.Count) items, $($PublishedDicoms.Count) matching)"
     }
-    $ExpectedTotalSlices = $SourceSliceCount * $ExpectedSeriesCount
+    $ExpectedTotalSlices = ($SourceSliceCount * $ExpectedVolumeSeries) + $ExpectedQcFrames
     if ($App -eq 'synthsr') {
         if ($PublishedDicoms.Count -lt $SourceSliceCount) {
             throw "Expected at least $SourceSliceCount derived Classic MR DICOM slices for $App nifti-grid output, found $($PublishedDicoms.Count)"
         }
     }
     elseif ($PublishedDicoms.Count -ne $ExpectedTotalSlices) {
-        throw "Expected $ExpectedTotalSlices derived Classic MR DICOM slices ($ExpectedSeriesCount series x $SourceSliceCount) for $App, found $($PublishedDicoms.Count)"
+        throw "Expected $ExpectedTotalSlices derived Classic MR DICOM files ($ExpectedVolumeSeries volume series x $SourceSliceCount + $ExpectedQcFrames QC frame) for $App, found $($PublishedDicoms.Count)"
     }
 
     $SummaryPath = Join-Path $ReplayWork 'job-summary.json'
@@ -333,7 +338,7 @@ if ($App -in @('synthseg', 'synthsr', 'flames', 'n4', 'brainchop', 'totalsegment
         throw "job-summary metrics.in_bounds_fraction ($InBounds) is below 0.5 for $App"
     }
     $NonzeroVoxels = [int]$Summary.metrics.nonzero_voxels
-    if ($App -ne 'flames' -and $NonzeroVoxels -le 0) {
+    if ($App -notin @('flames', 'tumour-report') -and $NonzeroVoxels -le 0) {
         throw "Expected nonzero_voxels > 0 for $App replay, got $NonzeroVoxels"
     }
     if ($App -eq 'brainchop' -and $Summary.metrics.option_model -ne 'mindmap-fast') {
@@ -348,6 +353,11 @@ if ($App -in @('synthseg', 'synthsr', 'flames', 'n4', 'brainchop', 'totalsegment
     if ($App -eq 'brain-extraction') {
         if ([int]$Summary.metrics.output_series_count -ne 2 -or [int]$Summary.metrics.extra_mask_nonzero_voxels -le 0) {
             throw "Expected brain-extraction dual-output summary (output_series_count=2, extra_mask_nonzero_voxels>0): $($Summary.metrics | ConvertTo-Json -Compress)"
+        }
+    }
+    if ($App -in @('tumour-report', 'bison')) {
+        if ([int]$Summary.metrics.output_series_count -ne 3 -or [int]$Summary.metrics.extra_brain_mask_nonzero_voxels -le 0 -or [string]::IsNullOrWhiteSpace($Summary.metrics.qc_report_series_uid)) {
+            throw "Expected $App 3-series summary with brain_mask and burned-in QC report: $($Summary.metrics | ConvertTo-Json -Compress)"
         }
     }
 

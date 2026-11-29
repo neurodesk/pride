@@ -1,0 +1,97 @@
+id = "tumour-report"
+version = "0.1.0"
+runtime_tier = "portable-onnx"
+
+[pride]
+package_name = "Inline Tumour Report Pride"
+install_dir = "inlineTumourReportPride"
+entrypoint = "pride-launch.pl"
+work_dir_name = "tumour-report-work"
+
+[inputs]
+min_series = 1
+max_series = 1
+allow_enhanced_mr = true
+
+[self_check]
+command = "tumour-report/tumour-report.exe"
+args = ["self-check"]
+min_free_ram_mib = 6144
+
+[[options]]
+name = "tumour_type"
+default = "glioblastoma"
+allowed_values = ["glioblastoma", "meningioma", "metastasis"]
+expose_in_xml = true
+description = "Neuro-oncology tumour type context for Raidionics v1.3 segmentation and RADS morphometry (glioblastoma, meningioma, or metastasis)"
+
+[[outputs]]
+id = "tumour_mask"
+series_description = "Tumour Report - Tumour Mask"
+encoding = "label-map"
+
+[[outputs]]
+id = "brain_mask"
+series_description = "Tumour Report - Brain Mask"
+encoding = "label-map"
+
+[[outputs]]
+id = "qc_report"
+series_description = "Tumour Report - QC Summary"
+encoding = "burned-in-report"
+
+[webapp]
+cli_asset_id = "tumour-report-cli"
+dcm2niix_asset_id = "dcm2niix"
+args = ["{input}", "{output_dir}", "--tumour-type", "{opt:tumour_type}", "--offline"]
+grid_mode = "source-slices"
+grid_check = "exact-input"
+image_type = "DERIVED\\PRIMARY\\OTHER\\SEGMENTATION"
+derivation_description = "Derived from Neurodesk Tumour Report (Raidionics v1.3, tumour_type={opt:tumour_type}); unsigned 16-bit tumour core mask"
+min_in_bounds_percent = 50
+require_nonzero_voxels = false
+timeout_secs = 2400
+archive_layout = "single-top-dir"
+emit_qc_report = true
+
+[webapp.output]
+kind = "directory-stem-suffix"
+suffix = "_tumour_mask.nii"
+
+[[webapp.extra_outputs]]
+image_type = "DERIVED\\PRIMARY\\OTHER\\SEGMENTATION"
+derivation_description = "Derived from Neurodesk Tumour Report (Raidionics v1.3, tumour_type={opt:tumour_type}); unsigned 16-bit brain mask"
+require_nonzero_voxels = true
+
+[webapp.extra_outputs.output]
+kind = "directory-stem-suffix"
+suffix = "_brain_mask.nii"
+
+[packaging]
+requires_vc_runtime = true
+vc_extra_rel_dir = "tumour-report/app/node_modules/onnxruntime-node/bin/napi-v6/win32/x64"
+allowed_native_subtree = "tumour-report"
+required_notices = [
+  "dcm2niix.LICENSE",
+  "tumour-report/LICENSE",
+  "tumour-report/NOTICE",
+  "tumour-report/licenses/node/LICENSE",
+  "tumour-report/licenses/onnxruntime/LICENSE",
+  "tumour-report/licenses/npm/THIRD_PARTY.txt",
+]
+
+[[assets]]
+id = "tumour-report-cli"
+relative_path = "tumour-report/tumour-report.exe"
+file_sha256 = "a5f3e9e681edf3f2b7bebd41b16b7a2ac4594678d5bf61183e0ac8593c888f50"
+archive_sha256 = "955103f4795e98660074750706950f68b1ccd0c127abeb70d0fe8c0c2a1cb8ad"
+source_url = "https://github.com/neurodesk/webapps/releases/download/tumour-report-v0.1.20261124/tumour-report-0.1.20261124-windows-x64.zip"
+license = "Apache-2.0 (wrapper) AND BSD-2-Clause (Raidionics v1.3 models) AND MIT (Schaefer atlas) AND BSD-3-Clause (BCB tracts; see tumour-report/LICENSE, tumour-report/NOTICE, tumour-report/licenses/node/LICENSE, tumour-report/licenses/onnxruntime/LICENSE, and tumour-report/licenses/npm/THIRD_PARTY.txt)"
+
+[[assets]]
+id = "dcm2niix"
+relative_path = "dcm2niix.exe"
+file_sha256 = "583b3066cdc961f33662562be15fbd925411b3ff6126aa822a8050550449cb0a"
+archive_sha256 = "71ab03724075c2bf95841588a12efa64c89aff5cc52a36b04d40ac378e9c31fd"
+source_url = "https://github.com/rordenlab/dcm2niix/releases/download/v1.0.20261029/dcm2niix_win.zip"
+license = "BSD-2-Clause (see dcm2niix.LICENSE)"

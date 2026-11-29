@@ -90,8 +90,8 @@ encoding = "burned-in-report"
 
 [packaging]
 requires_vc_runtime = false
-disallow_native_libs = false
-required_notices = []
+disallow_native_libs = true
+required_notices = ["models/DOSMA.LICENSE"]
 
 # Release gate: pin file_sha256, archive_sha256, and source_url for the exported ONNX weights
 # (plus DOSMA Python parity fixture and GPL-3.0 licensing sign-off) before deploying an offline

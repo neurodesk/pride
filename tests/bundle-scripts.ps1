@@ -366,9 +366,9 @@ required_notices = ["NOTICE\U0000002C2026.txt"]
     }
 
     # 7. -ShowPins must resolve single-source pins, layouts, and [packaging] flags dynamically from app.toml
-    #    for both existing and newly onboarded apps (degibbs, brain-extraction, musclemap).
+    #    for both existing and newly onboarded apps (degibbs, brain-extraction, musclemap, tumour-report, bison).
     $Utf8NoBom = New-Object 'System.Text.UTF8Encoding' $false
-    foreach ($CheckApp in @('totalsegmentator', 'degibbs', 'brain-extraction', 'musclemap')) {
+    foreach ($CheckApp in @('totalsegmentator', 'degibbs', 'brain-extraction', 'musclemap', 'tumour-report', 'bison')) {
         $AppManifestPath = Join-Path $RepoRoot (Join-Path 'apps' (Join-Path $CheckApp 'app.toml'))
         $AppManifest = (& $RunnerFull validate-manifest --manifest $AppManifestPath --json | Out-String) | ConvertFrom-Json
         $AppCli = @($AppManifest.assets | Where-Object { $_.id -eq $AppManifest.webapp.cli_asset_id })[0]
@@ -463,7 +463,130 @@ required_notices = ["NOTICE\U0000002C2026.txt"]
         throw "build-bundle.ps1 failed to reject invalid non-HTTPS source_url manifest"
     }
 
-    Write-Host 'All bundle-script containment, single-source pin, and installer regression checks passed.'
+    # 9. qiba-msk full bundle lifecycle: -ShowPins, -ModelLicense enforcement, real tract-onnx
+    #    self-check build, verify-bundle.ps1 (models/DOSMA.LICENSE + disallow_native_libs = true),
+    #    install-bundle.ps1, and uninstall-bundle.ps1.
+    $QibaPins = (& $BuildScript -App qiba-msk -RunnerExe $RunnerFull -ShowPins | Out-String) | ConvertFrom-Json
+    if ($QibaPins.install_dir -ne 'inlineQibaMskPride' -or [bool]$QibaPins.requires_vc_runtime -or -not [bool]$QibaPins.disallow_native_libs) {
+        throw "Unexpected qiba-msk -ShowPins output: $($QibaPins | ConvertTo-Json -Compress)"
+    }
+    $QibaTestOnnxB64 = 'CAc6mAMKPAoBeAoBdwoBYhIBeSIEQ29udioVCgxrZXJuZWxfc2hhcGVAA0ADoAEHKhEKBHBhZHNAAUABQAFAAaABBxIQdGVzdF9kb3NtYV9nb3lhbCroAQgGCAEIAwgDEAFCAXdK2AEAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAACAPwAAAD8AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAwAAAAAAAAAAAAAAAAAAAAAAqIQgGEAFCAWJKGAAAgD4AACDBAAAAAAAAIMEAACDBAAAAwFobCgF4EhYKFAgBEhAKAggBCgIIAQoCCAgKAggIYhsKAXkSFgoUCAESEAoCCAEKAggGCgIICAoCCAhCAhAL'
+    $QibaOnnxPath = Join-Path $Work 'goyal_sagittal.onnx'
+    [IO.File]::WriteAllBytes($QibaOnnxPath, [Convert]::FromBase64String($QibaTestOnnxB64))
+    $QibaOnnxSha = (Get-FileHash -LiteralPath $QibaOnnxPath -Algorithm SHA256).Hash.ToLowerInvariant()
+    $QibaParityPath = Join-Path $Work 'PARITY-FIXTURE.json'
+    $QibaParityJson = (@{
+        schema_version             = 1
+        model_sha256               = $QibaOnnxSha
+        status                     = 'passed'
+        rust_tract_onnx_verified   = $true
+        replay_metrics_present     = $true
+        spatial_alignment_verified = $true
+        min_cartilage_dice         = 0.995
+    } | ConvertTo-Json)
+    [IO.File]::WriteAllText($QibaParityPath, $QibaParityJson, $Utf8NoBom)
+    $QibaLicensePath = Join-Path $Work 'DOSMA.LICENSE'
+    if (Test-Path -LiteralPath '/usr/share/common-licenses/GPL-3' -PathType Leaf) {
+        Copy-Item -LiteralPath '/usr/share/common-licenses/GPL-3' -Destination $QibaLicensePath
+    }
+    else {
+        [IO.File]::WriteAllText($QibaLicensePath, "                    GNU GENERAL PUBLIC LICENSE`n                       Version 3, 29 June 2007`n`n  13. Use with the GNU Affero General Public License.`n", $Utf8NoBom)
+    }
+    $QibaEmptyLicense = Join-Path $Work 'EMPTY.LICENSE'
+    [IO.File]::WriteAllText($QibaEmptyLicense, '', $Utf8NoBom)
+    $QibaBadLicenses = @(
+        @{ Name = 'BOGUS-V30.LICENSE'; Text = "GNU GENERAL PUBLIC LICENSE`nVersion 30`n" }
+        @{ Name = 'BOGUS-NOSPACE.LICENSE'; Text = "GNU GENERAL PUBLIC LICENSE`nVersion 3,29 June 2007`n" }
+        @{ Name = 'BOGUS-SPLIT.LICENSE'; Text = "GNU GENERAL PUBLIC LICENSE`nVersion 3,`n29 June 2007`n" }
+        @{ Name = 'LGPL.LICENSE'; Text = "GNU LESSER GENERAL PUBLIC LICENSE`nGNU GENERAL PUBLIC LICENSE`nVersion 3, 29 June 2007`n" }
+        @{ Name = 'AGPL.LICENSE'; Text = "GNU AFFERO GENERAL PUBLIC LICENSE`nGNU GENERAL PUBLIC LICENSE`nVersion 3, 29 June 2007`n" }
+    )
+
+    $QibaOut = Join-Path $Work 'qiba-bundle'
+    $RejectedMissingLic = $false
+    try {
+        & $BuildScript -App qiba-msk -OutDir $QibaOut -RunnerExe $RunnerFull -ModelPath $QibaOnnxPath -ModelSha256 $QibaOnnxSha -ParityFixture $QibaParityPath -SkipRamCheck
+    }
+    catch {
+        $RejectedMissingLic = $_.Exception.Message -like '*-App qiba-msk requires -ModelLicense*'
+    }
+    if (-not $RejectedMissingLic -or (Test-Path -LiteralPath $QibaOut)) {
+        throw 'build-bundle.ps1 failed to reject qiba-msk build without -ModelLicense'
+    }
+
+    $RejectedEmptyLic = $false
+    try {
+        & $BuildScript -App qiba-msk -OutDir $QibaOut -RunnerExe $RunnerFull -ModelPath $QibaOnnxPath -ModelSha256 $QibaOnnxSha -ModelLicense $QibaEmptyLicense -ParityFixture $QibaParityPath -SkipRamCheck
+    }
+    catch {
+        $RejectedEmptyLic = $_.Exception.Message -like '*DOSMA model license file must not be empty*'
+    }
+    if (-not $RejectedEmptyLic -or (Test-Path -LiteralPath $QibaOut)) {
+        throw 'build-bundle.ps1 failed to reject qiba-msk build with empty -ModelLicense'
+    }
+
+    foreach ($BadLicCase in $QibaBadLicenses) {
+        $BadLicPath = Join-Path $Work $BadLicCase.Name
+        [IO.File]::WriteAllText($BadLicPath, $BadLicCase.Text, $Utf8NoBom)
+        $RejectedBadLic = $false
+        try {
+            & $BuildScript -App qiba-msk -OutDir $QibaOut -RunnerExe $RunnerFull -ModelPath $QibaOnnxPath -ModelSha256 $QibaOnnxSha -ModelLicense $BadLicPath -ParityFixture $QibaParityPath -SkipRamCheck
+        }
+        catch {
+            $RejectedBadLic = $_.Exception.Message -like '*GNU General Public License Version 3*'
+        }
+        if (-not $RejectedBadLic -or (Test-Path -LiteralPath $QibaOut)) {
+            throw "build-bundle.ps1 failed to reject qiba-msk build with invalid -ModelLicense $($BadLicCase.Name)"
+        }
+    }
+
+    $QibaBadParityPath = Join-Path $Work 'BAD-PARITY-FIXTURE.json'
+    [IO.File]::WriteAllText($QibaBadParityPath, (@{
+        schema_version             = 1
+        model_sha256               = $QibaOnnxSha
+        status                     = 'passed'
+        rust_tract_onnx_verified   = $true
+        replay_metrics_present     = $false
+        spatial_alignment_verified = $true
+        min_cartilage_dice         = 0.995
+    } | ConvertTo-Json), $Utf8NoBom)
+    $RejectedNoReplayParity = $false
+    try {
+        & $BuildScript -App qiba-msk -OutDir $QibaOut -RunnerExe $RunnerFull -ModelPath $QibaOnnxPath -ModelSha256 $QibaOnnxSha -ModelLicense $QibaLicensePath -ParityFixture $QibaBadParityPath -SkipRamCheck
+    }
+    catch {
+        $RejectedNoReplayParity = $_.Exception.Message -like '*replay_metrics_present = true*'
+    }
+    if (-not $RejectedNoReplayParity -or (Test-Path -LiteralPath $QibaOut)) {
+        throw 'build-bundle.ps1 failed to reject parity fixture with replay_metrics_present = false'
+    }
+
+    & $BuildScript -App qiba-msk -OutDir $QibaOut -RunnerExe $RunnerFull -ModelPath $QibaOnnxPath -ModelSha256 $QibaOnnxSha -ModelLicense $QibaLicensePath -ParityFixture $QibaParityPath -SkipRamCheck
+    & $VerifyScript -Bundle $QibaOut
+    if (-not (Test-Path -LiteralPath (Join-Path $QibaOut (Join-Path 'inlineQibaMskPride' (Join-Path 'models' 'DOSMA.LICENSE'))) -PathType Leaf)) {
+        throw 'Expected models/DOSMA.LICENSE inside staged qiba-msk bundle'
+    }
+
+    $QibaPrideRoot = Join-Path $Work 'qiba-pride-root'
+    $QibaInputRoot = Join-Path $Work 'qiba-input-root'
+    [void][IO.Directory]::CreateDirectory($QibaPrideRoot)
+    [void][IO.Directory]::CreateDirectory($QibaInputRoot)
+    & $InstallScript -Bundle $QibaOut -PrideRoot $QibaPrideRoot -SkipRamCheck
+    if (-not (Test-Path -LiteralPath (Join-Path $QibaPrideRoot (Join-Path 'inlineQibaMskPride' 'app.toml')) -PathType Leaf)) {
+        throw 'install-bundle.ps1 failed to install inlineQibaMskPride'
+    }
+    if (-not (Test-Path -LiteralPath (Join-Path $QibaPrideRoot (Join-Path 'packageconfiguration' 'QIBA_MSK.xml')) -PathType Leaf)) {
+        throw 'install-bundle.ps1 failed to install QIBA_MSK.xml'
+    }
+    & $UninstallScript -App qiba-msk -PrideRoot $QibaPrideRoot -InputRoot $QibaInputRoot
+    if (Test-Path -LiteralPath (Join-Path $QibaPrideRoot 'inlineQibaMskPride')) {
+        throw 'uninstall-bundle.ps1 left inlineQibaMskPride behind'
+    }
+    if (Test-Path -LiteralPath (Join-Path $QibaPrideRoot (Join-Path 'packageconfiguration' 'QIBA_MSK.xml'))) {
+        throw 'uninstall-bundle.ps1 left packageconfiguration/QIBA_MSK.xml behind'
+    }
+
+    Write-Host 'All bundle-script containment, single-source pin, qiba-msk, and installer regression checks passed.'
 }
 finally {
     Pop-Location -ErrorAction SilentlyContinue
