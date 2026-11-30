@@ -28,8 +28,10 @@ Philips PRIDE scanner host with no VC++ runtime or with Visual C++ 2015-2019 14.
 - For `-App qiba-msk`:
   Pure-Rust `tract-onnx` zero-DLL bundle (`GPL-3.0-only` `models/DOSMA.LICENSE` + `PARITY-FIXTURE.json`):
   asserts zero `.dll`/`.node` files, runs `pride-runner.exe self-check` (real ONNX smoke pass),
-  `check-source`, and full 3-series sagittal knee `pride-runner.exe replay` (DESS + MAPSS T1rho +
-  MAPSS T2 -> Classic MR `S01..S04`, burned-in QC frame, and `qiba-msk-metrics.json` T1rho/T2 fit checks).
+  `check-source`, and full 3-series sagittal knee `pride-runner.exe replay` (Classic MR `for-identity`
+  on both `none` and `vc2019`, plus multi-frame Enhanced MR `registration=rigid` with distinct
+  `FrameOfReferenceUID`s and a `+6 mm` AP shift on `none`), verifying `S01..S04`, T1rho/T2 fits
+  (`mean_r2 >= 0.99`), and `S01` physical LPS cartilage centroid preservation.
 #>
 param(
     [ValidateSet('synthseg', 'qsmxt', 'synthsr', 'flames', 'n4', 'brainchop', 'totalsegmentator', 'degibbs', 'dwidenoise', 'brain-extraction', 'musclemap', 'tumour-report', 'bison', 'qiba-msk')]
@@ -53,15 +55,35 @@ function Remove-VcRuntimeDlls([string]$DirectoryPath) {
         Remove-Item -Force
 }
 
+$SystemMsvcp = 'C:\Windows\System32\msvcp140.dll'
 if ($SystemRuntime -eq 'vc2019') {
-    $installer = Start-Process 'C:\e2e\vc_redist_2019.x64.exe' `
-        -ArgumentList '/install', '/quiet', '/norestart' -Wait -PassThru
-    if ($installer.ExitCode -notin 0, 3010) {
-        throw "Visual C++ 2019 runtime install failed with exit code $($installer.ExitCode)"
+    if (Test-Path -LiteralPath $SystemMsvcp -PathType Leaf) {
+        $PreVer = (Get-Item -LiteralPath $SystemMsvcp).VersionInfo.FileVersion
+        if (-not $PreVer.StartsWith('14.29.')) {
+            throw "Unexpected pre-installed Visual C++ runtime in container image: msvcp140.dll $PreVer (expected 14.29.*)"
+        }
+        "System Visual C++ 2019 runtime already pre-installed in image: msvcp140.dll $PreVer"
+    }
+    else {
+        $installer = Start-Process 'C:\e2e\vc_redist_2019.x64.exe' `
+            -ArgumentList '/install', '/quiet', '/norestart' -Wait -PassThru
+        if ($installer.ExitCode -notin 0, 3010) {
+            throw "Visual C++ 2019 runtime install failed with exit code $($installer.ExitCode)"
+        }
+        if (-not (Test-Path -LiteralPath $SystemMsvcp -PathType Leaf)) {
+            throw "Visual C++ 2019 runtime install completed without creating $SystemMsvcp"
+        }
+        $InstalledVer = (Get-Item -LiteralPath $SystemMsvcp).VersionInfo.FileVersion
+        if (-not $InstalledVer.StartsWith('14.29.')) {
+            throw "Unexpected installed Visual C++ runtime version: msvcp140.dll $InstalledVer (expected 14.29.*)"
+        }
     }
 }
+elseif (Test-Path -LiteralPath $SystemMsvcp -PathType Leaf) {
+    $UnexpectedVer = (Get-Item -LiteralPath $SystemMsvcp).VersionInfo.FileVersion
+    throw "Container running with -SystemRuntime none unexpectedly already has msvcp140.dll ($UnexpectedVer)"
+}
 
-$SystemMsvcp = 'C:\Windows\System32\msvcp140.dll'
 if (Test-Path -LiteralPath $SystemMsvcp) {
     "System Visual C++ runtime: msvcp140.dll $((Get-Item -LiteralPath $SystemMsvcp).VersionInfo.FileVersion)"
 } else {
@@ -436,6 +458,119 @@ if ($App -in @('synthseg', 'synthsr', 'flames', 'n4', 'brainchop', 'totalsegment
                 throw "Physical LPS cartilage mask centroid verification failed for qiba-msk replay output (exit $LASTEXITCODE)"
             }
             "Real qiba-msk replay ($SystemRuntime) succeeded in $([math]::Round($Sw.Elapsed.TotalSeconds, 1))s: $($PublishedDicoms.Count) DICOMs, T1rho=$T1rhoValid/$T1rhoRoi (mean $([math]::Round($MeanT1rho, 2)) ms, R2=$([math]::Round($R2T1rho, 4))), T2=$T2Valid/$T2Roi (mean $([math]::Round($MeanT2, 2)) ms, R2=$([math]::Round($R2T2, 4)))."
+
+            if ($SystemRuntime -eq 'none') {
+                $EnhRigidPhantom = 'C:\e2e\phantoms\qiba-knee-enhanced-rigid'
+                if (-not (Test-Path -LiteralPath $EnhRigidPhantom -PathType Container)) {
+                    throw "Enhanced MR rigid-registration fixture directory not found for qiba-msk: $EnhRigidPhantom"
+                }
+                '--- Positive check: pride-runner.exe check-source --allow-enhanced-mr on qiba-knee-enhanced-rigid'
+                & $RunnerExe check-source --allow-enhanced-mr $EnhRigidPhantom
+                if ($LASTEXITCODE -ne 0) {
+                    throw "pride-runner.exe check-source --allow-enhanced-mr failed for $EnhRigidPhantom (exit $LASTEXITCODE)"
+                }
+
+                # Negative control: default registration=for-identity must fail closed on distinct FrameOfReferenceUID.
+                $NegForBase = 'C:\replay\qiba-msk-enh-for-neg'
+                if (Test-Path -LiteralPath $NegForBase) {
+                    Remove-Item -LiteralPath $NegForBase -Recurse -Force
+                }
+                New-Item -ItemType Directory -Force $NegForBase | Out-Null
+                $NegForOut = Join-Path $NegForBase 'out'
+                $NegForArgs = @(
+                    'replay',
+                    '--manifest', $ManifestPath,
+                    '--input-dir', $EnhRigidPhantom,
+                    '--output-dir', $NegForOut
+                )
+                if ($SkipRamCheck) { $NegForArgs += '--skip-ram-check' }
+                '--- Negative control: qiba-msk registration=for-identity must fail closed on distinct FrameOfReferenceUID'
+                $ErrorActionPreference = 'Continue'
+                $NegForOutput = & $RunnerExe @NegForArgs 2>&1 | Out-String
+                $NegForExit = $LASTEXITCODE
+                $ErrorActionPreference = 'Stop'
+                if ($NegForExit -eq 0) {
+                    throw "qiba-msk registration=for-identity unexpectedly succeeded on distinct FrameOfReferenceUID fixture: $NegForOutput"
+                }
+                if ($NegForOutput -notmatch 'FrameOfReferenceUID mismatch') {
+                    throw "qiba-msk registration=for-identity failed for an unexpected reason (exit $NegForExit): $NegForOutput"
+                }
+                if ((Test-Path -LiteralPath $NegForOut) -and @(Get-ChildItem -LiteralPath $NegForOut -Force).Count -gt 0) {
+                    throw "qiba-msk failed for-identity negative control left published files in $NegForOut"
+                }
+                "Negative control passed: registration=for-identity rejected distinct FrameOfReferenceUID (exit $NegForExit)."
+
+                # Positive check: multi-frame Enhanced MR + registration=rigid recovers +6 mm AP shift.
+                $RigidBase = 'C:\replay\qiba-msk-enh-rigid'
+                if (Test-Path -LiteralPath $RigidBase) {
+                    Remove-Item -LiteralPath $RigidBase -Recurse -Force
+                }
+                New-Item -ItemType Directory -Force $RigidBase | Out-Null
+                $RigidOut = Join-Path $RigidBase 'out'
+                $RigidWork = "$RigidOut.work"
+                $RigidArgs = @(
+                    'replay',
+                    '--manifest', $ManifestPath,
+                    '--input-dir', $EnhRigidPhantom,
+                    '--output-dir', $RigidOut
+                )
+                if ($SkipRamCheck) { $RigidArgs += '--skip-ram-check' }
+                # Trailing positional options MUST follow all flags (clap trailing_var_arg).
+                $RigidArgs += 'registration=rigid'
+
+                '--- Positive check: full pride-runner.exe replay for qiba-msk Enhanced MR + registration=rigid (none)'
+                $RigidSw = [Diagnostics.Stopwatch]::StartNew()
+                & $RunnerExe @RigidArgs
+                $RigidExit = $LASTEXITCODE
+                $RigidSw.Stop()
+                if ($RigidExit -ne 0) {
+                    $RigidFailSummary = Join-Path $RigidWork 'job-summary.json'
+                    if (Test-Path -LiteralPath $RigidFailSummary -PathType Leaf) {
+                        Write-Host '--- Failure job-summary.json (Enhanced MR + rigid) ---'
+                        Get-Content -LiteralPath $RigidFailSummary
+                    }
+                    throw "qiba-msk Enhanced MR + registration=rigid replay failed with exit code $RigidExit after $([math]::Round($RigidSw.Elapsed.TotalSeconds, 1))s"
+                }
+                $RigidAll = @(Get-ChildItem -LiteralPath $RigidOut -Force)
+                $RigidNames = @($RigidAll | Where-Object { -not $_.PSIsContainer } | ForEach-Object { $_.Name } | Sort-Object)
+                if (($RigidNames -join ',') -ne ($ExpectedQibaNames -join ',')) {
+                    throw "Unexpected qiba-msk Enhanced MR rigid published files: expected [$($ExpectedQibaNames -join ', ')], got [$($RigidNames -join ', ')]"
+                }
+                $RigidSummary = Get-Content -LiteralPath (Join-Path $RigidWork 'job-summary.json') -Raw -Encoding UTF8 | ConvertFrom-Json
+                if ($RigidSummary.status -ne 'succeeded' -or $RigidSummary.app_id -ne 'qiba-msk' -or [int]$RigidSummary.input_series_count -ne 3 -or [int]$RigidSummary.published_file_count -ne 7) {
+                    throw "Unexpected qiba-msk Enhanced MR rigid job-summary: $($RigidSummary | ConvertTo-Json -Compress)"
+                }
+                if ($RigidSummary.metrics.registration -ne 'rigid' -or $RigidSummary.metrics.seg_model -ne 'goyal_sagittal') {
+                    throw "Unexpected qiba-msk Enhanced MR rigid options: $($RigidSummary.metrics | ConvertTo-Json -Compress)"
+                }
+                $NccBefore = [double]$RigidSummary.metrics.rigid_ncc_before
+                $NccAfter = [double]$RigidSummary.metrics.rigid_ncc_after
+                $OverlapFrac = [double]$RigidSummary.metrics.rigid_overlap_fraction
+                $T2NccAfter = [double]$RigidSummary.metrics.t2_rigid_ncc_after
+                $T2OverlapFrac = [double]$RigidSummary.metrics.t2_rigid_overlap_fraction
+                $TyMm = [double]$RigidSummary.metrics.rigid_translation_mm[1]
+                if ($NccAfter -lt 0.90 -or $NccAfter -le $NccBefore -or $OverlapFrac -lt 0.75 -or $T2NccAfter -lt 0.90 -or $T2OverlapFrac -lt 0.75 -or [math]::Abs($TyMm - 6.0) -gt 1.5) {
+                    throw "qiba-msk Enhanced MR rigid registration quality out of bounds: ncc=$NccBefore->$NccAfter, overlap=$OverlapFrac, t2_ncc=$T2NccAfter, t2_overlap=$T2OverlapFrac, ty=$TyMm mm (expected ~6.0 mm)"
+                }
+                $RigidMetrics = Get-Content -LiteralPath (Join-Path $RigidWork 'qiba-msk-metrics.json') -Raw -Encoding UTF8 | ConvertFrom-Json
+                $RigidT1rho = @($RigidMetrics.t1rho_compartments | Where-Object { $_.name -eq 'Whole Cartilage' }) | Select-Object -First 1
+                $RigidT2 = @($RigidMetrics.t2_compartments | Where-Object { $_.name -eq 'Whole Cartilage' }) | Select-Object -First 1
+                if ($null -eq $RigidT1rho -or [int]$RigidT1rho.valid_fit_count -le 0 -or $null -eq $RigidT2 -or [int]$RigidT2.valid_fit_count -le 0) {
+                    throw "qiba-msk Enhanced MR rigid metrics missing valid Whole Cartilage fits"
+                }
+                if ([double]$RigidT1rho.mean_ms -lt 41.0 -or [double]$RigidT1rho.mean_ms -gt 43.0 -or [double]$RigidT1rho.mean_r2 -lt 0.99 -or [double]$RigidT1rho.valid_fit_fraction -lt 0.99) {
+                    throw "qiba-msk Enhanced MR rigid T1rho fit out of bounds: mean=$($RigidT1rho.mean_ms), r2=$($RigidT1rho.mean_r2), frac=$($RigidT1rho.valid_fit_fraction)"
+                }
+                if ([double]$RigidT2.mean_ms -lt 31.0 -or [double]$RigidT2.mean_ms -gt 33.0 -or [double]$RigidT2.mean_r2 -lt 0.99 -or [double]$RigidT2.valid_fit_fraction -lt 0.99) {
+                    throw "qiba-msk Enhanced MR rigid T2 fit out of bounds: mean=$($RigidT2.mean_ms), r2=$($RigidT2.mean_r2), frac=$($RigidT2.valid_fit_fraction)"
+                }
+                '--- Geometry check: verifying physical LPS centroid of Enhanced MR + rigid S01 cartilage mask'
+                & $VerifierExe --verify-qiba-mask $RigidOut '0.0,-15.09,-2.29' 4.0
+                if ($LASTEXITCODE -ne 0) {
+                    throw "Physical LPS cartilage mask centroid verification failed for qiba-msk Enhanced MR + rigid output (exit $LASTEXITCODE)"
+                }
+                "Real qiba-msk Enhanced MR + registration=rigid replay ($SystemRuntime) succeeded in $([math]::Round($RigidSw.Elapsed.TotalSeconds, 1))s: NCC=$([math]::Round($NccBefore, 3))->$([math]::Round($NccAfter, 3)), ty=$([math]::Round($TyMm, 2)) mm, T1rho=$([math]::Round([double]$RigidT1rho.mean_ms, 2)) ms, T2=$([math]::Round([double]$RigidT2.mean_ms, 2)) ms."
+            }
         }
         else {
             "Real qiba-msk replay ($SystemRuntime) succeeded in $([math]::Round($Sw.Elapsed.TotalSeconds, 1))s: $($PublishedDicoms.Count) DICOMs, T1rho=$T1rhoValid/$T1rhoRoi (mean $([math]::Round([double]$WholeT1rho.mean_ms, 2)) ms)."

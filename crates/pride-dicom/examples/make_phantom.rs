@@ -16,7 +16,8 @@ use dicom::object::{open_file, FileMetaTableBuilder, InMemDicomObject};
 use pride_dicom::encode::{format_ds, QuantitativeRescale};
 use pride_dicom::grid::{cross, dot, norm, NiftiVolume};
 use pride_dicom::philips::{
-    PHILIPS_MR_GROUP, PHILIPS_MR_IMAGING_DD_001, PHILIPS_MR_SCALE_INTERCEPT, PHILIPS_MR_SCALE_SLOPE,
+    private_tag, PHILIPS_MR_GROUP, PHILIPS_MR_IMAGING_DD_001, PHILIPS_MR_SCALE_INTERCEPT,
+    PHILIPS_MR_SCALE_SLOPE,
 };
 use pride_dicom::{CLASSIC_MR_IMAGE_STORAGE, ENHANCED_MR_IMAGE_STORAGE};
 
@@ -59,6 +60,7 @@ struct GenerateArgs {
     enhanced_mr: bool,
     dwi: bool,
     qiba_msk: bool,
+    qiba_msk_enhanced_rigid: bool,
 }
 
 fn parse_triple_usize(raw: &str) -> Result<[usize; 3], String> {
@@ -1322,6 +1324,569 @@ fn generate_qiba_msk_phantom(cfg: &GenerateArgs) -> Result<(), Box<dyn Error>> {
     Ok(())
 }
 
+struct EnhancedSagittalFrame {
+    ipp_lps: [f64; 3],
+    echo_time_ms: f64,
+    echo_number: Option<i64>,
+    trigger_time_ms: Option<f64>,
+    in_stack_pos: u32,
+    temporal_idx: u32,
+    scale_slope: f64,
+    pixels: Vec<u16>,
+}
+
+/// Write a minimal synthetic multi-frame Enhanced MR (`1.2.840.10008.5.1.4.1.1.4.1`) E2E fixture
+/// series with dimension organization, MR image frame type, per-frame plane/echo/timing groups,
+/// and Philips private `ScaleSlope` tags.
+#[allow(clippy::too_many_arguments)]
+fn write_philips_enhanced_sagittal_series(
+    path: &Path,
+    study_uid: &str,
+    series_uid: &str,
+    series_desc: &str,
+    series_number: u32,
+    frame_uid: &str,
+    sop_uid: &str,
+    nx: usize,
+    ny: usize,
+    pixel_spacing_mm: f64,
+    slice_thickness_mm: f64,
+    frames: &[EnhancedSagittalFrame],
+) -> Result<(), Box<dyn Error>> {
+    let rows_u16 = u16::try_from(ny).map_err(|_| "rows exceed u16::MAX")?;
+    let cols_u16 = u16::try_from(nx).map_err(|_| "columns exceed u16::MAX")?;
+    let dim_org_uid = format!("{series_uid}.9");
+    validate_dicom_uid(&dim_org_uid, "DimensionOrganizationUID")?;
+    let mut obj = InMemDicomObject::new_empty();
+    put_str(
+        &mut obj,
+        tags::SOP_CLASS_UID,
+        VR::UI,
+        ENHANCED_MR_IMAGE_STORAGE,
+    );
+    put_str(&mut obj, tags::SOP_INSTANCE_UID, VR::UI, sop_uid);
+    put_str(&mut obj, tags::STUDY_INSTANCE_UID, VR::UI, study_uid);
+    put_str(&mut obj, tags::SERIES_INSTANCE_UID, VR::UI, series_uid);
+    put_str(&mut obj, tags::FRAME_OF_REFERENCE_UID, VR::UI, frame_uid);
+    put_str(&mut obj, tags::MODALITY, VR::CS, "MR");
+    put_str(&mut obj, tags::MANUFACTURER, VR::LO, "Philips");
+    put_str(&mut obj, tags::PATIENT_ID, VR::LO, "PHANTOM_QIBA_ENH");
+    put_str(&mut obj, tags::PATIENT_NAME, VR::PN, "PHANTOM^KNEE^ENH");
+    put_str(&mut obj, tags::PATIENT_BIRTH_DATE, VR::DA, "");
+    put_str(&mut obj, tags::PATIENT_SEX, VR::CS, "O");
+    put_str(&mut obj, tags::PATIENT_POSITION, VR::CS, "FFS");
+    put_str(&mut obj, tags::IMAGE_LATERALITY, VR::CS, "R");
+    put_str(&mut obj, tags::STUDY_DATE, VR::DA, "20260101");
+    put_str(&mut obj, tags::STUDY_TIME, VR::TM, "120000");
+    put_str(&mut obj, tags::STUDY_ID, VR::SH, "QIBAENH");
+    put_str(&mut obj, tags::ACCESSION_NUMBER, VR::SH, "");
+    put_str(&mut obj, tags::REFERRING_PHYSICIAN_NAME, VR::PN, "");
+    put_str(
+        &mut obj,
+        tags::IMAGE_TYPE,
+        VR::CS,
+        "ORIGINAL\\PRIMARY\\M_FFE\\NONE",
+    );
+    put_str(&mut obj, tags::PIXEL_PRESENTATION, VR::CS, "MONOCHROME");
+    put_str(&mut obj, tags::VOLUMETRIC_PROPERTIES, VR::CS, "VOLUME");
+    put_str(
+        &mut obj,
+        tags::VOLUME_BASED_CALCULATION_TECHNIQUE,
+        VR::CS,
+        "NONE",
+    );
+    put_str(&mut obj, tags::COMPLEX_IMAGE_COMPONENT, VR::CS, "MAGNITUDE");
+    put_str(&mut obj, tags::ACQUISITION_CONTRAST, VR::CS, "UNKNOWN");
+    put_str(&mut obj, tags::SCANNING_SEQUENCE, VR::CS, "GR");
+    put_str(&mut obj, tags::SEQUENCE_VARIANT, VR::CS, "SP");
+    put_str(&mut obj, tags::SCAN_OPTIONS, VR::CS, "");
+    put_str(&mut obj, tags::MR_ACQUISITION_TYPE, VR::CS, "3D");
+    put_str(&mut obj, tags::SERIES_DESCRIPTION, VR::LO, series_desc);
+    put_str(&mut obj, tags::PROTOCOL_NAME, VR::LO, series_desc);
+    put_str(
+        &mut obj,
+        tags::SERIES_NUMBER,
+        VR::IS,
+        series_number.to_string(),
+    );
+    put_str(&mut obj, tags::INSTANCE_NUMBER, VR::IS, "1");
+    put_str(
+        &mut obj,
+        tags::NUMBER_OF_FRAMES,
+        VR::IS,
+        frames.len().to_string(),
+    );
+    put_u16(&mut obj, tags::ROWS, rows_u16);
+    put_u16(&mut obj, tags::COLUMNS, cols_u16);
+    put_u16(&mut obj, tags::SAMPLES_PER_PIXEL, 1);
+    put_u16(&mut obj, tags::BITS_ALLOCATED, 16);
+    put_u16(&mut obj, tags::BITS_STORED, 16);
+    put_u16(&mut obj, tags::HIGH_BIT, 15);
+    put_u16(&mut obj, tags::PIXEL_REPRESENTATION, 0);
+    put_str(
+        &mut obj,
+        tags::PHOTOMETRIC_INTERPRETATION,
+        VR::CS,
+        "MONOCHROME2",
+    );
+
+    // Multi-frame Dimension Module (PS3.3 C.7.6.17): index InStackPositionNumber & TemporalPositionIndex.
+    let mut dim_org = InMemDicomObject::new_empty();
+    put_str(
+        &mut dim_org,
+        tags::DIMENSION_ORGANIZATION_UID,
+        VR::UI,
+        &dim_org_uid,
+    );
+    obj.put_element(DataElement::new(
+        tags::DIMENSION_ORGANIZATION_SEQUENCE,
+        VR::SQ,
+        DataSetSequence::from(vec![dim_org]),
+    ));
+    let mut dim_slice = InMemDicomObject::new_empty();
+    put_str(
+        &mut dim_slice,
+        tags::DIMENSION_ORGANIZATION_UID,
+        VR::UI,
+        &dim_org_uid,
+    );
+    dim_slice.put_element(DataElement::new(
+        tags::DIMENSION_INDEX_POINTER,
+        VR::AT,
+        PrimitiveValue::Tags(vec![tags::IN_STACK_POSITION_NUMBER].into()),
+    ));
+    dim_slice.put_element(DataElement::new(
+        tags::FUNCTIONAL_GROUP_POINTER,
+        VR::AT,
+        PrimitiveValue::Tags(vec![tags::FRAME_CONTENT_SEQUENCE].into()),
+    ));
+    let mut dim_temp = InMemDicomObject::new_empty();
+    put_str(
+        &mut dim_temp,
+        tags::DIMENSION_ORGANIZATION_UID,
+        VR::UI,
+        &dim_org_uid,
+    );
+    dim_temp.put_element(DataElement::new(
+        tags::DIMENSION_INDEX_POINTER,
+        VR::AT,
+        PrimitiveValue::Tags(vec![tags::TEMPORAL_POSITION_INDEX].into()),
+    ));
+    dim_temp.put_element(DataElement::new(
+        tags::FUNCTIONAL_GROUP_POINTER,
+        VR::AT,
+        PrimitiveValue::Tags(vec![tags::FRAME_CONTENT_SEQUENCE].into()),
+    ));
+    obj.put_element(DataElement::new(
+        tags::DIMENSION_INDEX_SEQUENCE,
+        VR::SQ,
+        DataSetSequence::from(vec![dim_slice, dim_temp]),
+    ));
+
+    let mut shared = InMemDicomObject::new_empty();
+    let mut frame_type = InMemDicomObject::new_empty();
+    put_str(
+        &mut frame_type,
+        tags::FRAME_TYPE,
+        VR::CS,
+        "ORIGINAL\\PRIMARY\\M_FFE\\NONE",
+    );
+    put_str(
+        &mut frame_type,
+        tags::PIXEL_PRESENTATION,
+        VR::CS,
+        "MONOCHROME",
+    );
+    put_str(
+        &mut frame_type,
+        tags::VOLUMETRIC_PROPERTIES,
+        VR::CS,
+        "VOLUME",
+    );
+    put_str(
+        &mut frame_type,
+        tags::VOLUME_BASED_CALCULATION_TECHNIQUE,
+        VR::CS,
+        "NONE",
+    );
+    put_str(
+        &mut frame_type,
+        tags::COMPLEX_IMAGE_COMPONENT,
+        VR::CS,
+        "MAGNITUDE",
+    );
+    put_str(
+        &mut frame_type,
+        tags::ACQUISITION_CONTRAST,
+        VR::CS,
+        "UNKNOWN",
+    );
+    shared.put_element(DataElement::new(
+        tags::MR_IMAGE_FRAME_TYPE_SEQUENCE,
+        VR::SQ,
+        DataSetSequence::from(vec![frame_type]),
+    ));
+    let mut ori = InMemDicomObject::new_empty();
+    put_str(
+        &mut ori,
+        tags::IMAGE_ORIENTATION_PATIENT,
+        VR::DS,
+        "0\\1\\0\\0\\0\\-1",
+    );
+    shared.put_element(DataElement::new(
+        tags::PLANE_ORIENTATION_SEQUENCE,
+        VR::SQ,
+        DataSetSequence::from(vec![ori]),
+    ));
+    let mut pm = InMemDicomObject::new_empty();
+    let ps = format!(
+        "{}\\{}",
+        format_ds(pixel_spacing_mm),
+        format_ds(pixel_spacing_mm)
+    );
+    let st = format_ds(slice_thickness_mm);
+    put_str(&mut pm, tags::PIXEL_SPACING, VR::DS, &ps);
+    put_str(&mut pm, tags::SLICE_THICKNESS, VR::DS, &st);
+    put_str(&mut pm, tags::SPACING_BETWEEN_SLICES, VR::DS, &st);
+    shared.put_element(DataElement::new(
+        tags::PIXEL_MEASURES_SEQUENCE,
+        VR::SQ,
+        DataSetSequence::from(vec![pm]),
+    ));
+    let mut timing = InMemDicomObject::new_empty();
+    timing.put_element(DataElement::new(
+        tags::REPETITION_TIME,
+        VR::FD,
+        PrimitiveValue::from(18.0_f64),
+    ));
+    put_u16(&mut timing, tags::ECHO_TRAIN_LENGTH, 1);
+    shared.put_element(DataElement::new(
+        tags::MR_TIMING_AND_RELATED_PARAMETERS_SEQUENCE,
+        VR::SQ,
+        DataSetSequence::from(vec![timing]),
+    ));
+    obj.put_element(DataElement::new(
+        tags::SHARED_FUNCTIONAL_GROUPS_SEQUENCE,
+        VR::SQ,
+        DataSetSequence::from(vec![shared]),
+    ));
+
+    let mut all_pixels = Vec::with_capacity(nx * ny * frames.len());
+    let mut per_frames = Vec::with_capacity(frames.len());
+    for frame in frames {
+        all_pixels.extend_from_slice(&frame.pixels);
+        let mut pf = InMemDicomObject::new_empty();
+        let mut pos = InMemDicomObject::new_empty();
+        put_str(
+            &mut pos,
+            tags::IMAGE_POSITION_PATIENT,
+            VR::DS,
+            format!(
+                "{}\\{}\\{}",
+                format_ds(frame.ipp_lps[0]),
+                format_ds(frame.ipp_lps[1]),
+                format_ds(frame.ipp_lps[2])
+            ),
+        );
+        pf.put_element(DataElement::new(
+            tags::PLANE_POSITION_SEQUENCE,
+            VR::SQ,
+            DataSetSequence::from(vec![pos]),
+        ));
+        let mut fc = InMemDicomObject::new_empty();
+        put_str(&mut fc, tags::STACK_ID, VR::SH, "1");
+        fc.put_element(DataElement::new(
+            tags::IN_STACK_POSITION_NUMBER,
+            VR::UL,
+            PrimitiveValue::from(frame.in_stack_pos),
+        ));
+        fc.put_element(DataElement::new(
+            tags::TEMPORAL_POSITION_INDEX,
+            VR::UL,
+            PrimitiveValue::from(frame.temporal_idx),
+        ));
+        fc.put_element(DataElement::new(
+            tags::DIMENSION_INDEX_VALUES,
+            VR::UL,
+            PrimitiveValue::U32(vec![frame.in_stack_pos, frame.temporal_idx].into()),
+        ));
+        pf.put_element(DataElement::new(
+            tags::FRAME_CONTENT_SEQUENCE,
+            VR::SQ,
+            DataSetSequence::from(vec![fc]),
+        ));
+        let mut me = InMemDicomObject::new_empty();
+        me.put_element(DataElement::new(
+            tags::EFFECTIVE_ECHO_TIME,
+            VR::FD,
+            PrimitiveValue::from(frame.echo_time_ms),
+        ));
+        if let Some(en) = frame.echo_number {
+            put_str(&mut me, tags::ECHO_NUMBERS, VR::IS, en.to_string());
+        }
+        pf.put_element(DataElement::new(
+            tags::MR_ECHO_SEQUENCE,
+            VR::SQ,
+            DataSetSequence::from(vec![me]),
+        ));
+        if let Some(tsl) = frame.trigger_time_ms {
+            let mut cs = InMemDicomObject::new_empty();
+            cs.put_element(DataElement::new(
+                tags::NOMINAL_CARDIAC_TRIGGER_DELAY_TIME,
+                VR::FD,
+                PrimitiveValue::from(tsl),
+            ));
+            pf.put_element(DataElement::new(
+                tags::CARDIAC_SYNCHRONIZATION_SEQUENCE,
+                VR::SQ,
+                DataSetSequence::from(vec![cs]),
+            ));
+        }
+        let mut xform = InMemDicomObject::new_empty();
+        put_str(&mut xform, tags::RESCALE_SLOPE, VR::DS, "1");
+        put_str(&mut xform, tags::RESCALE_INTERCEPT, VR::DS, "0");
+        put_str(&mut xform, tags::RESCALE_TYPE, VR::LO, "US");
+        pf.put_element(DataElement::new(
+            tags::PIXEL_VALUE_TRANSFORMATION_SEQUENCE,
+            VR::SQ,
+            DataSetSequence::from(vec![xform]),
+        ));
+        // Per-frame Philips private FP scaling (`FP = (SV * RS + RI) / (RS * SS)`).
+        put_str(
+            &mut pf,
+            Tag(PHILIPS_MR_GROUP, 0x0010),
+            VR::LO,
+            PHILIPS_MR_IMAGING_DD_001,
+        );
+        pf.put_element(DataElement::new(
+            private_tag(PHILIPS_MR_GROUP, 0x10, PHILIPS_MR_SCALE_INTERCEPT),
+            VR::FL,
+            PrimitiveValue::from(0.0_f32),
+        ));
+        pf.put_element(DataElement::new(
+            private_tag(PHILIPS_MR_GROUP, 0x10, PHILIPS_MR_SCALE_SLOPE),
+            VR::FL,
+            PrimitiveValue::from(frame.scale_slope as f32),
+        ));
+        per_frames.push(pf);
+    }
+    obj.put_element(DataElement::new(
+        tags::PER_FRAME_FUNCTIONAL_GROUPS_SEQUENCE,
+        VR::SQ,
+        DataSetSequence::from(per_frames),
+    ));
+    obj.put_element(DataElement::new(
+        tags::PIXEL_DATA,
+        VR::OW,
+        PrimitiveValue::U16(all_pixels.into()),
+    ));
+
+    obj.with_meta(
+        FileMetaTableBuilder::new()
+            .transfer_syntax(uids::EXPLICIT_VR_LITTLE_ENDIAN)
+            .media_storage_sop_class_uid(ENHANCED_MR_IMAGE_STORAGE)
+            .media_storage_sop_instance_uid(sop_uid),
+    )?
+    .write_to_file(path)?;
+    Ok(())
+}
+
+/// Generate a 3-series multi-frame Enhanced MR (`1.2.840.10008.5.1.4.1.1.4.1`) sagittal knee
+/// phantom with distinct `FrameOfReferenceUID`s between DESS and MAPSS and a `+6.0 mm` AP shift
+/// on DESS so `registration=for-identity` fails closed and `registration=rigid` recovers the
+/// alignment back onto the unshifted MAPSS knee coordinates.
+fn generate_qiba_msk_enhanced_rigid_phantom(cfg: &GenerateArgs) -> Result<(), Box<dyn Error>> {
+    let dess_nx = 128usize;
+    let dess_ny = 128usize;
+    let dess_nz = 4usize;
+    let dess_px_mm = 1.25_f64;
+    let dess_dz_mm = 1.5_f64;
+    let dess_ap_shift_mm = 6.0_f64;
+
+    let mapss_nx = 64usize;
+    let mapss_ny = 64usize;
+    let mapss_nz = 2usize;
+    let mapss_px_mm = 2.5_f64;
+    let mapss_dz_mm = 3.0_f64;
+
+    let dess_uid = format!("{}.10", cfg.series_uid);
+    let t1rho_uid = format!("{}.20", cfg.series_uid);
+    let t2_uid = format!("{}.30", cfg.series_uid);
+    let dess_sop = format!("{dess_uid}.1");
+    let t1rho_sop = format!("{t1rho_uid}.1");
+    let t2_sop = format!("{t2_uid}.1");
+    let dess_for_uid = format!("{}.1", cfg.frame_uid);
+    let mapss_for_uid = format!("{}.2", cfg.frame_uid);
+
+    validate_dicom_uid(&cfg.study_uid, "StudyInstanceUID")?;
+    validate_dicom_uid(&cfg.frame_uid, "FrameOfReferenceUID base")?;
+    validate_dicom_uid(&dess_for_uid, "DESS FrameOfReferenceUID")?;
+    validate_dicom_uid(&mapss_for_uid, "MAPSS FrameOfReferenceUID")?;
+    validate_dicom_uid(&cfg.series_uid, "SeriesInstanceUID base")?;
+    validate_dicom_uid(&dess_uid, "DESS SeriesInstanceUID")?;
+    validate_dicom_uid(&t1rho_uid, "MAPSS T1rho SeriesInstanceUID")?;
+    validate_dicom_uid(&t2_uid, "MAPSS T2 SeriesInstanceUID")?;
+    validate_dicom_uid(&dess_sop, "DESS SOPInstanceUID")?;
+    validate_dicom_uid(&t1rho_sop, "MAPSS T1rho SOPInstanceUID")?;
+    validate_dicom_uid(&t2_sop, "MAPSS T2 SOPInstanceUID")?;
+
+    fs::create_dir_all(&cfg.output_dir)?;
+
+    // 1. Multi-frame Enhanced MR 2-echo DESS (shifted +6.0 mm AP in LPS, distinct FoR).
+    let mut dess_frames = Vec::with_capacity(dess_nz * 2);
+    for (ei, &(te_ms, echo_scale, ss)) in [(7.5_f64, 1.0_f64, 2.0_f64), (42.5, 0.55, 1.5)]
+        .iter()
+        .enumerate()
+    {
+        for k in 0..dess_nz {
+            let x_lps = 2.25 - (k as f64) * dess_dz_mm;
+            let mut pixels = Vec::with_capacity(dess_nx * dess_ny);
+            for r in 0..dess_ny {
+                let v = (r as f64 + 0.5) / (dess_ny as f64);
+                for c in 0..dess_nx {
+                    let u = (c as f64 + 0.5) / (dess_nx as f64);
+                    let fp = synthetic_sagittal_knee_dess_signal(u, v) * echo_scale;
+                    pixels.push((fp * ss).clamp(0.0, 65000.0).round() as u16);
+                }
+            }
+            dess_frames.push(EnhancedSagittalFrame {
+                ipp_lps: [x_lps, -80.0 + dess_ap_shift_mm, 80.0],
+                echo_time_ms: te_ms,
+                echo_number: Some((ei + 1) as i64),
+                trigger_time_ms: None,
+                in_stack_pos: (k + 1) as u32,
+                temporal_idx: (ei + 1) as u32,
+                scale_slope: ss,
+                pixels,
+            });
+        }
+    }
+    write_philips_enhanced_sagittal_series(
+        &cfg.output_dir.join("dess_enhanced.dcm"),
+        &cfg.study_uid,
+        &dess_uid,
+        "3D_qDESS_sag",
+        1,
+        &dess_for_uid,
+        &dess_sop,
+        dess_nx,
+        dess_ny,
+        dess_px_mm,
+        dess_dz_mm,
+        &dess_frames,
+    )?;
+
+    // 2. Multi-frame Enhanced MR 4-TSL MAPSS T1rho (unshifted knee geometry, distinct FoR).
+    let mut t1rho_frames = Vec::with_capacity(mapss_nz * 4);
+    for (ti, &(tsl_ms, ss)) in [(0.0_f64, 1.0_f64), (10.0, 3.0), (40.0, 1.5), (80.0, 4.0)]
+        .iter()
+        .enumerate()
+    {
+        for k in 0..mapss_nz {
+            let x_lps = 1.5 - (k as f64) * mapss_dz_mm;
+            let mut pixels = Vec::with_capacity(mapss_nx * mapss_ny);
+            for r in 0..mapss_ny {
+                let v = (r as f64 + 0.5) / (mapss_ny as f64);
+                for c in 0..mapss_nx {
+                    let u = (c as f64 + 0.5) / (mapss_nx as f64);
+                    // Preserve background/foreground contrast for NCC rigid registration while
+                    // keeping non-zero decay inside the leg silhouette.
+                    let raw = synthetic_sagittal_knee_dess_signal(u, v);
+                    let base = if raw <= 10.0 { raw } else { raw + 120.0 };
+                    let t1rho_ms = if in_synthetic_knee_joint_zone(u, v) {
+                        42.0_f64
+                    } else {
+                        110.0_f64
+                    };
+                    let fp = base * (-tsl_ms / t1rho_ms).exp();
+                    pixels.push((fp * ss).clamp(0.0, 65000.0).round() as u16);
+                }
+            }
+            t1rho_frames.push(EnhancedSagittalFrame {
+                ipp_lps: [x_lps, -79.375, 79.375],
+                echo_time_ms: 6.0,
+                echo_number: None,
+                trigger_time_ms: Some(tsl_ms),
+                in_stack_pos: (k + 1) as u32,
+                temporal_idx: (ti + 1) as u32,
+                scale_slope: ss,
+                pixels,
+            });
+        }
+    }
+    write_philips_enhanced_sagittal_series(
+        &cfg.output_dir.join("t1rho_enhanced.dcm"),
+        &cfg.study_uid,
+        &t1rho_uid,
+        "MAPSS_T1rho_sag",
+        2,
+        &mapss_for_uid,
+        &t1rho_sop,
+        mapss_nx,
+        mapss_ny,
+        mapss_px_mm,
+        mapss_dz_mm,
+        &t1rho_frames,
+    )?;
+
+    // 3. Multi-frame Enhanced MR 4-TE MAPSS T2 (unshifted knee geometry, distinct FoR).
+    let mut t2_frames = Vec::with_capacity(mapss_nz * 4);
+    for (ti, &(te_ms, ss)) in [(0.0_f64, 1.0_f64), (12.0, 3.0), (24.0, 1.5), (48.0, 4.0)]
+        .iter()
+        .enumerate()
+    {
+        for k in 0..mapss_nz {
+            let x_lps = 1.5 - (k as f64) * mapss_dz_mm;
+            let mut pixels = Vec::with_capacity(mapss_nx * mapss_ny);
+            for r in 0..mapss_ny {
+                let v = (r as f64 + 0.5) / (mapss_ny as f64);
+                for c in 0..mapss_nx {
+                    let u = (c as f64 + 0.5) / (mapss_nx as f64);
+                    let raw = synthetic_sagittal_knee_dess_signal(u, v);
+                    let base = if raw <= 10.0 { raw } else { raw + 120.0 };
+                    let t2_ms = if in_synthetic_knee_joint_zone(u, v) {
+                        32.0_f64
+                    } else {
+                        95.0_f64
+                    };
+                    let fp = base * (-te_ms / t2_ms).exp();
+                    pixels.push((fp * ss).clamp(0.0, 65000.0).round() as u16);
+                }
+            }
+            t2_frames.push(EnhancedSagittalFrame {
+                ipp_lps: [x_lps, -79.375, 79.375],
+                echo_time_ms: te_ms,
+                echo_number: None,
+                trigger_time_ms: None,
+                in_stack_pos: (k + 1) as u32,
+                temporal_idx: (ti + 1) as u32,
+                scale_slope: ss,
+                pixels,
+            });
+        }
+    }
+    write_philips_enhanced_sagittal_series(
+        &cfg.output_dir.join("t2_enhanced.dcm"),
+        &cfg.study_uid,
+        &t2_uid,
+        "MAPSS_T2_sag",
+        3,
+        &mapss_for_uid,
+        &t2_sop,
+        mapss_nx,
+        mapss_ny,
+        mapss_px_mm,
+        mapss_dz_mm,
+        &t2_frames,
+    )?;
+
+    println!(
+        "Generated QIBA MSK Enhanced MR rigid-registration phantom (3 multi-frame Enhanced MR files, DESS shifted +{dess_ap_shift_mm:.1} mm AP with distinct FrameOfReferenceUID) in {}",
+        cfg.output_dir.display()
+    );
+    Ok(())
+}
+
 #[derive(Debug, Clone, Copy)]
 struct MeasuredGeometry {
     centroid_lps_mm: [f64; 3],
@@ -1895,15 +2460,16 @@ fn main() -> Result<(), Box<dyn Error>> {
     let mut from_nifti: Option<PathBuf> = None;
     let mut output_dir: Option<PathBuf> = None;
     let mut series_description = "T1W_3D_PHANTOM".to_string();
-    let mut study_uid = "2.25.1000000000000000000000000000000000001".to_string();
-    let mut series_uid = "2.25.1000000000000000000000000000000000002".to_string();
-    let mut frame_uid = "2.25.1000000000000000000000000000000000003".to_string();
+    let mut study_uid: Option<String> = None;
+    let mut series_uid: Option<String> = None;
+    let mut frame_uid: Option<String> = None;
     let mut dims = [32usize, 32, 32];
     let mut spacing_mm = [1.0_f64, 1.0, 1.0];
     let mut origin_lps_mm = [-16.0_f64, -16.0, -16.0];
     let mut enhanced_mr = false;
     let mut dwi = false;
     let mut qiba_msk = false;
+    let mut qiba_msk_enhanced_rigid = false;
     let mut geom_flags_used = false;
     let mut series_desc_used = false;
 
@@ -1925,6 +2491,11 @@ fn main() -> Result<(), Box<dyn Error>> {
             i += 1;
             continue;
         }
+        if flag == "--qiba-msk-enhanced-rigid" {
+            qiba_msk_enhanced_rigid = true;
+            i += 1;
+            continue;
+        }
         let next = args
             .get(i + 1)
             .ok_or_else(|| format!("missing value for {flag}"))?;
@@ -1935,9 +2506,9 @@ fn main() -> Result<(), Box<dyn Error>> {
                 series_description = next.clone();
                 series_desc_used = true;
             }
-            "--study-uid" => study_uid = next.clone(),
-            "--series-uid" => series_uid = next.clone(),
-            "--frame-uid" => frame_uid = next.clone(),
+            "--study-uid" => study_uid = Some(next.clone()),
+            "--series-uid" => series_uid = Some(next.clone()),
+            "--frame-uid" => frame_uid = Some(next.clone()),
             "--dims" => {
                 dims = parse_triple_usize(next)?;
                 geom_flags_used = true;
@@ -1955,13 +2526,32 @@ fn main() -> Result<(), Box<dyn Error>> {
         i += 2;
     }
 
+    // Use distinct default Study/Series/FoR UIDs for `--qiba-msk-enhanced-rigid` so Classic and
+    // Enhanced fixtures never collide on UIDs if loaded into the same PACS/archive.
+    let (default_study, default_series, default_frame) = if qiba_msk_enhanced_rigid {
+        (
+            "2.25.1000000000000000000000000000000000011",
+            "2.25.1000000000000000000000000000000000012",
+            "2.25.1000000000000000000000000000000000013",
+        )
+    } else {
+        (
+            "2.25.1000000000000000000000000000000000001",
+            "2.25.1000000000000000000000000000000000002",
+            "2.25.1000000000000000000000000000000000003",
+        )
+    };
+    let study_uid = study_uid.unwrap_or_else(|| default_study.to_string());
+    let series_uid = series_uid.unwrap_or_else(|| default_series.to_string());
+    let frame_uid = frame_uid.unwrap_or_else(|| default_frame.to_string());
+
     let Some(output_dir) = output_dir else {
         return Err("missing required --output-dir <DIR>".into());
     };
     if let Some(nifti_path) = from_nifti {
-        if geom_flags_used || enhanced_mr || dwi || qiba_msk {
+        if geom_flags_used || enhanced_mr || dwi || qiba_msk || qiba_msk_enhanced_rigid {
             return Err(
-                "--dims, --spacing, --origin, --enhanced-mr, --dwi, and --qiba-msk cannot be combined with --from-nifti"
+                "--dims, --spacing, --origin, --enhanced-mr, --dwi, --qiba-msk, and --qiba-msk-enhanced-rigid cannot be combined with --from-nifti"
                     .into(),
             );
         }
@@ -1974,12 +2564,20 @@ fn main() -> Result<(), Box<dyn Error>> {
             &frame_uid,
         );
     }
-    if usize::from(dwi) + usize::from(enhanced_mr) + usize::from(qiba_msk) > 1 {
-        return Err("--dwi, --enhanced-mr, and --qiba-msk are mutually exclusive".into());
-    }
-    if qiba_msk && (geom_flags_used || series_desc_used) {
+    if usize::from(dwi)
+        + usize::from(enhanced_mr)
+        + usize::from(qiba_msk)
+        + usize::from(qiba_msk_enhanced_rigid)
+        > 1
+    {
         return Err(
-            "--dims, --spacing, --origin, and --series-description cannot be combined with --qiba-msk"
+            "--dwi, --enhanced-mr, --qiba-msk, and --qiba-msk-enhanced-rigid are mutually exclusive"
+                .into(),
+        );
+    }
+    if (qiba_msk || qiba_msk_enhanced_rigid) && (geom_flags_used || series_desc_used) {
+        return Err(
+            "--dims, --spacing, --origin, and --series-description cannot be combined with --qiba-msk or --qiba-msk-enhanced-rigid"
                 .into(),
         );
     }
@@ -1995,8 +2593,11 @@ fn main() -> Result<(), Box<dyn Error>> {
         enhanced_mr,
         dwi,
         qiba_msk,
+        qiba_msk_enhanced_rigid,
     };
-    if cfg.qiba_msk {
+    if cfg.qiba_msk_enhanced_rigid {
+        generate_qiba_msk_enhanced_rigid_phantom(&cfg)
+    } else if cfg.qiba_msk {
         generate_qiba_msk_phantom(&cfg)
     } else if cfg.dwi {
         generate_dwi_phantom(&cfg)
@@ -2025,6 +2626,7 @@ mod tests {
             enhanced_mr: false,
             dwi: false,
             qiba_msk: false,
+            qiba_msk_enhanced_rigid: false,
         };
         generate_phantom(&cfg).unwrap();
 
@@ -2235,6 +2837,7 @@ mod tests {
             enhanced_mr: true,
             dwi: false,
             qiba_msk: false,
+            qiba_msk_enhanced_rigid: false,
         };
         generate_phantom(&cfg).unwrap();
 
@@ -2267,6 +2870,7 @@ mod tests {
             enhanced_mr: false,
             dwi: true,
             qiba_msk: false,
+            qiba_msk_enhanced_rigid: false,
         };
         generate_dwi_phantom(&cfg).unwrap();
 
@@ -2310,6 +2914,7 @@ mod tests {
             enhanced_mr: false,
             dwi: false,
             qiba_msk: true,
+            qiba_msk_enhanced_rigid: false,
         };
         generate_qiba_msk_phantom(&cfg).unwrap();
 
@@ -2365,6 +2970,7 @@ mod tests {
             enhanced_mr: true,
             dwi: false,
             qiba_msk: false,
+            qiba_msk_enhanced_rigid: false,
         };
         generate_phantom(&enh_cfg).unwrap();
         assert!(enh_dir.join("ENHANCED_0001.dcm").is_file());
@@ -2381,6 +2987,7 @@ mod tests {
             enhanced_mr: false,
             dwi: false,
             qiba_msk: true,
+            qiba_msk_enhanced_rigid: false,
         };
         let err = generate_qiba_msk_phantom(&cfg).unwrap_err();
         assert!(err.to_string().contains("length"), "got: {err}");
@@ -2427,5 +3034,106 @@ mod tests {
 
         let err = verify_qiba_mask_centroid(&out_dir, [1.5, 48.0, 16.0], 4.0).unwrap_err();
         assert!(err.to_string().contains("centroid mismatch"), "got: {err}");
+    }
+
+    #[test]
+    fn generate_qiba_msk_enhanced_rigid_phantom_passes_commissioning_rigid() {
+        let dir = tempfile::tempdir().unwrap();
+        let out_dir = dir.path().join("qiba-enh-rigid");
+        let cfg = GenerateArgs {
+            output_dir: out_dir.clone(),
+            series_description: String::new(),
+            study_uid: "2.25.6000000000000000000000000000000000001".to_string(),
+            series_uid: "2.25.6000000000000000000000000000000000002".to_string(),
+            frame_uid: "2.25.6000000000000000000000000000000000003".to_string(),
+            dims: [32, 32, 32],
+            spacing_mm: [1.0, 1.0, 1.0],
+            origin_lps_mm: [0.0, 0.0, 0.0],
+            enhanced_mr: false,
+            dwi: false,
+            qiba_msk: false,
+            qiba_msk_enhanced_rigid: true,
+        };
+        generate_qiba_msk_enhanced_rigid_phantom(&cfg).unwrap();
+
+        let summary = pride_dicom::provenance::check_source_directory(&out_dir, true).unwrap();
+        assert_eq!(summary.classic_mr_count, 0);
+        assert_eq!(summary.enhanced_mr_count, 3);
+
+        // Verify required multi-frame dimension and MR frame-type metadata on Enhanced MR output.
+        for name in ["dess_enhanced.dcm", "t1rho_enhanced.dcm", "t2_enhanced.dcm"] {
+            let obj = open_file(out_dir.join(name)).unwrap();
+            assert_eq!(
+                read_trimmed_str(&obj, tags::COMPLEX_IMAGE_COMPONENT).as_deref(),
+                Some("MAGNITUDE")
+            );
+            assert_eq!(
+                read_trimmed_str(&obj, tags::ACQUISITION_CONTRAST).as_deref(),
+                Some("UNKNOWN")
+            );
+            assert!(obj.element(tags::DIMENSION_ORGANIZATION_SEQUENCE).is_ok());
+            assert!(obj.element(tags::DIMENSION_INDEX_SEQUENCE).is_ok());
+            let shared = obj
+                .element(tags::SHARED_FUNCTIONAL_GROUPS_SEQUENCE)
+                .unwrap()
+                .items()
+                .unwrap();
+            let frame_type_items = shared[0]
+                .element(tags::MR_IMAGE_FRAME_TYPE_SEQUENCE)
+                .unwrap()
+                .items()
+                .unwrap();
+            assert_eq!(
+                read_trimmed_str(&frame_type_items[0], tags::COMPLEX_IMAGE_COMPONENT).as_deref(),
+                Some("MAGNITUDE")
+            );
+            assert_eq!(
+                read_trimmed_str(&frame_type_items[0], tags::ACQUISITION_CONTRAST).as_deref(),
+                Some("UNKNOWN")
+            );
+            let per_frames = obj
+                .element(tags::PER_FRAME_FUNCTIONAL_GROUPS_SEQUENCE)
+                .unwrap()
+                .items()
+                .unwrap();
+            assert_eq!(per_frames.len(), 8);
+            for pf in per_frames {
+                let fc = &pf
+                    .element(tags::FRAME_CONTENT_SEQUENCE)
+                    .unwrap()
+                    .items()
+                    .unwrap()[0];
+                let in_stack = fc
+                    .element(tags::IN_STACK_POSITION_NUMBER)
+                    .unwrap()
+                    .to_int::<u32>()
+                    .unwrap();
+                let temp_idx = fc
+                    .element(tags::TEMPORAL_POSITION_INDEX)
+                    .unwrap()
+                    .to_int::<u32>()
+                    .unwrap();
+                let dim_vals: Vec<u32> = fc
+                    .element(tags::DIMENSION_INDEX_VALUES)
+                    .unwrap()
+                    .to_multi_int::<u32>()
+                    .unwrap();
+                assert_eq!(dim_vals, vec![in_stack, temp_idx]);
+            }
+        }
+
+        let (_, probe) = pride_dicom::probe::probe_directory(&out_dir, false).unwrap();
+        let comm = pride_dicom::commission::analyze_probe_report(&probe);
+        // Distinct FrameOfReferenceUIDs recommend `registration=rigid` with Caution status.
+        assert_eq!(comm.recommended_qiba_registration, "rigid");
+        let qiba_compat = comm
+            .app_compatibility
+            .iter()
+            .find(|a| a.app_id == "qiba-msk")
+            .unwrap();
+        assert_eq!(
+            qiba_compat.status,
+            pride_dicom::commission::CommissioningStatus::Caution
+        );
     }
 }

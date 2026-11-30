@@ -15,6 +15,10 @@ on:
         type: boolean
         required: false
         default: false
+      apps:
+        description: 'Dry-run only: comma-separated app IDs to build and verify (empty = all 15); refused when publishing a tag'
+        required: false
+        default: ''
 
 permissions:
   contents: read
@@ -29,11 +33,13 @@ jobs:
       publish_tag: ${{ steps.resolve.outputs.publish_tag }}
       checkout_ref: ${{ steps.resolve.outputs.checkout_ref }}
       bundle_tag: ${{ steps.resolve.outputs.bundle_tag }}
+      selected_apps: ${{ steps.resolve.outputs.selected_apps }}
     steps:
       - name: Resolve and validate release target tag
         id: resolve
         env:
           INPUT_TAG: ${{ inputs.tag }}
+          INPUT_APPS: ${{ inputs.apps }}
         run: |
           set -euo pipefail
           if [ "${GITHUB_REF_TYPE}" = "tag" ]; then
@@ -60,9 +66,55 @@ jobs:
             BUNDLE_TAG="dev"
           fi
 
+          if [[ "${INPUT_APPS}" == *$'\n'* ]] || [[ "${INPUT_APPS}" == *$'\r'* ]]; then
+            echo "Invalid inputs.apps: multi-line values are not allowed" >&2
+            exit 1
+          fi
+          TRIMMED_APPS="$(printf '%s' "${INPUT_APPS}" | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//')"
+          SELECTED_APPS=""
+          if [ -n "${TRIMMED_APPS}" ]; then
+            if [ -n "${PUBLISH_TAG}" ]; then
+              echo "Refusing partial inputs.apps filter when publishing release tag '${PUBLISH_TAG}' (releases must build and verify all 15 apps)" >&2
+              exit 1
+            fi
+            ALL_APPS="probe qsmxt synthseg synthsr flames brain-extraction musclemap totalsegmentator tumour-report bison n4 brainchop degibbs dwidenoise qiba-msk"
+            IFS=',' read -ra RAW_TOKENS <<< "${TRIMMED_APPS}"
+            # Trailing comma check: `read -ra` drops an empty trailing field.
+            if [[ "${TRIMMED_APPS}" == *, ]]; then
+              echo "Invalid inputs.apps: trailing comma is not allowed" >&2
+              exit 1
+            fi
+            SEEN=" "
+            ORDERED=()
+            for tok in "${RAW_TOKENS[@]}"; do
+              app="$(printf '%s' "${tok}" | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//')"
+              if [ -z "${app}" ] || ! [[ "${app}" =~ ^[a-z0-9-]+$ ]]; then
+                echo "Invalid app token in inputs.apps (tokens must match ^[a-z0-9-]+$)" >&2
+                exit 1
+              fi
+              found=0
+              for allowed in ${ALL_APPS}; do
+                if [ "${app}" = "${allowed}" ]; then
+                  found=1
+                  break
+                fi
+              done
+              if [ "${found}" -ne 1 ]; then
+                echo "Unknown app '${app}' in inputs.apps (allowed: ${ALL_APPS})" >&2
+                exit 1
+              fi
+              if [[ "${SEEN}" != *" ${app} "* ]]; then
+                SEEN="${SEEN}${app} "
+                ORDERED+=("${app}")
+              fi
+            done
+            SELECTED_APPS="$(IFS=','; echo "${ORDERED[*]}")"
+          fi
+
           echo "publish_tag=${PUBLISH_TAG}" >> "$GITHUB_OUTPUT"
           echo "checkout_ref=${CHECKOUT_REF}" >> "$GITHUB_OUTPUT"
           echo "bundle_tag=${BUNDLE_TAG}" >> "$GITHUB_OUTPUT"
+          echo "selected_apps=${SELECTED_APPS}" >> "$GITHUB_OUTPUT"
 
   verify-source:
     needs: resolve-target
@@ -110,17 +162,35 @@ jobs:
 
       - name: Stage strictly pinned Microsoft VC++ 14.44.35211.0 x64 runtime DLLs
         shell: pwsh
-        run: ./scripts/export-vc-runtime.ps1 -FromPinnedRedist -OutDir dist\vc-runtime -Force
+        env:
+          SELECTED_APPS: ${{ needs.resolve-target.outputs.selected_apps }}
+        run: |
+          $Selected = if ([string]::IsNullOrWhiteSpace($env:SELECTED_APPS)) { @() } else { @($env:SELECTED_APPS.Split(',')) }
+          $VcApps = @('qsmxt', 'synthseg', 'synthsr', 'flames', 'brain-extraction', 'musclemap', 'totalsegmentator', 'tumour-report', 'bison')
+          $NeedsVc = ($Selected.Count -eq 0) -or (@($Selected | Where-Object { $VcApps -contains $_ }).Count -gt 0)
+          if (-not $NeedsVc) {
+              Write-Host "Skipping VC++ runtime staging: selected apps ($($env:SELECTED_APPS)) are all zero-DLL bundles."
+              return
+          }
+          ./scripts/export-vc-runtime.ps1 -FromPinnedRedist -OutDir dist\vc-runtime -Force
 
       - name: Assemble and verify offline Windows bundles (probe, qsmxt, synthseg, synthsr, flames, brain-extraction, musclemap, totalsegmentator, tumour-report, bison, n4, brainchop, degibbs, dwidenoise, qiba-msk)
         shell: pwsh
         env:
           BUNDLE_TAG: ${{ needs.resolve-target.outputs.bundle_tag }}
           PUBLISH_TAG: ${{ needs.resolve-target.outputs.publish_tag }}
+          SELECTED_APPS: ${{ needs.resolve-target.outputs.selected_apps }}
         run: |
           $Tag = $env:BUNDLE_TAG
           if ($Tag -ne 'dev' -and $Tag -notmatch '^v[0-9A-Za-z._-]+$') {
               throw "Invalid release tag format: $Tag"
+          }
+          $Selected = if ([string]::IsNullOrWhiteSpace($env:SELECTED_APPS)) { @() } else { @($env:SELECTED_APPS.Split(',')) }
+          function Test-AppSelected([string]$AppName) {
+              return ($Selected.Count -eq 0) -or ($Selected -contains $AppName)
+          }
+          if ($Selected.Count -gt 0) {
+              Write-Host "Dry-run app filter active: $($Selected -join ', ')"
           }
           function Write-DiskFree([string]$Stage) {
               Get-PSDrive -PSProvider FileSystem | Where-Object { $_.Name -in @('C', 'D') } | ForEach-Object {
@@ -132,35 +202,40 @@ jobs:
           $DownloadCache = 'dist\download-cache'
 
           # 1. Phase 0 Probe
-          $ProbeZip = "dist\release\neurodesk-pride-probe-$Tag-windows-x64.zip"
-          ./scripts/build-bundle.ps1 -App probe -OutDir dist\probe -DownloadCacheDir $DownloadCache -Zip $ProbeZip -Force
-          ./scripts/verify-bundle.ps1 -Bundle dist\probe -ExpectedManifest apps\probe\app.toml
-          Remove-Item -LiteralPath dist\probe -Recurse -Force
-          Expand-Archive -LiteralPath $ProbeZip -DestinationPath dist\check-probe -Force
-          ./scripts/verify-bundle.ps1 -Bundle dist\check-probe -ExpectedManifest apps\probe\app.toml
-          & dist\check-probe\inlineNeurodeskProbe\pride-runner.exe self-check --manifest dist\check-probe\inlineNeurodeskProbe\app.toml
-          if ($LASTEXITCODE -ne 0) { throw 'Extracted probe self-check failed' }
-          Remove-Item -LiteralPath dist\check-probe -Recurse -Force
+          if (Test-AppSelected 'probe') {
+              $ProbeZip = "dist\release\neurodesk-pride-probe-$Tag-windows-x64.zip"
+              ./scripts/build-bundle.ps1 -App probe -OutDir dist\probe -DownloadCacheDir $DownloadCache -Zip $ProbeZip -Force
+              ./scripts/verify-bundle.ps1 -Bundle dist\probe -ExpectedManifest apps\probe\app.toml
+              Remove-Item -LiteralPath dist\probe -Recurse -Force
+              Expand-Archive -LiteralPath $ProbeZip -DestinationPath dist\check-probe -Force
+              ./scripts/verify-bundle.ps1 -Bundle dist\check-probe -ExpectedManifest apps\probe\app.toml
+              & dist\check-probe\inlineNeurodeskProbe\pride-runner.exe self-check --manifest dist\check-probe\inlineNeurodeskProbe\app.toml
+              if ($LASTEXITCODE -ne 0) { throw 'Extracted probe self-check failed' }
+              Remove-Item -LiteralPath dist\check-probe -Recurse -Force
+          }
 
           # 2. QSMxT (Tier 1 native CLI + pinned app-local VC++ 14.44.35211.0 DLLs)
-          $QsmZip = "dist\release\neurodesk-pride-qsmxt-$Tag-windows-x64.zip"
-          ./scripts/build-bundle.ps1 -App qsmxt -OutDir dist\qsmxt `
-              -DownloadCacheDir $DownloadCache `
-              -VcRuntimeDir dist\vc-runtime `
-              -VcRuntimeChecksums packaging\vc-runtime\vc-runtime-14.44.35211.0.sha256 `
-              -Zip $QsmZip -Force
-          ./scripts/verify-bundle.ps1 -Bundle dist\qsmxt -ExpectedManifest apps\qsmxt\app.toml
-          Remove-Item -LiteralPath dist\qsmxt -Recurse -Force
-          Expand-Archive -LiteralPath $QsmZip -DestinationPath C:\e2e\qsmxt-bundle -Force
-          ./scripts/verify-bundle.ps1 -Bundle C:\e2e\qsmxt-bundle -ExpectedManifest apps\qsmxt\app.toml
-          & C:\e2e\qsmxt-bundle\inlineQSMxTPride\pride-runner.exe self-check --manifest C:\e2e\qsmxt-bundle\inlineQSMxTPride\app.toml
-          if ($LASTEXITCODE -ne 0) { throw 'Extracted qsmxt self-check failed' }
+          if (Test-AppSelected 'qsmxt') {
+              $QsmZip = "dist\release\neurodesk-pride-qsmxt-$Tag-windows-x64.zip"
+              ./scripts/build-bundle.ps1 -App qsmxt -OutDir dist\qsmxt `
+                  -DownloadCacheDir $DownloadCache `
+                  -VcRuntimeDir dist\vc-runtime `
+                  -VcRuntimeChecksums packaging\vc-runtime\vc-runtime-14.44.35211.0.sha256 `
+                  -Zip $QsmZip -Force
+              ./scripts/verify-bundle.ps1 -Bundle dist\qsmxt -ExpectedManifest apps\qsmxt\app.toml
+              Remove-Item -LiteralPath dist\qsmxt -Recurse -Force
+              Expand-Archive -LiteralPath $QsmZip -DestinationPath C:\e2e\qsmxt-bundle -Force
+              ./scripts/verify-bundle.ps1 -Bundle C:\e2e\qsmxt-bundle -ExpectedManifest apps\qsmxt\app.toml
+              & C:\e2e\qsmxt-bundle\inlineQSMxTPride\pride-runner.exe self-check --manifest C:\e2e\qsmxt-bundle\inlineQSMxTPride\app.toml
+              if ($LASTEXITCODE -ne 0) { throw 'Extracted qsmxt self-check failed' }
+          }
 
           # 3. Declarative neurodesk/webapps bundles (VC++-dependent ONNX bundles + zero-DLL WASM bundles).
           #    Standard 8 GiB windows-2022 runners have <6144-12288 MiB free RAM, so CI passes -SkipRamCheck
           #    while scanner installs enforce each app's manifest min_free_ram_mib by default. Remove each
           #    staging dist\<app> directory immediately after zipping and verifying to keep disk usage lean.
           foreach ($WebappApp in @('synthseg', 'synthsr', 'flames', 'brain-extraction', 'musclemap', 'totalsegmentator', 'tumour-report', 'bison')) {
+              if (-not (Test-AppSelected $WebappApp)) { continue }
               $AppZip = "dist\release\neurodesk-pride-$WebappApp-$Tag-windows-x64.zip"
               ./scripts/build-bundle.ps1 -App $WebappApp -OutDir "dist\$WebappApp" `
                   -DownloadCacheDir $DownloadCache `
@@ -173,6 +248,7 @@ jobs:
               ./scripts/verify-bundle.ps1 -Bundle "C:\e2e\$WebappApp-bundle" -ExpectedManifest "apps\$WebappApp\app.toml"
           }
           foreach ($WasmApp in @('n4', 'brainchop', 'degibbs', 'dwidenoise')) {
+              if (-not (Test-AppSelected $WasmApp)) { continue }
               $WasmZip = "dist\release\neurodesk-pride-$WasmApp-$Tag-windows-x64.zip"
               ./scripts/build-bundle.ps1 -App $WasmApp -OutDir "dist\$WasmApp" `
                   -DownloadCacheDir $DownloadCache -SkipRamCheck -Zip $WasmZip -Force
@@ -183,13 +259,15 @@ jobs:
           }
 
           # 4. QIBA MSK (Tier 2 pure-Rust tract-onnx bundle, GPL-3.0-only DOSMA weights, zero DLLs)
-          $QibaZip = "dist\release\neurodesk-pride-qiba-msk-$Tag-windows-x64.zip"
-          ./scripts/build-bundle.ps1 -App qiba-msk -OutDir dist\qiba-msk `
-              -DownloadCacheDir $DownloadCache -SkipRamCheck -Zip $QibaZip -Force
-          ./scripts/verify-bundle.ps1 -Bundle dist\qiba-msk -ExpectedManifest apps\qiba-msk\app.toml
-          Remove-Item -LiteralPath dist\qiba-msk -Recurse -Force
-          Expand-Archive -LiteralPath $QibaZip -DestinationPath C:\e2e\qiba-msk-bundle -Force
-          ./scripts/verify-bundle.ps1 -Bundle C:\e2e\qiba-msk-bundle -ExpectedManifest apps\qiba-msk\app.toml
+          if (Test-AppSelected 'qiba-msk') {
+              $QibaZip = "dist\release\neurodesk-pride-qiba-msk-$Tag-windows-x64.zip"
+              ./scripts/build-bundle.ps1 -App qiba-msk -OutDir dist\qiba-msk `
+                  -DownloadCacheDir $DownloadCache -SkipRamCheck -Zip $QibaZip -Force
+              ./scripts/verify-bundle.ps1 -Bundle dist\qiba-msk -ExpectedManifest apps\qiba-msk\app.toml
+              Remove-Item -LiteralPath dist\qiba-msk -Recurse -Force
+              Expand-Archive -LiteralPath $QibaZip -DestinationPath C:\e2e\qiba-msk-bundle -Force
+              ./scripts/verify-bundle.ps1 -Bundle C:\e2e\qiba-msk-bundle -ExpectedManifest apps\qiba-msk\app.toml
+          }
           if (Test-Path -LiteralPath $DownloadCache) {
               Remove-Item -LiteralPath $DownloadCache -Recurse -Force
           }
@@ -205,87 +283,106 @@ jobs:
               "publish_tag=$($env:PUBLISH_TAG)"
               "bundle_tag=$Tag"
               "commit_sha=$BuiltCommit"
+              "selected_apps=$($env:SELECTED_APPS)"
           ) -Encoding ASCII
 
       - name: Generate Classic MR replay fixtures for container E2E
         shell: pwsh
+        env:
+          SELECTED_APPS: ${{ needs.resolve-target.outputs.selected_apps }}
         run: |
+          $Selected = if ([string]::IsNullOrWhiteSpace($env:SELECTED_APPS)) { @() } else { @($env:SELECTED_APPS.Split(',')) }
+          function Test-AnySelected([string[]]$Names) {
+              if ($Selected.Count -eq 0) { return $true }
+              return (@($Names | Where-Object { $Selected -contains $_ }).Count -gt 0)
+          }
+          $ReplayApps = @('synthseg', 'synthsr', 'flames', 'n4', 'brainchop', 'totalsegmentator', 'degibbs', 'dwidenoise', 'brain-extraction', 'musclemap', 'tumour-report', 'bison', 'qiba-msk')
+          if (-not (Test-AnySelected $ReplayApps)) {
+              Write-Host "Skipping phantom fixture generation: no replay apps selected ($($env:SELECTED_APPS))."
+              return
+          }
+
           cargo build --release --locked -p pride-dicom --example make_phantom
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           New-Item -ItemType Directory -Force C:\e2e\tools | Out-Null
           Copy-Item -LiteralPath target\release\examples\make_phantom.exe -Destination C:\e2e\tools\make_phantom.exe -Force
 
-          # 160 mm asymmetric multi-compartment brain phantom (32x32x32 @ 5 mm) for synthseg, n4, brainchop.
-          & C:\e2e\tools\make_phantom.exe `
-              --output-dir C:\e2e\phantoms\brain-160mm `
-              --series-description T1W_3D_PHANTOM `
-              --dims 32x32x32 --spacing 5.0x5.0x5.0 --origin -80.0,-80.0,-80.0
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          # 160 mm asymmetric multi-compartment brain phantom (32x32x32 @ 5 mm) for synthseg, n4, brainchop, degibbs, brain-extraction, tumour-report, bison.
+          if (Test-AnySelected @('synthseg', 'n4', 'brainchop', 'degibbs', 'brain-extraction', 'tumour-report', 'bison')) {
+              & C:\e2e\tools\make_phantom.exe `
+                  --output-dir C:\e2e\phantoms\brain-160mm `
+                  --series-description T1W_3D_PHANTOM `
+                  --dims 32x32x32 --spacing 5.0x5.0x5.0 --origin -80.0,-80.0,-80.0
+              if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
 
           # Matching 160 mm FLAIR-labeled phantom for FLAMeS role matching + replay.
-          & C:\e2e\tools\make_phantom.exe `
-              --output-dir C:\e2e\phantoms\flair-160mm `
-              --series-description 3D_Brain_VIEW_FLAIR `
-              --dims 32x32x32 --spacing 5.0x5.0x5.0 --origin -80.0,-80.0,-80.0
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          if (Test-AnySelected @('flames')) {
+              & C:\e2e\tools\make_phantom.exe `
+                  --output-dir C:\e2e\phantoms\flair-160mm `
+                  --series-description 3D_Brain_VIEW_FLAIR `
+                  --dims 32x32x32 --spacing 5.0x5.0x5.0 --origin -80.0,-80.0,-80.0
+              if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
 
           # Compact 32 mm 1 mm isotropic asymmetric phantom for fast SynthSR 1 mm replay.
-          & C:\e2e\tools\make_phantom.exe `
-              --output-dir C:\e2e\phantoms\t1w-32mm `
-              --series-description T1W_3D_PHANTOM `
-              --dims 32x32x32 --spacing 1.0x1.0x1.0 --origin -16.0,-16.0,-16.0
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          if (Test-AnySelected @('synthsr')) {
+              & C:\e2e\tools\make_phantom.exe `
+                  --output-dir C:\e2e\phantoms\t1w-32mm `
+                  --series-description T1W_3D_PHANTOM `
+                  --dims 32x32x32 --spacing 1.0x1.0x1.0 --origin -16.0,-16.0,-16.0
+              if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
 
           # 8-volume 4D DWI Classic MR phantom (2x b=0 + 6x b=1000, 16x16x8 @ 2 mm) for dwidenoise replay.
-          & C:\e2e\tools\make_phantom.exe `
-              --dwi `
-              --output-dir C:\e2e\phantoms\dwi-8vol `
-              --series-description DWI_4D_PHANTOM `
-              --dims 16x16x8 --spacing 2.0x2.0x2.0 --origin -16.0,-16.0,-8.0
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          if (Test-AnySelected @('dwidenoise')) {
+              & C:\e2e\tools\make_phantom.exe `
+                  --dwi `
+                  --output-dir C:\e2e\phantoms\dwi-8vol `
+                  --series-description DWI_4D_PHANTOM `
+                  --dims 16x16x8 --spacing 2.0x2.0x2.0 --origin -16.0,-16.0,-8.0
+              if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
 
-          # 3-series sagittal knee phantom (2-echo Philips DESS + 4-TSL MAPSS T1rho + 4-TE MAPSS T2) for qiba-msk replay.
-          & C:\e2e\tools\make_phantom.exe `
-              --qiba-msk `
-              --output-dir C:\e2e\phantoms\qiba-knee
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          # 3-series sagittal knee phantoms (Classic MR for-identity + multi-frame Enhanced MR rigid) for qiba-msk replay.
+          if (Test-AnySelected @('qiba-msk')) {
+              & C:\e2e\tools\make_phantom.exe `
+                  --qiba-msk `
+                  --output-dir C:\e2e\phantoms\qiba-knee
+              if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+              & C:\e2e\tools\make_phantom.exe `
+                  --qiba-msk-enhanced-rigid `
+                  --output-dir C:\e2e\phantoms\qiba-knee-enhanced-rigid
+              if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
 
           # Pinned Apache-2.0 real abdominal MRI reference volume (117x91x20 @ 3 mm) for
-          # TotalSegmentator MRI container replay (guarantees deterministic non-empty anatomy).
-          $AbdomenNifti = 'C:\e2e\abdomen_mr_sm.nii.gz'
-          $AbdomenUrl = 'https://huggingface.co/datasets/neurodeskorg/webapps/resolve/6173981d93715333a83cd270165e7636b031276d/totalsegmentator/examples/example_mr_sm.nii.gz'
-          $AbdomenSha256 = '209B46EFAFF595DD54A9332872E17A722B62654BBB68DBD89ACD5090701BBD4F'
-          Invoke-WebRequest -Uri $AbdomenUrl -OutFile $AbdomenNifti
-          $ActualAbdomenSha = (Get-FileHash -LiteralPath $AbdomenNifti -Algorithm SHA256).Hash.ToUpperInvariant()
-          if ($ActualAbdomenSha -ne $AbdomenSha256) {
-              throw "SHA-256 mismatch for example_mr_sm.nii.gz: expected $AbdomenSha256, got $ActualAbdomenSha"
+          # TotalSegmentator & MuscleMap MRI container replay (guarantees deterministic non-empty anatomy).
+          if (Test-AnySelected @('totalsegmentator', 'musclemap')) {
+              $AbdomenNifti = 'C:\e2e\abdomen_mr_sm.nii.gz'
+              $AbdomenUrl = 'https://huggingface.co/datasets/neurodeskorg/webapps/resolve/6173981d93715333a83cd270165e7636b031276d/totalsegmentator/examples/example_mr_sm.nii.gz'
+              $AbdomenSha256 = '209B46EFAFF595DD54A9332872E17A722B62654BBB68DBD89ACD5090701BBD4F'
+              Invoke-WebRequest -Uri $AbdomenUrl -OutFile $AbdomenNifti
+              $ActualAbdomenSha = (Get-FileHash -LiteralPath $AbdomenNifti -Algorithm SHA256).Hash.ToUpperInvariant()
+              if ($ActualAbdomenSha -ne $AbdomenSha256) {
+                  throw "SHA-256 mismatch for example_mr_sm.nii.gz: expected $AbdomenSha256, got $ActualAbdomenSha"
+              }
+              & C:\e2e\tools\make_phantom.exe `
+                  --from-nifti $AbdomenNifti `
+                  --output-dir C:\e2e\phantoms\abdomen-mr `
+                  --series-description ABDOMEN_MR_REF
+              if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+              Remove-Item -LiteralPath $AbdomenNifti -Force
           }
-          & C:\e2e\tools\make_phantom.exe `
-              --from-nifti $AbdomenNifti `
-              --output-dir C:\e2e\phantoms\abdomen-mr `
-              --series-description ABDOMEN_MR_REF
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          Remove-Item -LiteralPath $AbdomenNifti -Force
 
       - name: Verify offline bundles in clean Windows Server Core containers
         shell: pwsh
+        env:
+          SELECTED_APPS: ${{ needs.resolve-target.outputs.selected_apps }}
         run: |
-          New-Item -ItemType Directory -Force C:\e2e | Out-Null
-          $Vc19Path = 'C:\e2e\vc_redist_2019.x64.exe'
-          $Vc19ExpectedSha256 = '6AFAE68A783F11292149175844AED0E2CE3F247BC0250F6CB18C931295B3F399'
-          Invoke-WebRequest -Uri https://aka.ms/vs/16/release/vc_redist.x64.exe -OutFile $Vc19Path
-          $Vc19ActualSha256 = (Get-FileHash -LiteralPath $Vc19Path -Algorithm SHA256).Hash.ToUpperInvariant()
-          if ($Vc19ActualSha256 -ne $Vc19ExpectedSha256) {
-              throw "SHA-256 mismatch for VC++ 2019 test installer: expected $Vc19ExpectedSha256, got $Vc19ActualSha256"
-          }
-          $Vc19Ver = (Get-Item -LiteralPath $Vc19Path).VersionInfo.FileVersion
-          Write-Host "Downloaded & SHA-256 verified VC++ 2019 installer version: $Vc19Ver"
-          if (-not $Vc19Ver.StartsWith('14.29.')) { throw "Expected VC++ 2019 14.29 installer, got $Vc19Ver" }
-
-          docker pull $env:SERVERCORE
-          if ($LASTEXITCODE -ne 0) { throw "docker pull failed with exit code $LASTEXITCODE" }
-
-          $ContainerChecks = @(
+          $Selected = if ([string]::IsNullOrWhiteSpace($env:SELECTED_APPS)) { @() } else { @($env:SELECTED_APPS.Split(',')) }
+          $AllContainerChecks = @(
               @{ App = 'qsmxt';            Runtimes = @('none') }
               @{ App = 'n4';               Runtimes = @('none', 'vc2019') }
               @{ App = 'brainchop';        Runtimes = @('none', 'vc2019') }
@@ -301,14 +398,71 @@ jobs:
               @{ App = 'tumour-report';    Runtimes = @('none', 'vc2019') }
               @{ App = 'bison';            Runtimes = @('none', 'vc2019') }
           )
+          $ContainerChecks = @(
+              if ($Selected.Count -eq 0) { $AllContainerChecks }
+              else { $AllContainerChecks | Where-Object { $Selected -contains $_.App } }
+          )
+          if ($ContainerChecks.Count -eq 0) {
+              Write-Host "Skipping Windows Server Core container verification: no containerized apps selected ($($env:SELECTED_APPS))."
+              return
+          }
+
+          New-Item -ItemType Directory -Force C:\e2e | Out-Null
+          docker pull $env:SERVERCORE
+          if ($LASTEXITCODE -ne 0) { throw "docker pull failed with exit code $LASTEXITCODE" }
+
+          # Pre-bake pride-servercore:vc2019 ONCE per job instead of installing vc_redist_2019.x64.exe
+          # inside every vc2019 container (~50% faster container step on Windows runners).
+          $NeedsVc2019 = (@($ContainerChecks | Where-Object { $_.Runtimes -contains 'vc2019' }).Count -gt 0)
+          $Vc2019Image = 'pride-servercore:vc2019'
+          if ($NeedsVc2019) {
+              $Vc19Path = 'C:\e2e\vc_redist_2019.x64.exe'
+              $Vc19ExpectedSha256 = '6AFAE68A783F11292149175844AED0E2CE3F247BC0250F6CB18C931295B3F399'
+              Invoke-WebRequest -Uri https://aka.ms/vs/16/release/vc_redist.x64.exe -OutFile $Vc19Path
+              $Vc19ActualSha256 = (Get-FileHash -LiteralPath $Vc19Path -Algorithm SHA256).Hash.ToUpperInvariant()
+              if ($Vc19ActualSha256 -ne $Vc19ExpectedSha256) {
+                  throw "SHA-256 mismatch for VC++ 2019 test installer: expected $Vc19ExpectedSha256, got $Vc19ActualSha256"
+              }
+              $Vc19Ver = (Get-Item -LiteralPath $Vc19Path).VersionInfo.FileVersion
+              Write-Host "Downloaded & SHA-256 verified VC++ 2019 installer version: $Vc19Ver"
+              if (-not $Vc19Ver.StartsWith('14.29.')) { throw "Expected VC++ 2019 14.29 installer, got $Vc19Ver" }
+
+              $Vc19Ctx = 'C:\e2e\vc2019-ctx'
+              if (Test-Path -LiteralPath $Vc19Ctx) { Remove-Item -LiteralPath $Vc19Ctx -Recurse -Force }
+              New-Item -ItemType Directory -Force $Vc19Ctx | Out-Null
+              Copy-Item -LiteralPath $Vc19Path -Destination (Join-Path $Vc19Ctx 'vc_redist_2019.x64.exe') -Force
+              Set-Content -LiteralPath (Join-Path $Vc19Ctx 'install-vc2019.ps1') -Value @(
+                  '$ErrorActionPreference = ''Stop'''
+                  '$p = Start-Process ''C:\vc_redist_2019.x64.exe'' -ArgumentList ''/install'',''/quiet'',''/norestart'' -Wait -PassThru'
+                  'if ($p.ExitCode -notin 0, 3010) { throw "VC++ 2019 install failed with exit code $($p.ExitCode)" }'
+                  'Remove-Item -LiteralPath ''C:\vc_redist_2019.x64.exe'' -Force'
+                  '$dll = ''C:\Windows\System32\msvcp140.dll'''
+                  'if (-not (Test-Path -LiteralPath $dll -PathType Leaf)) { throw "Missing $dll after VC++ 2019 install" }'
+                  '$ver = (Get-Item -LiteralPath $dll).VersionInfo.FileVersion'
+                  'if (-not $ver.StartsWith(''14.29.'')) { throw "Expected VC++ 2019 14.29.*, got $ver" }'
+                  'Write-Host "Pre-baked pride-servercore:vc2019 with msvcp140.dll $ver"'
+                  'Remove-Item -LiteralPath ''C:\install-vc2019.ps1'' -Force'
+              ) -Encoding ASCII
+              Set-Content -LiteralPath (Join-Path $Vc19Ctx 'Dockerfile') -Value @(
+                  "FROM $($env:SERVERCORE)"
+                  'COPY vc_redist_2019.x64.exe C:/vc_redist_2019.x64.exe'
+                  'COPY install-vc2019.ps1 C:/install-vc2019.ps1'
+                  'RUN powershell -NoProfile -ExecutionPolicy Bypass -File C:/install-vc2019.ps1'
+              ) -Encoding ASCII
+              docker build --pull=false -t $Vc2019Image $Vc19Ctx
+              if ($LASTEXITCODE -ne 0) { throw "docker build $Vc2019Image failed with exit code $LASTEXITCODE" }
+              Remove-Item -LiteralPath $Vc19Ctx -Recurse -Force
+          }
+
           foreach ($Check in $ContainerChecks) {
               $TargetApp = $Check.App
               foreach ($Runtime in $Check.Runtimes) {
-                  Write-Host "=== Running Windows Server Core container verification: $TargetApp ($Runtime) ==="
+                  $ContainerImage = if ($Runtime -eq 'vc2019') { $Vc2019Image } else { $env:SERVERCORE }
+                  Write-Host "=== Running Windows Server Core container verification: $TargetApp ($Runtime, image=$ContainerImage) ==="
                   docker run --rm `
                       -v C:\e2e:C:\e2e `
                       -v "${env:GITHUB_WORKSPACE}:C:\repo:ro" `
-                      $env:SERVERCORE powershell -NoProfile -ExecutionPolicy Bypass `
+                      $ContainerImage powershell -NoProfile -ExecutionPolicy Bypass `
                       -File C:\repo\tests\e2e\in-container.ps1 -App $TargetApp -SystemRuntime $Runtime -Bundle "C:\e2e\$TargetApp-bundle" -SkipRamCheck
                   if ($LASTEXITCODE -ne 0) {
                       throw "Windows Server Core container verification ($TargetApp/$Runtime) failed with exit code $LASTEXITCODE"
@@ -360,9 +514,11 @@ jobs:
           fi
           BUILT_TAG="$(sed -n 's/^publish_tag=//p' release-bundles/RELEASE-METADATA.txt | tr -d '\r')"
           BUILT_SHA="$(sed -n 's/^commit_sha=//p' release-bundles/RELEASE-METADATA.txt | tr -d '\r')"
+          SELECTED_APPS_COUNT="$(tr -d '\r' < release-bundles/RELEASE-METADATA.txt | grep -c '^selected_apps=' || true)"
           TAG_SHA="$(git rev-parse HEAD)"
-          if [ "${BUILT_TAG}" != "${TAG}" ] || [ "${BUILT_SHA}" != "${TAG_SHA}" ]; then
-            echo "Release metadata mismatch: expected tag=${TAG} sha=${TAG_SHA}, got tag=${BUILT_TAG} sha=${BUILT_SHA}" >&2
+          if [ "${BUILT_TAG}" != "${TAG}" ] || [ "${BUILT_SHA}" != "${TAG_SHA}" ] || [ "${SELECTED_APPS_COUNT}" -ne 1 ] || ! tr -d '\r' < release-bundles/RELEASE-METADATA.txt | grep -qx 'selected_apps='; then
+            echo "Release metadata mismatch: expected tag=${TAG} sha=${TAG_SHA} and exactly one empty selected_apps=" >&2
+            cat release-bundles/RELEASE-METADATA.txt >&2
             exit 1
           fi
           (cd release-bundles && sha256sum -c ./*.sha256)
