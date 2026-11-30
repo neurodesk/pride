@@ -57,6 +57,23 @@ enum Command {
         json: bool,
     },
 
+    /// Surgically pin `file_sha256` (and optionally strip remote provenance) for one `[[assets]]`
+    /// entry in a staged `app.toml` using a format-preserving TOML 1.0 parser.
+    PinAsset {
+        /// Path to the staged app.toml to update in place.
+        #[arg(long)]
+        manifest: PathBuf,
+        /// Asset `id` inside `[[assets]]`.
+        #[arg(long)]
+        asset_id: String,
+        /// 64-character hex SHA-256 digest to pin on `file_sha256`.
+        #[arg(long)]
+        file_sha256: String,
+        /// Remove `source_url` and `archive_sha256` from the target asset (for local overrides).
+        #[arg(long, default_value_t = false)]
+        clear_remote_provenance: bool,
+    },
+
     /// Render or write the PRIDE XML configuration derived from app.toml.
     GenXml {
         /// Path to app.toml.
@@ -220,6 +237,27 @@ fn main() -> Result<()> {
                     "Manifest valid: id={} version={} tier={:?}",
                     loaded.id, loaded.version, loaded.runtime_tier
                 );
+            }
+        }
+        Command::PinAsset {
+            manifest,
+            asset_id,
+            file_sha256,
+            clear_remote_provenance,
+        } => {
+            let raw = fs::read_to_string(&manifest)
+                .with_context(|| format!("reading manifest {}", manifest.display()))?;
+            let updated = pride_core::manifest::rewrite_manifest_asset_pin(
+                &raw,
+                &manifest,
+                &asset_id,
+                &file_sha256,
+                clear_remote_provenance,
+            )
+            .with_context(|| format!("pinning asset '{asset_id}' in {}", manifest.display()))?;
+            if updated != raw {
+                fs::write(&manifest, updated)
+                    .with_context(|| format!("writing updated manifest {}", manifest.display()))?;
             }
         }
         Command::GenXml { manifest, output } => {

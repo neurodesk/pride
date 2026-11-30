@@ -12,6 +12,9 @@
 //! `0` after argmax across all channels).
 
 use std::io::Cursor;
+use std::num::NonZeroUsize;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::thread;
 
 use ndarray::Array3;
 use pride_dicom::pixels::{SingleVolume, StackGeometry};
@@ -28,6 +31,7 @@ use crate::{QibaError, Result};
 const WHITEN_EPS: f64 = 1e-8;
 const DOSMA_DEFAULT_NET_SIZE: usize = 512;
 const MIN_DOSMA_MULTICLASS_CHANNELS: usize = 5;
+const MAX_ONNX_SLICE_WORKERS: usize = 8;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ChannelLayout {
@@ -313,62 +317,210 @@ pub fn segment_dess_onnx(dess_rss: &SingleVolume, model_bytes: &[u8]) -> Result<
     }
     whiten_slices_in_place(&mut resized_slices);
 
+    let slice_spec = SliceInferenceSpec {
+        layout,
+        net_h,
+        net_w,
+        native_h,
+        native_w,
+    };
+
+    let slice_preds = run_onnx_slices_parallel(&runnable, &resized_slices, slice_spec)?;
+
+    // Assemble in canonical DOSMA sagittal order `(SI, AP, LR)` and run 6-connected largest
+    // component filtering BEFORE reformatting back to native volume coordinates, matching
+    // upstream `StanfordQDessBoneUNet2DSagittal.__postprocess_segmentation__` (including exact
+    // tie-breaking when two components have equal voxel counts).
+    let mut canon_labels = Array3::<u16>::zeros((native_h, native_w, num_slices));
+    for (s, pred_native) in slice_preds.into_iter().enumerate() {
+        for h in 0..native_h {
+            for w in 0..native_w {
+                canon_labels[[h, w, s]] = pred_native[h * native_w + w];
+            }
+        }
+    }
+    keep_largest_connected_component_per_label(&mut canon_labels);
+
     let mut raw_labels = Array3::<u16>::zeros((nx, ny, nz));
-
-    for (s, net_in) in resized_slices.into_iter().enumerate() {
-        let tensor = match layout {
-            ChannelLayout::Nhwc => {
-                Tensor::from_shape(&[1, net_h, net_w, 1], &net_in).map_err(|err| {
-                    QibaError::Onnx {
-                        detail: format!("creating NHWC input tensor: {err}"),
-                    }
-                })?
-            }
-            ChannelLayout::Nchw => {
-                Tensor::from_shape(&[1, 1, net_h, net_w], &net_in).map_err(|err| {
-                    QibaError::Onnx {
-                        detail: format!("creating NCHW input tensor: {err}"),
-                    }
-                })?
-            }
-        };
-
-        let outputs = runnable
-            .run(tvec!(tensor.into()))
-            .map_err(|err| QibaError::Onnx {
-                detail: format!("running ONNX inference on slice {s}: {err}"),
-            })?;
-        let out_tensor = outputs.first().ok_or_else(|| QibaError::Onnx {
-            detail: "ONNX model produced zero output tensors".to_string(),
-        })?;
-        let out_view = out_tensor
-            .to_plain_array_view::<f32>()
-            .map_err(|err| QibaError::Onnx {
-                detail: format!("reading f32 ONNX output tensor: {err}"),
-            })?;
-
-        let pred_net =
-            decode_output_slice(out_view.shape(), out_view.as_slice(), net_h, net_w, layout)?;
-
-        let pred_native = if (net_h, net_w) == (native_h, native_w) {
-            pred_net
-        } else {
-            resize_nearest_u16(&pred_net, net_h, net_w, native_h, native_w)
-        };
-
+    for s in 0..num_slices {
         for h in 0..native_h {
             for w in 0..native_w {
                 let [ix, iy, iz] = reorient.canon_to_native(h, w, s);
-                raw_labels[[ix, iy, iz]] = pred_native[h * native_w + w];
+                raw_labels[[ix, iy, iz]] = canon_labels[[h, w, s]];
             }
         }
     }
 
-    // Match DOSMA `StanfordQDessBoneUNet2DSagittal.__postprocess_volume__`: keep only the
-    // largest 26-connected 3D component for each cartilage label (`1..=4`).
-    keep_largest_connected_component_per_label(&mut raw_labels);
-
     Ok(raw_labels)
+}
+
+type RunnableOnnxPlan = std::sync::Arc<TypedRunnableModel>;
+type SliceBatch = Vec<(usize, Vec<u16>)>;
+
+#[derive(Debug, Clone, Copy)]
+struct SliceInferenceSpec {
+    layout: ChannelLayout,
+    net_h: usize,
+    net_w: usize,
+    native_h: usize,
+    native_w: usize,
+}
+
+fn run_single_onnx_slice(
+    runnable: &RunnableOnnxPlan,
+    slice_idx: usize,
+    net_in: &[f32],
+    spec: SliceInferenceSpec,
+) -> Result<Vec<u16>> {
+    let SliceInferenceSpec {
+        layout,
+        net_h,
+        net_w,
+        native_h,
+        native_w,
+    } = spec;
+    let tensor = match layout {
+        ChannelLayout::Nhwc => {
+            Tensor::from_shape(&[1, net_h, net_w, 1], net_in).map_err(|err| QibaError::Onnx {
+                detail: format!("creating NHWC input tensor: {err}"),
+            })?
+        }
+        ChannelLayout::Nchw => {
+            Tensor::from_shape(&[1, 1, net_h, net_w], net_in).map_err(|err| QibaError::Onnx {
+                detail: format!("creating NCHW input tensor: {err}"),
+            })?
+        }
+    };
+
+    let outputs = runnable
+        .run(tvec!(tensor.into()))
+        .map_err(|err| QibaError::Onnx {
+            detail: format!("running ONNX inference on slice {slice_idx}: {err}"),
+        })?;
+    let out_tensor = outputs.first().ok_or_else(|| QibaError::Onnx {
+        detail: "ONNX model produced zero output tensors".to_string(),
+    })?;
+    let out_view = out_tensor
+        .to_plain_array_view::<f32>()
+        .map_err(|err| QibaError::Onnx {
+            detail: format!("reading f32 ONNX output tensor: {err}"),
+        })?;
+
+    let pred_net =
+        decode_output_slice(out_view.shape(), out_view.as_slice(), net_h, net_w, layout)?;
+    let pred_native = if (net_h, net_w) == (native_h, native_w) {
+        pred_net
+    } else {
+        resize_nearest_u16(&pred_net, net_h, net_w, native_h, native_w)
+    };
+    Ok(pred_native)
+}
+
+fn run_onnx_slices_parallel(
+    runnable: &RunnableOnnxPlan,
+    resized_slices: &[Vec<f32>],
+    spec: SliceInferenceSpec,
+) -> Result<Vec<Vec<u16>>> {
+    let num_slices = resized_slices.len();
+    let workers = thread::available_parallelism()
+        .map(NonZeroUsize::get)
+        .unwrap_or(1)
+        .clamp(1, MAX_ONNX_SLICE_WORKERS)
+        .min(num_slices.max(1));
+
+    if workers <= 1 {
+        let mut out = Vec::with_capacity(num_slices);
+        for (s, net_in) in resized_slices.iter().enumerate() {
+            out.push(run_single_onnx_slice(runnable, s, net_in, spec)?);
+        }
+        return Ok(out);
+    }
+
+    let next_slice = AtomicUsize::new(0);
+    let cancelled = AtomicBool::new(false);
+    let worker_results: Result<Vec<SliceBatch>> = thread::scope(|scope| {
+        let mut handles = Vec::with_capacity(workers);
+        let mut spawn_error: Option<QibaError> = None;
+        for worker_idx in 0..workers {
+            let spawn_res = thread::Builder::new()
+                .name(format!("qiba-onnx-{worker_idx}"))
+                .spawn_scoped(scope, || -> Result<SliceBatch> {
+                    let mut local = Vec::new();
+                    loop {
+                        if cancelled.load(Ordering::Relaxed) {
+                            break;
+                        }
+                        let s = next_slice.fetch_add(1, Ordering::Relaxed);
+                        if s >= num_slices {
+                            break;
+                        }
+                        match run_single_onnx_slice(runnable, s, &resized_slices[s], spec) {
+                            Ok(pred) => local.push((s, pred)),
+                            Err(err) => {
+                                cancelled.store(true, Ordering::Relaxed);
+                                return Err(err);
+                            }
+                        }
+                    }
+                    Ok(local)
+                });
+            match spawn_res {
+                Ok(handle) => handles.push(handle),
+                Err(err) => {
+                    cancelled.store(true, Ordering::Relaxed);
+                    spawn_error = Some(QibaError::Onnx {
+                        detail: format!(
+                            "spawning ONNX slice worker thread {worker_idx}/{workers}: {err}"
+                        ),
+                    });
+                    break;
+                }
+            }
+        }
+
+        let mut batches = Vec::with_capacity(handles.len());
+        let mut first_worker_err: Option<QibaError> = None;
+        for handle in handles {
+            match handle.join() {
+                Ok(Ok(batch)) => batches.push(batch),
+                Ok(Err(err)) => {
+                    if first_worker_err.is_none() {
+                        first_worker_err = Some(err);
+                    }
+                }
+                Err(_) => {
+                    if first_worker_err.is_none() {
+                        first_worker_err = Some(QibaError::Onnx {
+                            detail: "ONNX slice worker thread terminated unexpectedly".to_string(),
+                        });
+                    }
+                }
+            }
+        }
+        if let Some(err) = spawn_error {
+            return Err(err);
+        }
+        if let Some(err) = first_worker_err {
+            return Err(err);
+        }
+        Ok(batches)
+    });
+
+    let mut ordered: Vec<Option<Vec<u16>>> = vec![None; num_slices];
+    for batch in worker_results? {
+        for (s, pred) in batch {
+            ordered[s] = Some(pred);
+        }
+    }
+    ordered
+        .into_iter()
+        .enumerate()
+        .map(|(s, maybe)| {
+            maybe.ok_or_else(|| QibaError::Onnx {
+                detail: format!("missing ONNX segmentation output for slice {s}"),
+            })
+        })
+        .collect()
 }
 
 fn inspect_input_spec(model: &InferenceModel) -> Result<OnnxInputSpec> {
@@ -792,11 +944,12 @@ fn resize_nearest_u16(src: &[u16], sh: usize, sw: usize, dh: usize, dw: usize) -
     dst
 }
 
-/// Retain only the largest 26-connected 3D component for each DOSMA cartilage label (`1..=4`),
-/// zeroing smaller detached islands.
+/// Retain only the largest 6-connected (face-connected) 3D component for each DOSMA cartilage
+/// label (`1..=4`), zeroing smaller detached islands.
 ///
-/// Matches DOSMA `StanfordQDessBoneUNet2DSagittal.__postprocess_volume__` (which calls
-/// `skimage.measure.label` with default `connectivity = mask.ndim = 3`, i.e. 26-connectivity).
+/// Matches upstream DOSMA `StanfordQDessBoneUNet2DSagittal.__postprocess_segmentation__`, which
+/// calls `get_connected_segments` -> `largest_cc` -> `scipy.ndimage.label` (default 3D
+/// face-connectivity, `generate_binary_structure(3, 1)`).
 fn keep_largest_connected_component_per_label(labels: &mut Array3<u16>) {
     let (nx, ny, nz) = labels.dim();
     let total = nx.saturating_mul(ny).saturating_mul(nz);
@@ -829,26 +982,30 @@ fn keep_largest_connected_component_per_label(labels: &mut Array3<u16>) {
 
                 while let Some([cx, cy, cz]) = stack.pop() {
                     component.push([cx, cy, cz]);
-                    let x_lo = cx.saturating_sub(1);
-                    let x_hi = (cx + 1).min(nx - 1);
-                    let y_lo = cy.saturating_sub(1);
-                    let y_hi = (cy + 1).min(ny - 1);
-                    let z_lo = cz.saturating_sub(1);
-                    let z_hi = (cz + 1).min(nz - 1);
-
-                    for nx_i in x_lo..=x_hi {
-                        for ny_i in y_lo..=y_hi {
-                            for nz_i in z_lo..=z_hi {
-                                if nx_i == cx && ny_i == cy && nz_i == cz {
-                                    continue;
-                                }
-                                let nidx = flat_index(nx_i, ny_i, nz_i);
-                                if !visited[nidx] && labels[[nx_i, ny_i, nz_i]] == lbl {
-                                    visited[nidx] = true;
-                                    stack.push([nx_i, ny_i, nz_i]);
-                                }
-                            }
+                    let mut try_push = |nx_i: usize, ny_i: usize, nz_i: usize| {
+                        let nidx = flat_index(nx_i, ny_i, nz_i);
+                        if !visited[nidx] && labels[[nx_i, ny_i, nz_i]] == lbl {
+                            visited[nidx] = true;
+                            stack.push([nx_i, ny_i, nz_i]);
                         }
+                    };
+                    if cx > 0 {
+                        try_push(cx - 1, cy, cz);
+                    }
+                    if cx + 1 < nx {
+                        try_push(cx + 1, cy, cz);
+                    }
+                    if cy > 0 {
+                        try_push(cx, cy - 1, cz);
+                    }
+                    if cy + 1 < ny {
+                        try_push(cx, cy + 1, cz);
+                    }
+                    if cz > 0 {
+                        try_push(cx, cy, cz - 1);
+                    }
+                    if cz + 1 < nz {
+                        try_push(cx, cy, cz + 1);
                     }
                 }
 
@@ -1274,8 +1431,9 @@ mod tests {
     fn connected_component_filter_keeps_largest_3d_island_per_cartilage_label() {
         let mut labels = Array3::<u16>::zeros((8, 8, 6));
 
-        // Main femoral cartilage (label 2): 8-voxel 2x2x2 block + 1 diagonally (26-connected)
-        // touching voxel at (3, 3, 3) => 9-voxel single component.
+        // Main femoral cartilage (label 2): 8-voxel 2x2x2 block + 1 face-connected voxel at
+        // (3, 2, 2) => 9-voxel single 6-connected component. A diagonally-touching voxel at
+        // (3, 3, 3) is NOT 6-connected (matching scipy.ndimage.label) and must be pruned.
         for x in 1..=2 {
             for y in 1..=2 {
                 for z in 1..=2 {
@@ -1283,6 +1441,7 @@ mod tests {
                 }
             }
         }
+        labels[[3, 2, 2]] = DOSMA_FEMORAL_CARTILAGE;
         labels[[3, 3, 3]] = DOSMA_FEMORAL_CARTILAGE;
 
         // Detached smaller femoral cartilage island (2 voxels) far away at (6..=7, 6, 4).
@@ -1297,7 +1456,7 @@ mod tests {
 
         keep_largest_connected_component_per_label(&mut labels);
 
-        // Main 9-voxel femoral component (including 26-connected diagonal neighbor) survives.
+        // Main 9-voxel face-connected femoral component survives; diagonal-only corner is pruned.
         for x in 1..=2 {
             for y in 1..=2 {
                 for z in 1..=2 {
@@ -1305,7 +1464,8 @@ mod tests {
                 }
             }
         }
-        assert_eq!(labels[[3, 3, 3]], DOSMA_FEMORAL_CARTILAGE);
+        assert_eq!(labels[[3, 2, 2]], DOSMA_FEMORAL_CARTILAGE);
+        assert_eq!(labels[[3, 3, 3]], 0);
         // Detached femoral island is pruned to 0.
         assert_eq!(labels[[6, 6, 4]], 0);
         assert_eq!(labels[[7, 6, 4]], 0);
@@ -1315,5 +1475,83 @@ mod tests {
             assert_eq!(labels[[x, 7, 0]], DOSMA_PATELLAR_CARTILAGE);
         }
         assert_eq!(labels[[7, 0, 5]], 0);
+    }
+
+    #[test]
+    fn equal_sized_component_tie_break_is_invariant_under_native_axis_flips() {
+        let model_bytes = build_synthetic_test_onnx_model();
+        let (nx, ny, nz) = (8, 8, 4);
+
+        // Two identical bright 2x2 islands on opposite slices (slice 0 and slice 3) in canonical
+        // sagittal space, producing two equal-sized femoral cartilage components.
+        let mut canon_data = Array3::<f32>::from_elem((nx, ny, nz), 50.0);
+        for s in [0usize, 3] {
+            for r in 2..4 {
+                for c in 2..4 {
+                    canon_data[[r, c, s]] = 400.0;
+                }
+            }
+        }
+
+        // Canonical sagittal geometry: row=-Z (S->I), col=+Y (A->P), slice=-X (L->R).
+        let geom_canon = make_oriented_geometry(
+            nx,
+            ny,
+            nz,
+            [0.0, 1.0, 0.0, 0.0, 0.0, -1.0],
+            [-1.0, 0.0, 0.0],
+        );
+        // Opposite right-handed sagittal geometry: col=+Y, row=+Z (I->S), slice=+X (R->L),
+        // so canonical slice 0 maps to native slice 3 (and rows are flipped too).
+        let geom_flipped =
+            make_oriented_geometry(nx, ny, nz, [0.0, 1.0, 0.0, 0.0, 0.0, 1.0], [1.0, 0.0, 0.0]);
+
+        let build_vol = |geom: StackGeometry| -> SingleVolume {
+            let reorient = SagittalReorientation::from_geometry(&geom).unwrap();
+            let mut native = Array3::<f32>::zeros((nx, ny, nz));
+            for s in 0..nz {
+                for r in 0..nx {
+                    for c in 0..ny {
+                        let [ix, iy, iz] = reorient.canon_to_native(r, c, s);
+                        native[[ix, iy, iz]] = canon_data[[r, c, s]];
+                    }
+                }
+            }
+            SingleVolume {
+                data: native,
+                geometry: geom,
+                echo_count: 2,
+                reference_slice_paths: Vec::new(),
+                reference_frame_indices: Vec::new(),
+            }
+        };
+
+        let seg_canon = segment_dess_onnx(&build_vol(geom_canon.clone()), &model_bytes).unwrap();
+        let seg_flipped =
+            segment_dess_onnx(&build_vol(geom_flipped.clone()), &model_bytes).unwrap();
+
+        let re_canon = SagittalReorientation::from_geometry(&geom_canon).unwrap();
+        let re_flip = SagittalReorientation::from_geometry(&geom_flipped).unwrap();
+
+        let mut any_positive = false;
+        for s in 0..nz {
+            for r in 0..nx {
+                for c in 0..ny {
+                    let [ix1, iy1, iz1] = re_canon.canon_to_native(r, c, s);
+                    let [ix2, iy2, iz2] = re_flip.canon_to_native(r, c, s);
+                    assert_eq!(
+                        seg_canon[[ix1, iy1, iz1]],
+                        seg_flipped[[ix2, iy2, iz2]],
+                        "canonical tie-break mismatch at canonical ({r},{c},{s})"
+                    );
+                    if seg_canon[[ix1, iy1, iz1]] == DOSMA_FEMORAL_CARTILAGE {
+                        any_positive = true;
+                        // Canonical slice 0 must win the tie over canonical slice 3.
+                        assert_eq!(s, 0);
+                    }
+                }
+            }
+        }
+        assert!(any_positive);
     }
 }

@@ -561,7 +561,7 @@ impl AppManifest {
             if let Some(ref url) = asset.source_url {
                 if !is_allowed_asset_source_url(url) {
                     return Err(fail(&format!(
-                        "asset '{}' source_url '{url}' must be an https:// URL on an allowed upstream host (github.com or raw.githubusercontent.com) with no whitespace",
+                        "asset '{}' source_url '{url}' must be an https:// URL on an allowed upstream host (github.com, raw.githubusercontent.com, or commit-pinned huggingface.co/resolve/<40-hex-sha>/...) with no whitespace",
                         asset.id
                     )));
                 }
@@ -1801,7 +1801,8 @@ fn is_valid_sha256_hex(raw: &str) -> bool {
     raw.len() == 64 && raw.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
-const ALLOWED_ASSET_SOURCE_HOSTS: &[&str] = &["github.com", "raw.githubusercontent.com"];
+const ALLOWED_ASSET_SOURCE_HOSTS: &[&str] =
+    &["github.com", "raw.githubusercontent.com", "huggingface.co"];
 const MIN_WEBAPP_MEMORY_MIB: u64 = 256;
 const MAX_WEBAPP_MEMORY_MIB: u64 = 1_048_576;
 
@@ -1825,6 +1826,37 @@ fn is_safe_packaging_rel_path(raw: &str) -> bool {
     })
 }
 
+fn is_valid_git_commit_sha(raw: &str) -> bool {
+    raw.len() == 40 && raw.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+fn is_pinned_huggingface_resolve_path(path: &str) -> bool {
+    if path.contains('?') || path.contains('#') || path.contains('\\') || path.contains('%') {
+        return false;
+    }
+    let segs: Vec<&str> = path.split('/').collect();
+    if segs.iter().any(|s| {
+        s.is_empty()
+            || *s == "."
+            || *s == ".."
+            || !s
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'_' || b == b'-')
+    }) {
+        return false;
+    }
+    // Accept `<owner>/<repo>/resolve/<40-hex-sha>/<file...>` or
+    // `datasets/<owner>/<repo>/resolve/<40-hex-sha>/<file...>`.
+    let offset = if segs.first() == Some(&"datasets") {
+        1
+    } else {
+        0
+    };
+    segs.len() >= offset + 5
+        && segs[offset + 2] == "resolve"
+        && is_valid_git_commit_sha(segs[offset + 3])
+}
+
 fn is_allowed_asset_source_url(raw: &str) -> bool {
     if raw.is_empty() || raw.chars().any(|c| c.is_whitespace() || c.is_control()) {
         return false;
@@ -1839,7 +1871,239 @@ fn is_allowed_asset_source_url(raw: &str) -> bool {
         return false;
     }
     let host = authority.to_ascii_lowercase();
-    ALLOWED_ASSET_SOURCE_HOSTS.contains(&host.as_str())
+    if !ALLOWED_ASSET_SOURCE_HOSTS.contains(&host.as_str()) {
+        return false;
+    }
+    if host == "huggingface.co" {
+        return is_pinned_huggingface_resolve_path(path);
+    }
+    true
+}
+
+/// Expand a `toml_edit` key..value byte span to the full line range (from the start of the
+/// key's line through the trailing comment and newline on the value's closing line) so removing a
+/// key-value entry leaves no stray whitespace or orphaned `# comment`.
+fn full_toml_entry_line_span(
+    raw: &str,
+    key_span: std::ops::Range<usize>,
+    val_span: std::ops::Range<usize>,
+) -> std::ops::Range<usize> {
+    let bytes = raw.as_bytes();
+    let mut start = key_span.start;
+    while start > 0 && bytes[start - 1] != b'\n' {
+        start -= 1;
+    }
+    let mut end = val_span.end;
+    while end < bytes.len() && bytes[end] != b'\n' {
+        end += 1;
+    }
+    if end < bytes.len() && bytes[end] == b'\n' {
+        end += 1;
+    }
+    start..end
+}
+
+/// Surgically update `file_sha256` (and optionally remove stale `source_url` / `archive_sha256`)
+/// on a single `[[assets]]` entry using a TOML 1.0 parser (`toml_edit`).
+///
+/// Splices only the parser-identified byte spans inside the target `[[assets]]` table so every
+/// surrounding byte (including CRLF line endings, comments on the `file_sha256` line, preceding
+/// `[[assets]]` entries, and multiline string contents) is preserved verbatim. When the target
+/// asset's existing `file_sha256` already matches `file_sha256` (case-insensitively) and
+/// `!clear_remote_provenance`, returns `raw_toml` byte-for-byte unchanged.
+///
+/// # Errors
+/// Returns [`PrideError::InvalidManifest`] if `file_sha256` is not 64 hex characters, `raw_toml`
+/// cannot be parsed, `asset_id` is missing or duplicated, or the rewritten manifest fails
+/// [`AppManifest::validate`].
+pub fn rewrite_manifest_asset_pin(
+    raw_toml: &str,
+    path: &Path,
+    asset_id: &str,
+    file_sha256: &str,
+    clear_remote_provenance: bool,
+) -> Result<String> {
+    let fail = |reason: String| PrideError::InvalidManifest {
+        path: path.to_path_buf(),
+        reason,
+    };
+    if !is_valid_sha256_hex(file_sha256) {
+        return Err(fail(format!(
+            "asset '{asset_id}' file_sha256 '{file_sha256}' must be 64 hex characters"
+        )));
+    }
+    let sha_lower = file_sha256.to_ascii_lowercase();
+    let line_ending = if raw_toml.contains("\r\n") {
+        "\r\n"
+    } else {
+        "\n"
+    };
+    // Use `ImDocument::parse` so `toml_edit` preserves exact original byte spans into `raw_toml`
+    // (`DocumentMut` clears spans via `despan`).
+    let im_doc = toml_edit::ImDocument::parse(raw_toml)
+        .map_err(|err| fail(format!("parsing TOML manifest: {err}")))?;
+
+    let assets_item = im_doc
+        .get("assets")
+        .ok_or_else(|| fail(format!("manifest has no 'assets' entries for '{asset_id}'")))?;
+
+    let mut matched = 0usize;
+    let mut unchanged = false;
+    let mut byte_edits: Option<Vec<(std::ops::Range<usize>, String)>> = None;
+
+    if let Some(aot) = assets_item.as_array_of_tables() {
+        let mut edits: Vec<(std::ops::Range<usize>, String)> = Vec::new();
+        for table in aot.iter() {
+            if table.get("id").and_then(|v| v.as_str()) == Some(asset_id) {
+                matched += 1;
+                let same_sha = table
+                    .get("file_sha256")
+                    .and_then(|v| v.as_str())
+                    .is_some_and(|existing| existing.eq_ignore_ascii_case(&sha_lower));
+                if same_sha && !clear_remote_provenance {
+                    unchanged = true;
+                    continue;
+                }
+                if let Some(val_span) = table
+                    .get("file_sha256")
+                    .and_then(|item| item.as_value())
+                    .and_then(|val| val.span())
+                {
+                    edits.push((val_span, format!("\"{sha_lower}\"")));
+                } else if let Some((id_key, id_item)) = table.get_key_value("id") {
+                    let (Some(id_ks), Some(id_vs)) = (id_key.span(), id_item.span()) else {
+                        return Err(fail(format!(
+                            "could not determine byte span for 'id' in [[assets]] '{asset_id}'"
+                        )));
+                    };
+                    // Insert immediately after the `id = ...` line (which is always present and
+                    // strictly disjoint from any removed `source_url`/`archive_sha256` lines).
+                    let id_line_end = full_toml_entry_line_span(raw_toml, id_ks, id_vs).end;
+                    let needs_leading_nl = id_line_end > 0
+                        && !matches!(raw_toml.as_bytes()[id_line_end - 1], b'\n' | b'\r');
+                    let prefix = if needs_leading_nl { line_ending } else { "" };
+                    edits.push((
+                        id_line_end..id_line_end,
+                        format!("{prefix}file_sha256 = \"{sha_lower}\"{line_ending}"),
+                    ));
+                } else {
+                    return Err(fail(format!(
+                        "could not determine byte span for [[assets]] '{asset_id}'"
+                    )));
+                }
+                if clear_remote_provenance {
+                    for key_name in ["source_url", "archive_sha256"] {
+                        if let Some((key, item)) = table.get_key_value(key_name) {
+                            let (Some(ks), Some(vs)) = (key.span(), item.span()) else {
+                                return Err(fail(format!(
+                                    "could not determine byte span for '{key_name}' in '{asset_id}'"
+                                )));
+                            };
+                            edits
+                                .push((full_toml_entry_line_span(raw_toml, ks, vs), String::new()));
+                        }
+                    }
+                }
+            }
+        }
+        byte_edits = Some(edits);
+    } else if let Some(arr) = assets_item.as_array() {
+        for val in arr.iter() {
+            if let Some(inline) = val.as_inline_table() {
+                if inline.get("id").and_then(|v| v.as_str()) == Some(asset_id) {
+                    matched += 1;
+                    let same_sha = inline
+                        .get("file_sha256")
+                        .and_then(|v| v.as_str())
+                        .is_some_and(|existing| existing.eq_ignore_ascii_case(&sha_lower));
+                    if same_sha && !clear_remote_provenance {
+                        unchanged = true;
+                    }
+                }
+            }
+        }
+    } else {
+        return Err(fail(
+            "manifest 'assets' key must be an array of tables".to_string(),
+        ));
+    }
+
+    if matched != 1 {
+        return Err(fail(format!(
+            "expected exactly one [[assets]] entry with id='{asset_id}'; found {matched}"
+        )));
+    }
+
+    let out = if unchanged {
+        raw_toml.to_string()
+    } else if let Some(mut edits) = byte_edits {
+        // Sort descending and verify spans are strictly non-overlapping before splicing.
+        edits.sort_by(|a, b| {
+            b.0.start
+                .cmp(&a.0.start)
+                .then_with(|| b.0.end.cmp(&a.0.end))
+        });
+        let mut prev_start = raw_toml.len();
+        for (range, _) in &edits {
+            if range.start > range.end || range.end > prev_start {
+                return Err(fail(format!(
+                    "overlapping or out-of-bounds TOML edit span {range:?} while pinning '{asset_id}'"
+                )));
+            }
+            prev_start = range.start;
+        }
+        let mut buf = raw_toml.to_string();
+        for (range, replacement) in edits {
+            buf.replace_range(range, &replacement);
+        }
+        buf
+    } else {
+        let mut mut_doc = im_doc.into_mut();
+        if let Some(arr) = mut_doc.get_mut("assets").and_then(|i| i.as_array_mut()) {
+            for val in arr.iter_mut() {
+                if let Some(inline) = val.as_inline_table_mut() {
+                    if inline.get("id").and_then(|v| v.as_str()) == Some(asset_id) {
+                        let mut replacement = toml_edit::Value::from(sha_lower.as_str());
+                        if let Some(old_val) = inline.get("file_sha256") {
+                            *replacement.decor_mut() = old_val.decor().clone();
+                        }
+                        inline.insert("file_sha256", replacement);
+                        if clear_remote_provenance {
+                            inline.remove("source_url");
+                            inline.remove("archive_sha256");
+                        }
+                    }
+                }
+            }
+        }
+        mut_doc.to_string()
+    };
+
+    // Validate the resulting manifest and verify the postcondition on the parsed target asset.
+    let parsed: AppManifest = toml::from_str(&out).map_err(|err| fail(err.to_string()))?;
+    parsed.validate(path)?;
+    let post_asset = parsed
+        .assets
+        .iter()
+        .find(|a| a.id == asset_id)
+        .ok_or_else(|| fail(format!("asset '{asset_id}' missing after rewrite")))?;
+    if !post_asset
+        .file_sha256
+        .as_deref()
+        .is_some_and(|h| h.eq_ignore_ascii_case(&sha_lower))
+    {
+        return Err(fail(format!(
+            "rewritten asset '{asset_id}' file_sha256 does not match expected '{sha_lower}'"
+        )));
+    }
+    if clear_remote_provenance
+        && (post_asset.source_url.is_some() || post_asset.archive_sha256.is_some())
+    {
+        return Err(fail(format!(
+            "rewritten asset '{asset_id}' retained remote provenance after clear_remote_provenance"
+        )));
+    }
+    Ok(out)
 }
 
 fn xml_escape(input: &str) -> String {
@@ -2616,5 +2880,206 @@ relative_path = "dcm2niix.exe"
         let mut dwi_nifti_grid = dwi;
         dwi_nifti_grid.webapp.as_mut().unwrap().grid_mode = WebappGridMode::NiftiGrid;
         assert!(dwi_nifti_grid.validate(Path::new("app.toml")).is_err());
+    }
+
+    #[test]
+    fn huggingface_asset_source_url_requires_immutable_commit_sha() {
+        assert!(is_allowed_asset_source_url(
+            "https://huggingface.co/neurodeskorg/qiba-msk-dosma/resolve/0123456789abcdef0123456789abcdef01234567/goyal_sagittal.onnx"
+        ));
+        assert!(is_allowed_asset_source_url(
+            "https://huggingface.co/datasets/neurodeskorg/webapps/resolve/0123456789abcdef0123456789abcdef01234567/sub/file.onnx"
+        ));
+        // Unpinned moving branches, short SHAs, traversal, query params, and non-resolve paths must fail.
+        for bad in [
+            "https://huggingface.co/neurodeskorg/qiba-msk-dosma/resolve/main/goyal_sagittal.onnx",
+            "https://huggingface.co/neurodeskorg/qiba-msk-dosma/blob/0123456789abcdef0123456789abcdef01234567/goyal_sagittal.onnx",
+            "https://huggingface.co/neurodeskorg/qiba-msk-dosma/resolve/0123456789abcdef/goyal_sagittal.onnx",
+            "https://huggingface.co/neurodeskorg/qiba-msk-dosma/resolve/0123456789abcdef0123456789abcdef01234567/../goyal_sagittal.onnx",
+            "https://huggingface.co/neurodeskorg/qiba-msk-dosma/resolve/0123456789abcdef0123456789abcdef01234567/%2e%2e/main/goyal_sagittal.onnx",
+            "https://huggingface.co/neurodeskorg/qiba-msk-dosma/resolve/0123456789abcdef0123456789abcdef01234567/goyal_sagittal.onnx?download=true",
+        ] {
+            assert!(
+                !is_allowed_asset_source_url(bad),
+                "expected Hugging Face URL '{bad}' to be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn rewrite_manifest_asset_pin_handles_multiline_strings_comments_and_preceding_assets() {
+        let lic_sha = "1111111111111111111111111111111111111111111111111111111111111111";
+        let old_sha = "2222222222222222222222222222222222222222222222222222222222222222";
+        let new_sha = "3333333333333333333333333333333333333333333333333333333333333333";
+        let raw = format!(
+            r#"id = "qiba-msk"
+version = "0.1.0"
+runtime_tier = "portable-onnx"
+
+[pride]
+package_name = "Inline QIBA MSK Pride"
+install_dir = "inlineQibaMskPride"
+entrypoint = "pride-launch.pl"
+work_dir_name = "qiba-msk-work"
+
+[inputs]
+min_series = 2
+max_series = 3
+
+[packaging]
+requires_vc_runtime = false
+disallow_native_libs = true
+required_notices = ["models/DOSMA.LICENSE"]
+
+[[assets]]
+id = "dosma-license"
+relative_path = "models/DOSMA.LICENSE"
+file_sha256 = '{lic_sha}' # [license pin]
+license = """
+GPL-3.0-only
+id = "dosma-goyal-sagittal-onnx"
+"""
+
+[[assets]]
+id = 'dosma-goyal-sagittal-onnx' # [model]
+relative_path = "models/goyal_sagittal.onnx"
+file_sha256 = '{old_sha}' # [upstream pin]
+archive_sha256 = '{old_sha}' # [archive]
+source_url = 'https://huggingface.co/neurodeskorg/qiba-msk-dosma/resolve/0123456789abcdef0123456789abcdef01234567/goyal_sagittal.onnx' # [hf]
+license = """
+GPL-3.0-only
+source_url = "keep-this-literal-line"
+"""
+"#
+        );
+
+        // Matching pin (even uppercase) with clear_remote_provenance = false stays byte-identical.
+        let same = rewrite_manifest_asset_pin(
+            &raw,
+            Path::new("app.toml"),
+            "dosma-goyal-sagittal-onnx",
+            &old_sha.to_ascii_uppercase(),
+            false,
+        )
+        .unwrap();
+        assert_eq!(same, raw);
+
+        // Local override updates only the target asset's file_sha256, strips only its real
+        // source_url/archive_sha256 keys, and preserves preceding assets & multiline license text.
+        let rewritten = rewrite_manifest_asset_pin(
+            &raw,
+            Path::new("app.toml"),
+            "dosma-goyal-sagittal-onnx",
+            new_sha,
+            true,
+        )
+        .unwrap();
+        let parsed: AppManifest = toml::from_str(&rewritten).unwrap();
+        parsed.validate(Path::new("app.toml")).unwrap();
+        assert_eq!(parsed.assets.len(), 2);
+        assert_eq!(parsed.assets[0].id, "dosma-license");
+        assert_eq!(parsed.assets[0].file_sha256.as_deref(), Some(lic_sha));
+        assert!(parsed.assets[0]
+            .license
+            .as_deref()
+            .unwrap()
+            .contains("id = \"dosma-goyal-sagittal-onnx\""));
+        assert_eq!(parsed.assets[1].id, "dosma-goyal-sagittal-onnx");
+        assert_eq!(parsed.assets[1].file_sha256.as_deref(), Some(new_sha));
+        assert_eq!(parsed.assets[1].source_url, None);
+        assert_eq!(parsed.assets[1].archive_sha256, None);
+        assert!(parsed.assets[1]
+            .license
+            .as_deref()
+            .unwrap()
+            .contains("source_url = \"keep-this-literal-line\""));
+        // Trailing comment on the rewritten file_sha256 line must survive verbatim.
+        assert!(
+            rewritten.contains(&format!("file_sha256 = \"{new_sha}\" # [upstream pin]")),
+            "expected hash-line comment preserved, got:\n{rewritten}"
+        );
+
+        // CRLF manifest: rewriting a digest must preserve all CRLF line endings and surrounding bytes.
+        let raw_crlf = raw.replace('\n', "\r\n");
+        let target_header_pos = raw_crlf
+            .find("[[assets]]\r\nid = 'dosma-goyal-sagittal-onnx'")
+            .unwrap();
+        let rewritten_crlf = rewrite_manifest_asset_pin(
+            &raw_crlf,
+            Path::new("app.toml"),
+            "dosma-goyal-sagittal-onnx",
+            new_sha,
+            true,
+        )
+        .unwrap();
+        assert_eq!(
+            &rewritten_crlf[..target_header_pos],
+            &raw_crlf[..target_header_pos],
+            "bytes before target [[assets]] table must remain byte-for-byte identical"
+        );
+        assert!(
+            !rewritten_crlf.replace("\r\n", "").contains('\n'),
+            "CRLF manifest must not gain bare LF line endings after rewrite"
+        );
+        assert!(
+            rewritten_crlf.contains(&format!("file_sha256 = \"{new_sha}\" # [upstream pin]\r\n"))
+        );
+
+        // Missing file_sha256 + clear_remote_provenance + final `source_url` line ending in ` #x`
+        // with no trailing newline (both LF and CRLF) must insert `file_sha256` outside deletion
+        // spans and preserve surrounding bytes.
+        let unpinned_raw = concat!(
+            "id = \"qiba-msk\"\n",
+            "version = \"0.1.0\"\n",
+            "runtime_tier = \"portable-onnx\"\n\n",
+            "[pride]\n",
+            "package_name = \"Inline QIBA MSK Pride\"\n",
+            "install_dir = \"inlineQibaMskPride\"\n",
+            "entrypoint = \"pride-launch.pl\"\n",
+            "work_dir_name = \"qiba-msk-work\"\n\n",
+            "[inputs]\n",
+            "min_series = 2\n",
+            "max_series = 3\n\n",
+            "[packaging]\n",
+            "requires_vc_runtime = false\n",
+            "disallow_native_libs = true\n\n",
+            "[[assets]]\n",
+            "id = \"dosma-goyal-sagittal-onnx\"\n",
+            "relative_path = \"models/goyal_sagittal.onnx\"\n",
+            "source_url = 'https://huggingface.co/neurodeskorg/qiba-msk-dosma/resolve/0123456789abcdef0123456789abcdef01234567/goyal_sagittal.onnx' #x",
+        );
+        for candidate in [unpinned_raw.to_string(), unpinned_raw.replace('\n', "\r\n")] {
+            let rewritten_unpinned = rewrite_manifest_asset_pin(
+                &candidate,
+                Path::new("app.toml"),
+                "dosma-goyal-sagittal-onnx",
+                new_sha,
+                true,
+            )
+            .unwrap();
+            let parsed_unpinned: AppManifest = toml::from_str(&rewritten_unpinned).unwrap();
+            parsed_unpinned.validate(Path::new("app.toml")).unwrap();
+            assert_eq!(parsed_unpinned.assets.len(), 1);
+            assert_eq!(
+                parsed_unpinned.assets[0].file_sha256.as_deref(),
+                Some(new_sha)
+            );
+            assert_eq!(parsed_unpinned.assets[0].source_url, None);
+            assert_eq!(parsed_unpinned.assets[0].archive_sha256, None);
+            assert!(
+                rewritten_unpinned.contains(&format!("file_sha256 = \"{new_sha}\"")),
+                "expected clean file_sha256 line in:\n{rewritten_unpinned}"
+            );
+            assert!(
+                !rewritten_unpinned.contains("#x"),
+                "removed source_url comment should not linger in:\n{rewritten_unpinned}"
+            );
+            if candidate.contains("\r\n") {
+                assert!(
+                    !rewritten_unpinned.replace("\r\n", "").contains('\n'),
+                    "CRLF unpinned manifest must not gain bare LF line endings"
+                );
+            }
+        }
     }
 }

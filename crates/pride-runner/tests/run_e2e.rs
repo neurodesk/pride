@@ -1037,8 +1037,24 @@ fn qiba_msk_cli_self_check_replay_and_parity_verification_e2e() {
     .unwrap();
 
     let src_manifest = repo_root.join("apps").join("qiba-msk").join("app.toml");
-    let mut raw_toml = fs::read_to_string(&src_manifest).unwrap();
-    raw_toml.push_str(&format!("\nfile_sha256 = \"{onnx_sha}\"\n"));
+    let raw_src = fs::read_to_string(&src_manifest).unwrap();
+    let mut replaced = false;
+    let mut raw_toml: String = raw_src
+        .lines()
+        .map(|line| {
+            if line.trim_start().starts_with("file_sha256") {
+                replaced = true;
+                format!("file_sha256 = \"{onnx_sha}\"")
+            } else {
+                line.to_string()
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    raw_toml.push('\n');
+    if !replaced {
+        raw_toml.push_str(&format!("file_sha256 = \"{onnx_sha}\"\n"));
+    }
     let staged_manifest = bundle_dir.join("app.toml");
     fs::write(&staged_manifest, &raw_toml).unwrap();
     AppManifest::load(&staged_manifest).unwrap();

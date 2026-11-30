@@ -203,31 +203,15 @@ Select the required input series in the PRIDE browser and launch the correspondi
   - `S03_IM_*.dcm`: `MAPSS T2 (ms)` (emitted when MAPSS T2 is selected; omitted otherwise)
   - `S04_IM_0001.dcm`: `QIBA MSK QC Report` (fixed series index `S04` even when T2 is omitted; 512×512 patient-linked Classic MR DICOM inheriting Patient/Study metadata so PRIDE files it under the exam, with a fresh non-anatomical `FrameOfReferenceUID`, `QualityControlImage = YES`, and no PHI in its burned-in text)
   - Retained JSON metrics: `<work_dir>\qiba-msk-metrics.json` (including per-label and aggregate `Whole Cartilage` summaries)
-- **Building a site-licensed `qiba-msk` offline Windows bundle:** Because upstream DOSMA `goyal_sagittal` weights are GPL-3.0 licensed, `qiba-msk` bundles are assembled locally after licensing review and parity verification:
+- **Building a `qiba-msk` offline Windows bundle:** Upstream DOSMA `goyal_sagittal` ONNX weights (`GPL-3.0-only`, `apps/qiba-msk/DOSMA.LICENSE`) and the verified clinical knee parity fixture (`apps/qiba-msk/PARITY-FIXTURE.json`, `Dice = 1.000000` on Zenodo `10.5281/zenodo.3820248`) are pinned in `apps/qiba-msk/app.toml` (`neurodeskorg/qiba-msk-dosma`):
   ```powershell
-  # 1. Export DOSMA goyal_sagittal weights to ONNX and record SHA-256
-  python3 scripts/export-goyal-sagittal-onnx.py --output models/goyal_sagittal.onnx
-
-  # 2. Verify Rust tract-onnx parity against a DOSMA Python reference segmentation (Dice >= 0.99)
-  python3 scripts/verify-qiba-parity.py `
-      --model models/goyal_sagittal.onnx `
-      --reference-labels ref/dosma_cartilage_labels.nii.gz `
-      --runner target/release/pride-runner.exe `
-      --manifest apps/qiba-msk/app.toml `
-      --input-dir ref/qiba_study_dicoms `
-      --output PARITY-FIXTURE.json
-
-  # 3. Assemble, verify (enforcing models/DOSMA.LICENSE + zero native DLLs), and install
-  $ModelSha = (Get-FileHash models/goyal_sagittal.onnx -Algorithm SHA256).Hash.ToLowerInvariant()
+  # Assemble directly from the pinned Hugging Face commit, apps/qiba-msk/DOSMA.LICENSE, and PARITY-FIXTURE.json:
   ./scripts/build-bundle.ps1 -App qiba-msk -OutDir dist\qiba-msk `
-      -ModelPath models\goyal_sagittal.onnx `
-      -ModelSha256 $ModelSha `
-      -ModelLicense models\DOSMA.LICENSE `
-      -ParityFixture PARITY-FIXTURE.json `
       -Zip dist\neurodesk-pride-qiba-msk-windows-x64.zip -Force
-  ./scripts/verify-bundle.ps1 -Bundle dist\qiba-msk
+  ./scripts/verify-bundle.ps1 -Bundle dist\qiba-msk -ExpectedManifest apps\qiba-msk\app.toml
   ./scripts/install-bundle.ps1 -Bundle dist\qiba-msk -PrideRoot E:\Research\PRIDE
   ```
+  To re-export or substitute a site-local checkpoint instead, run `scripts/export-goyal-sagittal-onnx.py`, verify live parity via `scripts/verify-qiba-parity.py`, and pass explicit `-ModelPath`, `-ModelSha256`, `-ModelLicense`, and `-ParityFixture` flags to `scripts/build-bundle.ps1`.
 
 ---
 

@@ -125,41 +125,50 @@ if ($App -in @('synthseg', 'flames', 'totalsegmentator', 'brain-extraction', 'mu
     }
 }
 elseif ($App -eq 'synthsr') {
-    # Fail loudly if the container OS image lacks dxgi.dll so a missing DirectX DLL cannot
-    # masquerade as a passing VC++ DLL-removal negative control.
-    if (-not (Test-Path -LiteralPath 'C:\Windows\System32\dxgi.dll' -PathType Leaf)) {
-        throw 'Container image lacks C:\Windows\System32\dxgi.dll required at load time by upstream synthsr.exe; cannot validate VC++ DLL-removal negative control on this image without a CPU-only build'
-    }
-    $SynthSrDir = Join-Path $PackageDir 'synthsr'
-    '--- Negative control: synthsr.exe without the bundle app-local Visual C++ DLLs'
-    $ControlDir = 'C:\control\synthsr'
-    try {
-        if (Test-Path -LiteralPath $ControlDir) {
-            Remove-Item -LiteralPath $ControlDir -Recurse -Force
+    if ($SystemRuntime -eq 'none') {
+        # Fail loudly if the container OS image lacks dxgi.dll so a missing DirectX DLL cannot
+        # masquerade as a passing VC++ DLL-removal negative control.
+        if (-not (Test-Path -LiteralPath 'C:\Windows\System32\dxgi.dll' -PathType Leaf)) {
+            throw 'Container image lacks C:\Windows\System32\dxgi.dll required at load time by upstream synthsr.exe; cannot validate VC++ DLL-removal negative control on this image without a CPU-only build'
         }
-        New-Item -ItemType Directory -Force (Split-Path -Parent $ControlDir) | Out-Null
-        Copy-Item -LiteralPath $SynthSrDir -Destination $ControlDir -Recurse
-        Remove-VcRuntimeDlls $ControlDir
+        $SynthSrDir = Join-Path $PackageDir 'synthsr'
+        '--- Negative control: synthsr.exe without the bundle app-local Visual C++ DLLs'
+        $ControlDir = 'C:\control\synthsr'
+        try {
+            if (Test-Path -LiteralPath $ControlDir) {
+                Remove-Item -LiteralPath $ControlDir -Recurse -Force
+            }
+            New-Item -ItemType Directory -Force (Split-Path -Parent $ControlDir) | Out-Null
+            Copy-Item -LiteralPath $SynthSrDir -Destination $ControlDir -Recurse
+            Remove-VcRuntimeDlls $ControlDir
 
-        $ErrorActionPreference = 'Continue'
-        $NegOutput = & (Join-Path $ControlDir 'synthsr.exe') --self-check 2>&1 | Out-String
-        $NegExit = $LASTEXITCODE
-        $ErrorActionPreference = 'Stop'
-        $ExpectedCodes = @(-1073741515, -1073741511) # STATUS_DLL_NOT_FOUND, STATUS_ENTRYPOINT_NOT_FOUND
-        if ($ExpectedCodes -notcontains $NegExit) {
-            throw "SynthSR negative control ($SystemRuntime) expected STATUS_DLL_NOT_FOUND (-1073741515) or STATUS_ENTRYPOINT_NOT_FOUND (-1073741511), got exit $NegExit ($NegOutput)"
+            $ErrorActionPreference = 'Continue'
+            $NegOutput = & (Join-Path $ControlDir 'synthsr.exe') --self-check 2>&1 | Out-String
+            $NegExit = $LASTEXITCODE
+            $ErrorActionPreference = 'Stop'
+            $ExpectedCodes = @(-1073741515, -1073741511) # STATUS_DLL_NOT_FOUND, STATUS_ENTRYPOINT_NOT_FOUND
+            if ($ExpectedCodes -notcontains $NegExit) {
+                throw "SynthSR negative control ($SystemRuntime) expected STATUS_DLL_NOT_FOUND (-1073741515) or STATUS_ENTRYPOINT_NOT_FOUND (-1073741511), got exit $NegExit ($NegOutput)"
+            }
+            "Negative control failed as expected without app-local VC++ DLLs (exit $NegExit)"
         }
-        "Negative control failed as expected without app-local VC++ DLLs (exit $NegExit)"
+        finally {
+            if (Test-Path -LiteralPath $ControlDir) {
+                Remove-Item -LiteralPath $ControlDir -Recurse -Force
+            }
+        }
     }
-    finally {
-        if (Test-Path -LiteralPath $ControlDir) {
-            Remove-Item -LiteralPath $ControlDir -Recurse -Force
-        }
+    else {
+        # Upstream synthsr 0.6.20261119 (onnxruntime 1.28.0) requires VC++ runtime DLLs on a bare
+        # host (proved by the 'none' negative control) but no longer relies on 14.40+-only entry
+        # points on VC++ 2019 (14.29). Verify unmodified positive execution alongside system VC++ 2019.
+        "--- SynthSR ($SystemRuntime): skipping DLL-removal negative control (covered on 'none'); verifying unmodified bundle"
     }
 }
-elseif ($App -in @('n4', 'brainchop', 'degibbs')) {
-    # n4.exe, brainchop.exe, degibbs.exe, runtime/node.exe, and dcm2niix.exe are statically linked
-    # with zero VC++ runtime imports; positive execution in a clean Server Core container proves zero CRT dependency.
+elseif ($App -in @('n4', 'brainchop', 'degibbs', 'dwidenoise')) {
+    # n4.exe, brainchop.exe, degibbs.exe, dwidenoise.exe, runtime/node.exe, and dcm2niix.exe are
+    # statically linked with zero VC++ runtime imports; positive execution in a clean Server Core
+    # container proves zero CRT dependency.
     "--- Static/WASM bundle ($App): no VC++ DLL dependency expected; verifying directly on container"
 }
 elseif ($App -eq 'qsmxt') {

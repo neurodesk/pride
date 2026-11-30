@@ -470,6 +470,14 @@ required_notices = ["NOTICE\U0000002C2026.txt"]
     if ($QibaPins.install_dir -ne 'inlineQibaMskPride' -or [bool]$QibaPins.requires_vc_runtime -or -not [bool]$QibaPins.disallow_native_libs) {
         throw "Unexpected qiba-msk -ShowPins output: $($QibaPins | ConvertTo-Json -Compress)"
     }
+    if (-not $QibaPins.model_url -or $QibaPins.model_url -notmatch '^https://huggingface\.co/neurodeskorg/qiba-msk-dosma/resolve/[0-9a-f]{40}/goyal_sagittal\.onnx$' `
+        -or -not $QibaPins.model_sha256 -or $QibaPins.model_sha256 -notmatch '^[0-9A-F]{64}$') {
+        throw "Unexpected qiba-msk pinned HF model output in -ShowPins: $($QibaPins | ConvertTo-Json -Compress)"
+    }
+    $CommittedQibaParity = Get-Content -LiteralPath (Join-Path 'apps' (Join-Path 'qiba-msk' 'PARITY-FIXTURE.json')) -Raw -Encoding UTF8 | ConvertFrom-Json
+    if (-not [String]::Equals([string]$CommittedQibaParity.model_sha256, [string]$QibaPins.model_sha256, [StringComparison]::OrdinalIgnoreCase)) {
+        throw "Committed apps/qiba-msk/PARITY-FIXTURE.json model_sha256 ($($CommittedQibaParity.model_sha256)) does not match app.toml pin ($($QibaPins.model_sha256))"
+    }
     $QibaTestOnnxB64 = 'CAc6mAMKPAoBeAoBdwoBYhIBeSIEQ29udioVCgxrZXJuZWxfc2hhcGVAA0ADoAEHKhEKBHBhZHNAAUABQAFAAaABBxIQdGVzdF9kb3NtYV9nb3lhbCroAQgGCAEIAwgDEAFCAXdK2AEAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAACAPwAAAD8AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAwAAAAAAAAAAAAAAAAAAAAAAqIQgGEAFCAWJKGAAAgD4AACDBAAAAAAAAIMEAACDBAAAAwFobCgF4EhYKFAgBEhAKAggBCgIIAQoCCAgKAggIYhsKAXkSFgoUCAESEAoCCAEKAggGCgIICAoCCAhCAhAL'
     $QibaOnnxPath = Join-Path $Work 'goyal_sagittal.onnx'
     [IO.File]::WriteAllBytes($QibaOnnxPath, [Convert]::FromBase64String($QibaTestOnnxB64))
@@ -565,6 +573,56 @@ required_notices = ["NOTICE\U0000002C2026.txt"]
     & $VerifyScript -Bundle $QibaOut
     if (-not (Test-Path -LiteralPath (Join-Path $QibaOut (Join-Path 'inlineQibaMskPride' (Join-Path 'models' 'DOSMA.LICENSE'))) -PathType Leaf)) {
         throw 'Expected models/DOSMA.LICENSE inside staged qiba-msk bundle'
+    }
+    $StagedQibaToml = Get-Content -LiteralPath (Join-Path $QibaOut (Join-Path 'inlineQibaMskPride' 'app.toml')) -Raw -Encoding UTF8
+    if ($StagedQibaToml -match '(?m)^\s*(?:source_url|archive_sha256)\s*=') {
+        throw 'Local -ModelPath override must strip stale upstream source_url/archive_sha256 from staged qiba-msk app.toml'
+    }
+
+    # Verify local -ModelPath override also strips single-quoted TOML values with `[bracket]`
+    # comments, never touches a preceding [[assets]] table's file_sha256, and never misreads
+    # fake `id = ...` or `source_url = ...` lines inside multiline `license = """..."""` strings.
+    $QibaLicHash = (Get-FileHash -LiteralPath $QibaLicensePath -Algorithm SHA256).Hash.ToLowerInvariant()
+    $QibaSingleQuoteManifest = Join-Path $Work 'qiba-single-quote.toml'
+    $PreAssetBlock = @"
+[[assets]]
+id = "dosma-license"
+relative_path = "models/DOSMA.LICENSE"
+file_sha256 = "$QibaLicHash" # [license pin]
+license = """
+GPL-3.0-only
+id = "dosma-goyal-sagittal-onnx"
+"""
+
+[[assets]]
+"@
+    $MultilineModelLicense = @"
+license = """
+GPL-3.0-only (models/DOSMA.LICENSE)
+source_url = "keep-literal-in-license"
+"""
+"@
+    $SingleQuoteToml = (Get-Content -LiteralPath (Join-Path 'apps' (Join-Path 'qiba-msk' 'app.toml')) -Raw -Encoding UTF8) `
+        -replace 'file_sha256\s*=\s*"([^"]*)"', "file_sha256 = '`$1' # [upstream pin]" `
+        -replace 'archive_sha256\s*=\s*"([^"]*)"', "archive_sha256 = '`$1' # [archive]" `
+        -replace 'source_url\s*=\s*"([^"]*)"', "source_url = '`$1' # [hf]" `
+        -replace '(?m)^license\s*=\s*"[^"]*"', $MultilineModelLicense `
+        -replace '(?m)^\[\[assets\]\]', $PreAssetBlock
+    [IO.File]::WriteAllText($QibaSingleQuoteManifest, $SingleQuoteToml, $Utf8NoBom)
+    $QibaSqOut = Join-Path $Work 'qiba-sq-bundle'
+    & $BuildScript -App qiba-msk -ManifestPath $QibaSingleQuoteManifest -OutDir $QibaSqOut -RunnerExe $RunnerFull -ModelPath $QibaOnnxPath -ModelSha256 $QibaOnnxSha -ModelLicense $QibaLicensePath -ParityFixture $QibaParityPath -SkipRamCheck
+    & $VerifyScript -Bundle $QibaSqOut
+    $StagedSqJson = (& $RunnerFull validate-manifest --manifest (Join-Path $QibaSqOut (Join-Path 'inlineQibaMskPride' 'app.toml')) --json | Out-String) | ConvertFrom-Json
+    $StagedSqLic = @($StagedSqJson.assets | Where-Object { $_.id -eq 'dosma-license' })[0]
+    $StagedSqAsset = @($StagedSqJson.assets | Where-Object { $_.id -eq 'dosma-goyal-sagittal-onnx' })[0]
+    if ($StagedSqLic.file_sha256 -ne $QibaLicHash) {
+        throw "Local -ModelPath override corrupted preceding [[assets]] entry: $($StagedSqLic | ConvertTo-Json -Compress)"
+    }
+    if ($StagedSqAsset.file_sha256 -ne $QibaOnnxSha -or $null -ne $StagedSqAsset.source_url -or $null -ne $StagedSqAsset.archive_sha256) {
+        throw "Single-quoted TOML -ModelPath override retained stale provenance: $($StagedSqAsset | ConvertTo-Json -Compress)"
+    }
+    if (-not ([string]$StagedSqAsset.license).Contains('source_url = "keep-literal-in-license"')) {
+        throw "Local -ModelPath override corrupted multiline license string: $($StagedSqAsset.license)"
     }
 
     $QibaPrideRoot = Join-Path $Work 'qiba-pride-root'

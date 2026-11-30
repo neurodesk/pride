@@ -92,10 +92,15 @@ requires_vc_runtime = false
 disallow_native_libs = true
 required_notices = ["models/DOSMA.LICENSE"]
 
-# Release gate: pin file_sha256, archive_sha256, and source_url for the exported ONNX weights
-# (plus DOSMA Python parity fixture and GPL-3.0 licensing sign-off) before deploying an offline
-# Windows bundle (`pride-runner self-check` rejects unpinned assets).
+# Pinned upstream DOSMA `goyal_sagittal` ONNX export (`gattia/DOSMA` `bone_seg` commit
+# `e4ea96a991a95ac0178a6a2073b46e07aa5c3ee0`, `aagatti/dosma_bones` commit
+# `ff5e0b5d1bf8b850ee6258210e05418889d7133f`), verified end-to-end against upstream DOSMA Python
+# (`Dice = 1.000000` across PC/FC/MTC/LTC in `apps/qiba-msk/PARITY-FIXTURE.json`) under GPL-3.0-only
+# (`apps/qiba-msk/DOSMA.LICENSE`).
 [[assets]]
 id = "dosma-goyal-sagittal-onnx"
 relative_path = "models/goyal_sagittal.onnx"
-license = "GPL-3.0-only (upstream DOSMA model weights; requires deliberate licensing decision, parity fixture, and pinned file_sha256 before offline bundle release)"
+file_sha256 = "d51f81e4caee67d5d02e17de13f74b6cabd9d1c435114cbd6169de57058e5517"
+archive_sha256 = "d51f81e4caee67d5d02e17de13f74b6cabd9d1c435114cbd6169de57058e5517"
+source_url = "https://huggingface.co/neurodeskorg/qiba-msk-dosma/resolve/a547faeb4550d41719842426f347bf77a8ee6fee/goyal_sagittal.onnx"
+license = "GPL-3.0-only (models/DOSMA.LICENSE)"

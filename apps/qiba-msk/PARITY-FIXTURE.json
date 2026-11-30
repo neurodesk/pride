@@ -1,0 +1,42 @@
+{
+  "schema_version": 1,
+  "model_sha256": "d51f81e4caee67d5d02e17de13f74b6cabd9d1c435114cbd6169de57058e5517",
+  "status": "passed",
+  "rust_tract_onnx_verified": true,
+  "replay_metrics_present": true,
+  "spatial_alignment_verified": true,
+  "min_cartilage_dice": 1.0,
+  "min_dice_threshold": 0.99,
+  "whole_cartilage_dice": 1.0,
+  "compartment_dice": {
+    "PC": 1.0,
+    "FC": 1.0,
+    "MTC": 1.0,
+    "LTC": 1.0
+  },
+  "reference_voxel_counts": {
+    "PC": 26959,
+    "FC": 67135,
+    "MTC": 13417,
+    "LTC": 18404,
+    "Whole Cartilage": 125915
+  },
+  "predicted_voxel_counts": {
+    "PC": 26959,
+    "FC": 67135,
+    "MTC": 13417,
+    "LTC": 18404,
+    "Whole Cartilage": 125915
+  },
+  "reference_shape": [
+    512,
+    512,
+    80
+  ],
+  "predicted_shape": [
+    512,
+    512,
+    80
+  ],
+  "generated_at_utc": "2026-11-30T06:45:00Z"
+}

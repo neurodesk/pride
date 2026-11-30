@@ -354,6 +354,29 @@ function Resolve-BundlePins([string]$AppId, [object]$ManifestObj) {
             extra_vc_rel_dir        = $ExtraVcRel
         }
     }
+    elseif ($AppId -eq 'qiba-msk') {
+        $ModelAsset = Get-ManifestAsset $ManifestObj 'dosma-goyal-sagittal-onnx' 'qiba-msk'
+        $Pins = [ordered]@{
+            app                  = $AppId
+            install_dir          = $ManifestObj.pride.install_dir
+            is_webapp            = $false
+            requires_vc_runtime  = $RequiresVc
+            disallow_native_libs = $DisallowNative
+            extra_vc_rel_dir     = $ExtraVcRel
+        }
+        if (-not [string]::IsNullOrWhiteSpace($ModelAsset.source_url) `
+            -or -not [string]::IsNullOrWhiteSpace($ModelAsset.archive_sha256)) {
+            Assert-PinnedRemoteAsset $ModelAsset 'qiba-msk'
+            if ([string]::IsNullOrWhiteSpace($ModelAsset.file_sha256) `
+                -or -not [String]::Equals($ModelAsset.archive_sha256, $ModelAsset.file_sha256, [StringComparison]::OrdinalIgnoreCase)) {
+                throw "qiba-msk manifest asset 'dosma-goyal-sagittal-onnx' must pin matching file_sha256 and archive_sha256 when source_url is set"
+            }
+            $Pins['model_url'] = $ModelAsset.source_url
+            $Pins['model_sha256'] = $ModelAsset.file_sha256.ToUpperInvariant()
+            $Pins['model_cache_name'] = Get-SafeCacheFileName $ModelAsset.source_url $ModelAsset.file_sha256
+        }
+        return $Pins
+    }
     return [ordered]@{
         app                  = $AppId
         install_dir          = $ManifestObj.pride.install_dir
@@ -434,17 +457,34 @@ if ($ZipFull -and (Test-Path -LiteralPath $ZipFull) -and -not $Force) {
 
 if ($App -eq 'qiba-msk') {
     if ([string]::IsNullOrWhiteSpace($ModelPathFull)) {
-        throw "-App qiba-msk requires -ModelPath pointing to the exported models/goyal_sagittal.onnx file (see scripts/export-goyal-sagittal-onnx.py)"
+        if (-not $ResolvedPins.Contains('model_url') -or -not $ResolvedPins.Contains('model_sha256')) {
+            throw "-App qiba-msk requires -ModelPath pointing to the exported models/goyal_sagittal.onnx file (or pinned source_url/file_sha256 in apps/qiba-msk/app.toml)"
+        }
+        $PinnedModelSha = [string]$ResolvedPins['model_sha256']
+        if ([string]::IsNullOrWhiteSpace($ModelSha256)) {
+            $ModelSha256 = $PinnedModelSha.ToLowerInvariant()
+        }
+        elseif (-not [String]::Equals($ModelSha256, $PinnedModelSha, [StringComparison]::OrdinalIgnoreCase)) {
+            throw "-ModelSha256 '$ModelSha256' does not match pinned dosma-goyal-sagittal-onnx file_sha256 '$PinnedModelSha' in $ManifestPathFull"
+        }
+        if ([string]::IsNullOrWhiteSpace($ModelLicense)) {
+            $ModelLicense = Join-Path $AppDirFull 'DOSMA.LICENSE'
+        }
+        if ([string]::IsNullOrWhiteSpace($ParityFixture)) {
+            $ParityFixture = Join-Path $AppDirFull 'PARITY-FIXTURE.json'
+        }
     }
-    Assert-NoReparsePointInPath $ModelPathFull 'ONNX model'
-    if (-not (Test-Path -LiteralPath $ModelPathFull -PathType Leaf)) {
-        throw "ONNX model not found: $ModelPath"
-    }
-    if ([string]::IsNullOrWhiteSpace($ModelSha256) -or $ModelSha256 -notmatch '^[0-9A-Fa-f]{64}$') {
-        throw "-App qiba-msk requires explicit -ModelSha256 (64 hex characters) to pin models/goyal_sagittal.onnx"
-    }
-    if ([string]::IsNullOrWhiteSpace($ModelLicense)) {
-        throw "-App qiba-msk requires -ModelLicense pointing to the non-empty upstream DOSMA GPL-3.0 license file staged to models/DOSMA.LICENSE"
+    else {
+        Assert-NoReparsePointInPath $ModelPathFull 'ONNX model'
+        if (-not (Test-Path -LiteralPath $ModelPathFull -PathType Leaf)) {
+            throw "ONNX model not found: $ModelPath"
+        }
+        if ([string]::IsNullOrWhiteSpace($ModelSha256) -or $ModelSha256 -notmatch '^[0-9A-Fa-f]{64}$') {
+            throw "-App qiba-msk requires explicit -ModelSha256 (64 hex characters) to pin models/goyal_sagittal.onnx"
+        }
+        if ([string]::IsNullOrWhiteSpace($ModelLicense)) {
+            throw "-App qiba-msk requires -ModelLicense pointing to the non-empty upstream DOSMA GPL-3.0 license file staged to models/DOSMA.LICENSE"
+        }
     }
     $ModelLicenseFull = Resolve-PSProviderPath $ModelLicense
     Assert-NoReparsePointInPath $ModelLicenseFull 'DOSMA model license'
@@ -641,30 +681,56 @@ try {
         $ModelsDir = Join-Path $PackageDir 'models'
         [void][IO.Directory]::CreateDirectory($ModelsDir)
         $StagedModel = Join-Path $ModelsDir 'goyal_sagittal.onnx'
-        Copy-Item -LiteralPath $ModelPathFull -Destination $StagedModel
+        if ([string]::IsNullOrWhiteSpace($ModelPathFull)) {
+            $null = Get-PinnedDownload $ResolvedPins['model_url'] $ResolvedPins['model_sha256'] $CacheDirFull $ResolvedPins['model_cache_name'] $StagedModel
+        }
+        else {
+            Copy-Item -LiteralPath $ModelPathFull -Destination $StagedModel
+        }
         $StagedLicense = Join-Path $ModelsDir 'DOSMA.LICENSE'
         Copy-Item -LiteralPath $ModelLicenseFull -Destination $StagedLicense
         $ModelHashLower = (Get-FileHash -LiteralPath $StagedModel -Algorithm SHA256).Hash.ToLowerInvariant()
         if ($ModelHashLower -ne $ModelSha256.ToLowerInvariant()) {
-            throw "SHA-256 mismatch for ONNX model ${ModelPath}: expected $ModelSha256, got $ModelHashLower"
+            throw "SHA-256 mismatch for ONNX model: expected $ModelSha256, got $ModelHashLower"
         }
-        # Pin file_sha256 strictly inside the dosma-goyal-sagittal-onnx [[assets]] block.
+        # Pin file_sha256 strictly inside the dosma-goyal-sagittal-onnx [[assets]] entry using
+        # pride-runner's TOML 1.0 format-preserving editor (`pin-asset`), preserving byte-for-byte
+        # identity when the staged pin already matches (case-insensitively) and stripping stale
+        # upstream source_url / archive_sha256 only when a local -ModelPath replaces the model.
         $StagedManifestPath = Join-Path $PackageDir 'app.toml'
-        $ManifestText = Get-Content -LiteralPath $StagedManifestPath -Raw -Encoding UTF8
-        $BlockPattern = '(?ms)(\[\[assets\]\]\s*\r?\n(?:(?!\[\[|\[).*\r?\n)*?id\s*=\s*"dosma-goyal-sagittal-onnx"[^\[]*)'
-        $BlockMatch = [regex]::Match($ManifestText, $BlockPattern)
-        if (-not $BlockMatch.Success) {
-            throw "Could not locate [[assets]] block for id = `"dosma-goyal-sagittal-onnx`" in $StagedManifestPath"
+        $StagedAssetBefore = Get-ManifestAsset $ManifestObj 'dosma-goyal-sagittal-onnx' 'qiba-msk'
+        $MatchesExistingPin = (-not [string]::IsNullOrWhiteSpace($StagedAssetBefore.file_sha256)) `
+            -and [String]::Equals([string]$StagedAssetBefore.file_sha256, $ModelHashLower, [StringComparison]::OrdinalIgnoreCase)
+        if (-not $MatchesExistingPin) {
+            $PinArgs = @(
+                'pin-asset',
+                '--manifest', $StagedManifestPath,
+                '--asset-id', 'dosma-goyal-sagittal-onnx',
+                '--file-sha256', $ModelHashLower
+            )
+            if (-not [string]::IsNullOrWhiteSpace($ModelPathFull)) {
+                $PinArgs += '--clear-remote-provenance'
+            }
+            & $RunnerExeFull @PinArgs
+            if ($LASTEXITCODE -ne 0) {
+                throw "Failed to pin dosma-goyal-sagittal-onnx in staged manifest: $StagedManifestPath"
+            }
         }
-        $Block = $BlockMatch.Groups[1].Value
-        if ($Block -match '(?m)^\s*file_sha256\s*=') {
-            $UpdatedBlock = [regex]::Replace($Block, '(?m)^\s*file_sha256\s*=\s*"[^"]*"', "file_sha256 = `"$ModelHashLower`"")
+        # Parser-verify the staged manifest via pride-runner so no edge case can leave a
+        # mismatched file_sha256 or stale upstream source_url/archive_sha256 on a local override.
+        $StagedManifestJsonRaw = (& $RunnerExeFull validate-manifest --manifest $StagedManifestPath --json | Out-String)
+        if ($LASTEXITCODE -ne 0) {
+            throw "Staged qiba-msk manifest failed validation after pinning: $StagedManifestPath"
         }
-        else {
-            $UpdatedBlock = $Block.TrimEnd() + "`nfile_sha256 = `"$ModelHashLower`"`n"
+        $StagedAssetAfter = Get-ManifestAsset ($StagedManifestJsonRaw | ConvertFrom-Json) 'dosma-goyal-sagittal-onnx' 'qiba-msk'
+        if (-not [String]::Equals([string]$StagedAssetAfter.file_sha256, $ModelHashLower, [StringComparison]::OrdinalIgnoreCase)) {
+            throw "Staged qiba-msk file_sha256 '$($StagedAssetAfter.file_sha256)' does not match expected '$ModelHashLower'"
         }
-        $ManifestText = $ManifestText.Substring(0, $BlockMatch.Index) + $UpdatedBlock + $ManifestText.Substring($BlockMatch.Index + $BlockMatch.Length)
-        Set-Content -LiteralPath $StagedManifestPath -Value $ManifestText -NoNewline -Encoding UTF8
+        if (-not $MatchesExistingPin -and -not [string]::IsNullOrWhiteSpace($ModelPathFull)) {
+            if (-not [string]::IsNullOrWhiteSpace($StagedAssetAfter.source_url) -or -not [string]::IsNullOrWhiteSpace($StagedAssetAfter.archive_sha256)) {
+                throw "Local -ModelPath override left stale upstream source_url/archive_sha256 in staged $StagedManifestPath"
+            }
+        }
         $StagedParityPath = Join-Path $PackageDir 'PARITY-FIXTURE.json'
         Copy-Item -LiteralPath $ParityFixtureFull -Destination $StagedParityPath
         Assert-ValidParityFixture -FixturePath $StagedParityPath -ExpectedModelSha256 $ModelHashLower
