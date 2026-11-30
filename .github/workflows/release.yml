@@ -112,7 +112,7 @@ jobs:
         shell: pwsh
         run: ./scripts/export-vc-runtime.ps1 -FromPinnedRedist -OutDir dist\vc-runtime -Force
 
-      - name: Assemble and verify offline Windows bundles (probe, qsmxt, synthseg, synthsr, flames, brain-extraction, musclemap, totalsegmentator, tumour-report, bison, n4, brainchop, degibbs, dwidenoise)
+      - name: Assemble and verify offline Windows bundles (probe, qsmxt, synthseg, synthsr, flames, brain-extraction, musclemap, totalsegmentator, tumour-report, bison, n4, brainchop, degibbs, dwidenoise, qiba-msk)
         shell: pwsh
         env:
           BUNDLE_TAG: ${{ needs.resolve-target.outputs.bundle_tag }}
@@ -181,6 +181,15 @@ jobs:
               Expand-Archive -LiteralPath $WasmZip -DestinationPath "C:\e2e\$WasmApp-bundle" -Force
               ./scripts/verify-bundle.ps1 -Bundle "C:\e2e\$WasmApp-bundle" -ExpectedManifest "apps\$WasmApp\app.toml"
           }
+
+          # 4. QIBA MSK (Tier 2 pure-Rust tract-onnx bundle, GPL-3.0-only DOSMA weights, zero DLLs)
+          $QibaZip = "dist\release\neurodesk-pride-qiba-msk-$Tag-windows-x64.zip"
+          ./scripts/build-bundle.ps1 -App qiba-msk -OutDir dist\qiba-msk `
+              -DownloadCacheDir $DownloadCache -SkipRamCheck -Zip $QibaZip -Force
+          ./scripts/verify-bundle.ps1 -Bundle dist\qiba-msk -ExpectedManifest apps\qiba-msk\app.toml
+          Remove-Item -LiteralPath dist\qiba-msk -Recurse -Force
+          Expand-Archive -LiteralPath $QibaZip -DestinationPath C:\e2e\qiba-msk-bundle -Force
+          ./scripts/verify-bundle.ps1 -Bundle C:\e2e\qiba-msk-bundle -ExpectedManifest apps\qiba-msk\app.toml
           if (Test-Path -LiteralPath $DownloadCache) {
               Remove-Item -LiteralPath $DownloadCache -Recurse -Force
           }
@@ -235,6 +244,12 @@ jobs:
               --dims 16x16x8 --spacing 2.0x2.0x2.0 --origin -16.0,-16.0,-8.0
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
+          # 3-series sagittal knee phantom (2-echo Philips DESS + 4-TSL MAPSS T1rho + 4-TE MAPSS T2) for qiba-msk replay.
+          & C:\e2e\tools\make_phantom.exe `
+              --qiba-msk `
+              --output-dir C:\e2e\phantoms\qiba-knee
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
           # Pinned Apache-2.0 real abdominal MRI reference volume (117x91x20 @ 3 mm) for
           # TotalSegmentator MRI container replay (guarantees deterministic non-empty anatomy).
           $AbdomenNifti = 'C:\e2e\abdomen_mr_sm.nii.gz'
@@ -276,6 +291,7 @@ jobs:
               @{ App = 'brainchop';        Runtimes = @('none', 'vc2019') }
               @{ App = 'degibbs';          Runtimes = @('none', 'vc2019') }
               @{ App = 'dwidenoise';       Runtimes = @('none', 'vc2019') }
+              @{ App = 'qiba-msk';         Runtimes = @('none', 'vc2019') }
               @{ App = 'brain-extraction'; Runtimes = @('none', 'vc2019') }
               @{ App = 'synthseg';         Runtimes = @('none', 'vc2019') }
               @{ App = 'flames';           Runtimes = @('none', 'vc2019') }

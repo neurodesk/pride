@@ -25,9 +25,14 @@ Philips PRIDE scanner host with no VC++ runtime or with Visual C++ 2015-2019 14.
 - For `-App qsmxt`:
   Runs the DLL-removal negative control (on `none`), `pride-runner.exe self-check --manifest app.toml`,
   `dcm2niix.exe -v`, and `qsmxt.exe` subcommand CLI contract checks.
+- For `-App qiba-msk`:
+  Pure-Rust `tract-onnx` zero-DLL bundle (`GPL-3.0-only` `models/DOSMA.LICENSE` + `PARITY-FIXTURE.json`):
+  asserts zero `.dll`/`.node` files, runs `pride-runner.exe self-check` (real ONNX smoke pass),
+  `check-source`, and full 3-series sagittal knee `pride-runner.exe replay` (DESS + MAPSS T1rho +
+  MAPSS T2 -> Classic MR `S01..S04`, burned-in QC frame, and `qiba-msk-metrics.json` T1rho/T2 fit checks).
 #>
 param(
-    [ValidateSet('synthseg', 'qsmxt', 'synthsr', 'flames', 'n4', 'brainchop', 'totalsegmentator', 'degibbs', 'dwidenoise', 'brain-extraction', 'musclemap', 'tumour-report', 'bison')]
+    [ValidateSet('synthseg', 'qsmxt', 'synthsr', 'flames', 'n4', 'brainchop', 'totalsegmentator', 'degibbs', 'dwidenoise', 'brain-extraction', 'musclemap', 'tumour-report', 'bison', 'qiba-msk')]
     [string]$App = 'synthseg',
     [ValidateSet('none', 'vc2019')]
     [string]$SystemRuntime = 'none',
@@ -86,6 +91,7 @@ $PackageDirMap = @{
     'tumour-report'    = 'inlineTumourReportPride'
     'bison'            = 'inlineBisonPride'
     'qsmxt'            = 'inlineQSMxTPride'
+    'qiba-msk'         = 'inlineQibaMskPride'
 }
 $PackageDir = Join-Path $Bundle $PackageDirMap[$App]
 $RunnerExe = Join-Path $PackageDir 'pride-runner.exe'
@@ -171,6 +177,25 @@ elseif ($App -in @('n4', 'brainchop', 'degibbs', 'dwidenoise')) {
     # container proves zero CRT dependency.
     "--- Static/WASM bundle ($App): no VC++ DLL dependency expected; verifying directly on container"
 }
+elseif ($App -eq 'qiba-msk') {
+    # pride-runner.exe embeds tract-onnx in pure Rust (+crt-static); zero .dll/.node files or
+    # dcm2niix.exe are bundled. Verify zero native libs and required GPL-3.0 notice/parity files.
+    $UnexpectedNative = @(Get-ChildItem -LiteralPath $PackageDir -Recurse -File | Where-Object {
+        $_.Name.EndsWith('.dll', [StringComparison]::OrdinalIgnoreCase) `
+            -or $_.Name.EndsWith('.node', [StringComparison]::OrdinalIgnoreCase)
+    })
+    if ($UnexpectedNative.Count -gt 0) {
+        $Names = ($UnexpectedNative | ForEach-Object { $_.FullName }) -join ', '
+        throw "Zero-DLL qiba-msk bundle unexpectedly contains native libraries: $Names"
+    }
+    foreach ($RequiredRel in @('models\goyal_sagittal.onnx', 'models\DOSMA.LICENSE', 'PARITY-FIXTURE.json')) {
+        $ReqFull = Join-Path $PackageDir $RequiredRel
+        if (-not (Test-Path -LiteralPath $ReqFull -PathType Leaf) -or (Get-Item -LiteralPath $ReqFull).Length -le 0) {
+            throw "Required qiba-msk bundle file missing or empty: $ReqFull"
+        }
+    }
+    '--- Pure-Rust tract-onnx bundle (qiba-msk): zero .dll/.node files verified; testing directly on container'
+}
 elseif ($App -eq 'qsmxt') {
     if ($SystemRuntime -eq 'none') {
         '--- Negative control: qsmxt.exe without app-local Visual C++ DLLs'
@@ -215,34 +240,39 @@ if ($LASTEXITCODE -ne 0) {
 }
 $ManifestObj = $ManifestJsonRaw | ConvertFrom-Json
 
-'--- Positive check: bundled dcm2niix.exe smoke check'
-$Dcm2niixExe = Join-Path $PackageDir 'dcm2niix.exe'
-$ErrorActionPreference = 'Continue'
-$D2nOut = & $Dcm2niixExe -v 2>&1 | Out-String
-$D2nExit = $LASTEXITCODE
-$ErrorActionPreference = 'Stop'
-# Per rordenlab/dcm2niix ERRORS.md, `dcm2niix -v` exits with code 3 (EXIT_VERSION).
-if ($D2nExit -ne 3 -or $D2nOut -notmatch 'dcm2niiX') {
-    throw "Bundled dcm2niix.exe smoke check failed (expected exit 3, got $D2nExit): $D2nOut"
+if ($App -ne 'qiba-msk') {
+    '--- Positive check: bundled dcm2niix.exe smoke check'
+    $Dcm2niixExe = Join-Path $PackageDir 'dcm2niix.exe'
+    $ErrorActionPreference = 'Continue'
+    $D2nOut = & $Dcm2niixExe -v 2>&1 | Out-String
+    $D2nExit = $LASTEXITCODE
+    $ErrorActionPreference = 'Stop'
+    # Per rordenlab/dcm2niix ERRORS.md, `dcm2niix -v` exits with code 3 (EXIT_VERSION).
+    if ($D2nExit -ne 3 -or $D2nOut -notmatch 'dcm2niiX') {
+        throw "Bundled dcm2niix.exe smoke check failed (expected exit 3, got $D2nExit): $D2nOut"
+    }
+    if ($App -ne 'qsmxt') {
+        $D2nAsset = @($ManifestObj.assets | Where-Object { $_.id -eq 'dcm2niix' }) | Select-Object -First 1
+        if ($null -eq $D2nAsset -or [string]::IsNullOrWhiteSpace($D2nAsset.source_url)) {
+            throw "Could not determine pinned dcm2niix source_url from $ManifestPath"
+        }
+        $D2nUri = [Uri]$D2nAsset.source_url
+        $D2nSegments = @($D2nUri.AbsolutePath.Trim('/').Split('/'))
+        if ($D2nSegments.Count -lt 5 -or $D2nSegments[2] -ne 'releases' -or $D2nSegments[3] -ne 'download') {
+            throw "Unexpected dcm2niix source_url shape in ${ManifestPath}: $($D2nAsset.source_url)"
+        }
+        $ExpectedD2nTag = $D2nSegments[4]
+        if ($D2nOut -notmatch [regex]::Escape($ExpectedD2nTag)) {
+            throw "Unexpected dcm2niix.exe version for $App bundle (expected $ExpectedD2nTag): $D2nOut"
+        }
+    }
+    'Bundled dcm2niix.exe smoke check passed (exit 3).'
 }
-if ($App -ne 'qsmxt') {
-    $D2nAsset = @($ManifestObj.assets | Where-Object { $_.id -eq 'dcm2niix' }) | Select-Object -First 1
-    if ($null -eq $D2nAsset -or [string]::IsNullOrWhiteSpace($D2nAsset.source_url)) {
-        throw "Could not determine pinned dcm2niix source_url from $ManifestPath"
-    }
-    $D2nUri = [Uri]$D2nAsset.source_url
-    $D2nSegments = @($D2nUri.AbsolutePath.Trim('/').Split('/'))
-    if ($D2nSegments.Count -lt 5 -or $D2nSegments[2] -ne 'releases' -or $D2nSegments[3] -ne 'download') {
-        throw "Unexpected dcm2niix source_url shape in ${ManifestPath}: $($D2nAsset.source_url)"
-    }
-    $ExpectedD2nTag = $D2nSegments[4]
-    if ($D2nOut -notmatch [regex]::Escape($ExpectedD2nTag)) {
-        throw "Unexpected dcm2niix.exe version for $App bundle (expected $ExpectedD2nTag): $D2nOut"
-    }
+else {
+    '--- Skipping dcm2niix.exe smoke check for qiba-msk (pure-Rust DICOM I/O; no dcm2niix bundled)'
 }
-'Bundled dcm2niix.exe smoke check passed (exit 3).'
 
-if ($App -in @('synthseg', 'synthsr', 'flames', 'n4', 'brainchop', 'totalsegmentator', 'degibbs', 'brain-extraction', 'musclemap', 'tumour-report', 'bison', 'dwidenoise')) {
+if ($App -in @('synthseg', 'synthsr', 'flames', 'n4', 'brainchop', 'totalsegmentator', 'degibbs', 'brain-extraction', 'musclemap', 'tumour-report', 'bison', 'dwidenoise', 'qiba-msk')) {
     $DefaultPhantomMap = @{
         'synthseg'         = 'C:\e2e\phantoms\brain-160mm'
         'n4'               = 'C:\e2e\phantoms\brain-160mm'
@@ -256,6 +286,7 @@ if ($App -in @('synthseg', 'synthsr', 'flames', 'n4', 'brainchop', 'totalsegment
         'synthsr'          = 'C:\e2e\phantoms\t1w-32mm'
         'totalsegmentator' = 'C:\e2e\phantoms\abdomen-mr'
         'musclemap'        = 'C:\e2e\phantoms\abdomen-mr'
+        'qiba-msk'         = 'C:\e2e\phantoms\qiba-knee'
     }
     $EffectivePhantomDir = if ([string]::IsNullOrWhiteSpace($PhantomDir)) { $DefaultPhantomMap[$App] } else { $PhantomDir }
     if (-not (Test-Path -LiteralPath $EffectivePhantomDir -PathType Container)) {
@@ -313,21 +344,10 @@ if ($App -in @('synthseg', 'synthsr', 'flames', 'n4', 'brainchop', 'totalsegment
         throw "pride-runner.exe replay failed for $App ($SystemRuntime) with exit code $ReplayExit after $([math]::Round($Sw.Elapsed.TotalSeconds, 1))s"
     }
 
-    $ExpectedVolumeSeries = if ($App -in @('brain-extraction', 'tumour-report', 'bison')) { 2 } else { 1 }
-    $ExpectedQcFrames = if ($App -in @('tumour-report', 'bison')) { 1 } else { 0 }
     $PublishedAll = @(Get-ChildItem -LiteralPath $ReplayOut -Force)
     $PublishedDicoms = @($PublishedAll | Where-Object { -not $_.PSIsContainer -and $_.Name -match '^S0[1-9]_IM_\d{4}\.dcm$' })
     if ($PublishedAll.Count -eq 0 -or $PublishedDicoms.Count -ne $PublishedAll.Count) {
         throw "Published directory $ReplayOut must contain only S0N_IM_XXXX.dcm files (found $($PublishedAll.Count) items, $($PublishedDicoms.Count) matching)"
-    }
-    $ExpectedTotalSlices = ($SourceSliceCount * $ExpectedVolumeSeries) + $ExpectedQcFrames
-    if ($App -eq 'synthsr') {
-        if ($PublishedDicoms.Count -lt $SourceSliceCount) {
-            throw "Expected at least $SourceSliceCount derived Classic MR DICOM slices for $App nifti-grid output, found $($PublishedDicoms.Count)"
-        }
-    }
-    elseif ($PublishedDicoms.Count -ne $ExpectedTotalSlices) {
-        throw "Expected $ExpectedTotalSlices derived Classic MR DICOM files ($ExpectedVolumeSeries volume series x $SourceSliceCount + $ExpectedQcFrames QC frame) for $App, found $($PublishedDicoms.Count)"
     }
 
     $SummaryPath = Join-Path $ReplayWork 'job-summary.json'
@@ -344,51 +364,142 @@ if ($App -in @('synthseg', 'synthsr', 'flames', 'n4', 'brainchop', 'totalsegment
     if ([int]$Summary.published_file_count -ne $PublishedDicoms.Count) {
         throw "job-summary published_file_count ($($Summary.published_file_count)) disagrees with disk count ($($PublishedDicoms.Count))"
     }
-    $InBounds = [double]$Summary.metrics.in_bounds_fraction
-    if ($InBounds -lt 0.5) {
-        throw "job-summary metrics.in_bounds_fraction ($InBounds) is below 0.5 for $App"
-    }
-    $NonzeroVoxels = [int]$Summary.metrics.nonzero_voxels
-    if ($App -notin @('flames', 'tumour-report') -and $NonzeroVoxels -le 0) {
-        throw "Expected nonzero_voxels > 0 for $App replay, got $NonzeroVoxels"
-    }
-    if ($App -eq 'brainchop' -and $Summary.metrics.option_model -ne 'mindmap-fast') {
-        throw "Expected brainchop job-summary metrics.option_model = 'mindmap-fast', got '$($Summary.metrics.option_model)'"
-    }
-    if ($App -eq 'totalsegmentator' -and $Summary.metrics.option_resolution -ne 'fast') {
-        throw "Expected totalsegmentator job-summary metrics.option_resolution = 'fast', got '$($Summary.metrics.option_resolution)'"
-    }
-    if ($App -eq 'musclemap' -and $Summary.metrics.option_model -ne 'abdomen-v0.0') {
-        throw "Expected musclemap job-summary metrics.option_model = 'abdomen-v0.0', got '$($Summary.metrics.option_model)'"
-    }
-    if ($App -eq 'brain-extraction') {
-        if ([int]$Summary.metrics.output_series_count -ne 2 -or [int]$Summary.metrics.extra_mask_nonzero_voxels -le 0) {
-            throw "Expected brain-extraction dual-output summary (output_series_count=2, extra_mask_nonzero_voxels>0): $($Summary.metrics | ConvertTo-Json -Compress)"
-        }
-    }
-    if ($App -in @('tumour-report', 'bison')) {
-        if ([int]$Summary.metrics.output_series_count -ne 3 -or [int]$Summary.metrics.extra_brain_mask_nonzero_voxels -le 0 -or [string]::IsNullOrWhiteSpace($Summary.metrics.qc_report_series_uid)) {
-            throw "Expected $App 3-series summary with brain_mask and burned-in QC report: $($Summary.metrics | ConvertTo-Json -Compress)"
-        }
-    }
-    if ($App -eq 'dwidenoise') {
-        if ([int]$Summary.metrics.dwi_volume_count -ne 8) {
-            throw "Expected dwidenoise 8-volume 4D DWI summary (dwi_volume_count=8): $($Summary.metrics | ConvertTo-Json -Compress)"
-        }
-    }
 
-    if ($App -in @('n4', 'degibbs')) {
-        if (-not (Test-Path -LiteralPath $VerifierExe -PathType Leaf)) {
-            throw "Required geometry verifier executable not found for $App check: $VerifierExe"
+    if ($App -eq 'qiba-msk') {
+        $PublishedNames = @($PublishedDicoms | ForEach-Object { $_.Name } | Sort-Object)
+        if ([string]::IsNullOrWhiteSpace($PhantomDir)) {
+            $ExpectedQibaNames = @(
+                'S01_IM_0001.dcm', 'S01_IM_0002.dcm',
+                'S02_IM_0001.dcm', 'S02_IM_0002.dcm',
+                'S03_IM_0001.dcm', 'S03_IM_0002.dcm',
+                'S04_IM_0001.dcm'
+            )
+            if (($PublishedNames -join ',') -ne ($ExpectedQibaNames -join ',')) {
+                throw "Unexpected qiba-msk published files: expected [$($ExpectedQibaNames -join ', ')], got [$($PublishedNames -join ', ')]"
+            }
+            if ([int]$Summary.input_series_count -ne 3) {
+                throw "Expected qiba-msk input_series_count=3, got $($Summary.input_series_count)"
+            }
         }
-        "--- Geometry check: verifying physical LPS centroid and bright-landmark preservation for $App output"
-        & $VerifierExe --verify-centroid $EffectivePhantomDir $ReplayOut 4.0
-        if ($LASTEXITCODE -ne 0) {
-            throw "Physical LPS centroid/landmark verification failed for $App replay output (exit $LASTEXITCODE)"
+        else {
+            if (@($PublishedNames | Where-Object { $_ -like 'S01_*' }).Count -eq 0 `
+                -or @($PublishedNames | Where-Object { $_ -like 'S02_*' }).Count -eq 0 `
+                -or @($PublishedNames | Where-Object { $_ -eq 'S04_IM_0001.dcm' }).Count -ne 1) {
+                throw "qiba-msk replay missing required S01/S02/S04 outputs: [$($PublishedNames -join ', ')]"
+            }
+        }
+        if ($Summary.metrics.seg_model -ne 'goyal_sagittal' -or $Summary.metrics.registration -ne 'for-identity') {
+            throw "Unexpected qiba-msk job-summary metrics options: $($Summary.metrics | ConvertTo-Json -Compress)"
+        }
+        $T1rhoRoi = [int]$Summary.metrics.t1rho_roi_voxels
+        $T1rhoValid = [int]$Summary.metrics.t1rho_valid_fit_voxels
+        if ($T1rhoRoi -le 0 -or $T1rhoValid -le 0) {
+            throw "Expected qiba-msk positive T1rho ROI/valid fits, got roi=$T1rhoRoi valid=$T1rhoValid"
+        }
+        $QibaMetricsPath = Join-Path $ReplayWork 'qiba-msk-metrics.json'
+        if (-not (Test-Path -LiteralPath $QibaMetricsPath -PathType Leaf)) {
+            throw "Expected qiba-msk-metrics.json at $QibaMetricsPath"
+        }
+        $QibaMetrics = Get-Content -LiteralPath $QibaMetricsPath -Raw -Encoding UTF8 | ConvertFrom-Json
+        $WholeT1rho = @($QibaMetrics.t1rho_compartments | Where-Object { $_.name -eq 'Whole Cartilage' }) | Select-Object -First 1
+        if ($null -eq $WholeT1rho -or [int]$WholeT1rho.valid_fit_count -le 0) {
+            throw "qiba-msk-metrics.json missing valid Whole Cartilage T1rho stats: $QibaMetricsPath"
+        }
+        if ([string]::IsNullOrWhiteSpace($PhantomDir)) {
+            $T2Roi = [int]$Summary.metrics.t2_roi_voxels
+            $T2Valid = [int]$Summary.metrics.t2_valid_fit_voxels
+            if ($T2Roi -le 0 -or $T2Valid -le 0) {
+                throw "Expected qiba-msk positive T2 ROI/valid fits, got roi=$T2Roi valid=$T2Valid"
+            }
+            $WholeT2 = @($QibaMetrics.t2_compartments | Where-Object { $_.name -eq 'Whole Cartilage' }) | Select-Object -First 1
+            if ($null -eq $WholeT2 -or [int]$WholeT2.valid_fit_count -le 0) {
+                throw "qiba-msk-metrics.json missing valid Whole Cartilage T2 stats: $QibaMetricsPath"
+            }
+            $MeanT1rho = [double]$WholeT1rho.mean_ms
+            $MeanT2 = [double]$WholeT2.mean_ms
+            $R2T1rho = [double]$WholeT1rho.mean_r2
+            $R2T2 = [double]$WholeT2.mean_r2
+            $FracT1rho = [double]$WholeT1rho.valid_fit_fraction
+            $FracT2 = [double]$WholeT2.valid_fit_fraction
+            if ($MeanT1rho -lt 41.0 -or $MeanT1rho -gt 43.0 -or $R2T1rho -lt 0.99 -or $FracT1rho -lt 0.99) {
+                throw "qiba-msk phantom Whole Cartilage T1rho fit out of bounds: mean_ms=$MeanT1rho (expected [41, 43]), mean_r2=$R2T1rho (>=0.99), valid_fit_fraction=$FracT1rho (>=0.99)"
+            }
+            if ($MeanT2 -lt 31.0 -or $MeanT2 -gt 33.0 -or $R2T2 -lt 0.99 -or $FracT2 -lt 0.99) {
+                throw "qiba-msk phantom Whole Cartilage T2 fit out of bounds: mean_ms=$MeanT2 (expected [31, 33]), mean_r2=$R2T2 (>=0.99), valid_fit_fraction=$FracT2 (>=0.99)"
+            }
+            if (-not (Test-Path -LiteralPath $VerifierExe -PathType Leaf)) {
+                throw "Required geometry verifier executable not found for qiba-msk check: $VerifierExe"
+            }
+            '--- Geometry check: verifying physical LPS centroid of published qiba-msk S01 cartilage mask'
+            & $VerifierExe --verify-qiba-mask $ReplayOut '0.0,-15.09,-2.29' 4.0
+            if ($LASTEXITCODE -ne 0) {
+                throw "Physical LPS cartilage mask centroid verification failed for qiba-msk replay output (exit $LASTEXITCODE)"
+            }
+            "Real qiba-msk replay ($SystemRuntime) succeeded in $([math]::Round($Sw.Elapsed.TotalSeconds, 1))s: $($PublishedDicoms.Count) DICOMs, T1rho=$T1rhoValid/$T1rhoRoi (mean $([math]::Round($MeanT1rho, 2)) ms, R2=$([math]::Round($R2T1rho, 4))), T2=$T2Valid/$T2Roi (mean $([math]::Round($MeanT2, 2)) ms, R2=$([math]::Round($R2T2, 4)))."
+        }
+        else {
+            "Real qiba-msk replay ($SystemRuntime) succeeded in $([math]::Round($Sw.Elapsed.TotalSeconds, 1))s: $($PublishedDicoms.Count) DICOMs, T1rho=$T1rhoValid/$T1rhoRoi (mean $([math]::Round([double]$WholeT1rho.mean_ms, 2)) ms)."
         }
     }
+    else {
+        $ExpectedVolumeSeries = if ($App -in @('brain-extraction', 'tumour-report', 'bison')) { 2 } else { 1 }
+        $ExpectedQcFrames = if ($App -in @('tumour-report', 'bison')) { 1 } else { 0 }
+        $ExpectedTotalSlices = ($SourceSliceCount * $ExpectedVolumeSeries) + $ExpectedQcFrames
+        if ($App -eq 'synthsr') {
+            if ($PublishedDicoms.Count -lt $SourceSliceCount) {
+                throw "Expected at least $SourceSliceCount derived Classic MR DICOM slices for $App nifti-grid output, found $($PublishedDicoms.Count)"
+            }
+        }
+        elseif ($PublishedDicoms.Count -ne $ExpectedTotalSlices) {
+            throw "Expected $ExpectedTotalSlices derived Classic MR DICOM files ($ExpectedVolumeSeries volume series x $SourceSliceCount + $ExpectedQcFrames QC frame) for $App, found $($PublishedDicoms.Count)"
+        }
 
-    "Real $App replay ($SystemRuntime) succeeded in $([math]::Round($Sw.Elapsed.TotalSeconds, 1))s: $($PublishedDicoms.Count) DICOMs, in_bounds_fraction=$([math]::Round($InBounds, 4)), nonzero_voxels=$NonzeroVoxels."
+        $InBounds = [double]$Summary.metrics.in_bounds_fraction
+        if ($InBounds -lt 0.5) {
+            throw "job-summary metrics.in_bounds_fraction ($InBounds) is below 0.5 for $App"
+        }
+        $NonzeroVoxels = [int]$Summary.metrics.nonzero_voxels
+        if ($App -notin @('flames', 'tumour-report') -and $NonzeroVoxels -le 0) {
+            throw "Expected nonzero_voxels > 0 for $App replay, got $NonzeroVoxels"
+        }
+        if ($App -eq 'brainchop' -and $Summary.metrics.option_model -ne 'mindmap-fast') {
+            throw "Expected brainchop job-summary metrics.option_model = 'mindmap-fast', got '$($Summary.metrics.option_model)'"
+        }
+        if ($App -eq 'totalsegmentator' -and $Summary.metrics.option_resolution -ne 'fast') {
+            throw "Expected totalsegmentator job-summary metrics.option_resolution = 'fast', got '$($Summary.metrics.option_resolution)'"
+        }
+        if ($App -eq 'musclemap' -and $Summary.metrics.option_model -ne 'abdomen-v0.0') {
+            throw "Expected musclemap job-summary metrics.option_model = 'abdomen-v0.0', got '$($Summary.metrics.option_model)'"
+        }
+        if ($App -eq 'brain-extraction') {
+            if ([int]$Summary.metrics.output_series_count -ne 2 -or [int]$Summary.metrics.extra_mask_nonzero_voxels -le 0) {
+                throw "Expected brain-extraction dual-output summary (output_series_count=2, extra_mask_nonzero_voxels>0): $($Summary.metrics | ConvertTo-Json -Compress)"
+            }
+        }
+        if ($App -in @('tumour-report', 'bison')) {
+            if ([int]$Summary.metrics.output_series_count -ne 3 -or [int]$Summary.metrics.extra_brain_mask_nonzero_voxels -le 0 -or [string]::IsNullOrWhiteSpace($Summary.metrics.qc_report_series_uid)) {
+                throw "Expected $App 3-series summary with brain_mask and burned-in QC report: $($Summary.metrics | ConvertTo-Json -Compress)"
+            }
+        }
+        if ($App -eq 'dwidenoise') {
+            if ([int]$Summary.metrics.dwi_volume_count -ne 8) {
+                throw "Expected dwidenoise 8-volume 4D DWI summary (dwi_volume_count=8): $($Summary.metrics | ConvertTo-Json -Compress)"
+            }
+        }
+
+        if ($App -in @('n4', 'degibbs')) {
+            if (-not (Test-Path -LiteralPath $VerifierExe -PathType Leaf)) {
+                throw "Required geometry verifier executable not found for $App check: $VerifierExe"
+            }
+            "--- Geometry check: verifying physical LPS centroid and bright-landmark preservation for $App output"
+            & $VerifierExe --verify-centroid $EffectivePhantomDir $ReplayOut 4.0
+            if ($LASTEXITCODE -ne 0) {
+                throw "Physical LPS centroid/landmark verification failed for $App replay output (exit $LASTEXITCODE)"
+            }
+        }
+
+        "Real $App replay ($SystemRuntime) succeeded in $([math]::Round($Sw.Elapsed.TotalSeconds, 1))s: $($PublishedDicoms.Count) DICOMs, in_bounds_fraction=$([math]::Round($InBounds, 4)), nonzero_voxels=$NonzeroVoxels."
+    }
 
     if ($App -eq 'totalsegmentator' -and $SystemRuntime -eq 'none') {
         $FullBase = "C:\replay\totalsegmentator-full-$SystemRuntime"
