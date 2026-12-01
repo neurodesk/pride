@@ -1055,9 +1055,6 @@ pub fn find_private_creator_block_matching(
         let Ok(element) = object.element(Tag(group, block)) else {
             continue;
         };
-        if !matches!(element.vr(), VR::LO | VR::UN) {
-            continue;
-        }
         let Some(found) = decode_private_ascii(element) else {
             continue;
         };
@@ -1084,7 +1081,7 @@ pub fn find_private_creator_block(
 
 #[derive(Debug, Clone, Copy)]
 enum PrivateDisplayKind {
-    Ascii,
+    IntegerString,
     SignedLong32,
 }
 
@@ -1101,10 +1098,16 @@ fn decode_private_display_value(
                 let raw = <[u8; 4]>::try_from(bytes.as_ref()).ok()?;
                 Some(i32::from_le_bytes(raw).to_string())
             } else {
-                decode_private_ascii(element).filter(|text| !text.is_empty())
+                None
             }
         }
-        PrivateDisplayKind::Ascii => decode_private_ascii(element).filter(|text| !text.is_empty()),
+        PrivateDisplayKind::IntegerString => {
+            let text = decode_private_ascii(element)?;
+            if text.is_empty() || text.chars().any(char::is_control) {
+                return None;
+            }
+            text.parse::<i64>().ok().map(|value| value.to_string())
+        }
     }
 }
 
@@ -1122,11 +1125,11 @@ const INSPECTED_PRIVATE_GROUPS: &[InspectedPrivateGroup] = &[
         offsets: &[
             (
                 PHILIPS_IMAGING_RECONSTRUCTION_NUMBER,
-                PrivateDisplayKind::Ascii,
+                PrivateDisplayKind::IntegerString,
             ),
             (
                 PHILIPS_IMAGING_ACQUISITION_NUMBER,
-                PrivateDisplayKind::Ascii,
+                PrivateDisplayKind::IntegerString,
             ),
             (
                 PHILIPS_IMAGING_NUMBER_OF_ECHOES,
@@ -1139,13 +1142,14 @@ const INSPECTED_PRIVATE_GROUPS: &[InspectedPrivateGroup] = &[
         creator: PHILIPS_MR_PART,
         offsets: &[(
             PHILIPS_PART_RECONSTRUCTION_NUMBER,
-            PrivateDisplayKind::Ascii,
+            PrivateDisplayKind::IntegerString,
         )],
     },
 ];
 
 /// Inspect Philips series-numbering private tags in `object`, decoding each tag according to its
-/// documented VR (`SL` vs `IS`) so Implicit VR `UN` binary integers are never misread as ASCII.
+/// documented VR (`SL` vs `IS`) so Implicit VR `UN` binary integers are never misread as ASCII and
+/// malformed/control-character payloads are omitted.
 ///
 /// Returns creator-qualified `Creator(GGGG,EEEE)=value` entries preserving the actual stored
 /// creator string (matched ASCII case-insensitively so legacy `"PHILIPS MR/PART"` is reported).
@@ -1155,6 +1159,7 @@ pub fn inspect_philips_identity_tags(object: &InMemDicomObject) -> Vec<String> {
         .flat_map(|spec| {
             find_private_creator_block_matching(object, spec.group, spec.creator, true)
                 .into_iter()
+                .filter(|(_, actual_creator)| !actual_creator.chars().any(char::is_control))
                 .flat_map(move |(block, actual_creator)| {
                     spec.offsets.iter().filter_map(move |&(offset, kind)| {
                         let tag = private_tag(spec.group, block, offset);
@@ -1970,5 +1975,76 @@ mod tests {
         let loaded = open_dicom_file(&rle_path).unwrap();
         let scaling = PhilipsIntensityScaling::from_object(&loaded).unwrap();
         assert_eq!(scaling.scale_slope, Some(0.25));
+    }
+
+    #[test]
+    fn private_creator_lookup_accepts_non_lo_vr_for_scaling_and_sanitizes_identity_tags() {
+        // Non-conforming anonymizers sometimes store private creators with VR::SH instead of LO;
+        // find_private_creator_block and PhilipsIntensityScaling must still resolve them.
+        let mut obj = InMemDicomObject::new_empty();
+        obj.put_element(DataElement::new(
+            Tag(PHILIPS_MR_GROUP, 0x0010),
+            VR::SH,
+            PHILIPS_MR_IMAGING_DD_001,
+        ));
+        obj.put_element(DataElement::new(
+            private_tag(PHILIPS_MR_GROUP, 0x10, PHILIPS_MR_SCALE_SLOPE),
+            VR::FL,
+            PrimitiveValue::from(0.5_f32),
+        ));
+        obj.put_element(DataElement::new(
+            private_tag(PHILIPS_MR_GROUP, 0x10, PHILIPS_MR_SCALE_INTERCEPT),
+            VR::FL,
+            PrimitiveValue::from(1.0_f32),
+        ));
+        assert_eq!(
+            find_private_creator_block(&obj, PHILIPS_MR_GROUP, PHILIPS_MR_IMAGING_DD_001),
+            Some(0x10)
+        );
+        let scaling = PhilipsIntensityScaling::from_object(&obj).unwrap();
+        assert_eq!(scaling.scale_slope, Some(0.5));
+        assert_eq!(scaling.scale_intercept, Some(1.0));
+
+        // Malformed IS with embedded newline, non-4-byte UN for SL, and textual VR for SL
+        // must be omitted rather than corrupting the one-line diagnostic summary.
+        let mut diag = InMemDicomObject::new_empty();
+        diag.put_element(DataElement::new(
+            Tag(PHILIPS_IMAGING_GROUP, 0x0010),
+            VR::LO,
+            PHILIPS_IMAGING_DD_001,
+        ));
+        diag.put_element(DataElement::new(
+            private_tag(
+                PHILIPS_IMAGING_GROUP,
+                0x10,
+                PHILIPS_IMAGING_RECONSTRUCTION_NUMBER,
+            ),
+            VR::UN,
+            PrimitiveValue::from(b"6\ninjected=1".to_vec()),
+        ));
+        diag.put_element(DataElement::new(
+            private_tag(
+                PHILIPS_IMAGING_GROUP,
+                0x10,
+                PHILIPS_IMAGING_ACQUISITION_NUMBER,
+            ),
+            VR::IS,
+            "12",
+        ));
+        // 2-byte UN for SL (must be exact 4-byte LE i32) -> omitted.
+        diag.put_element(DataElement::new(
+            private_tag(
+                PHILIPS_IMAGING_GROUP,
+                0x10,
+                PHILIPS_IMAGING_NUMBER_OF_ECHOES,
+            ),
+            VR::UN,
+            PrimitiveValue::from(vec![0x36, 0x00]),
+        ));
+        let entries = inspect_philips_identity_tags(&diag);
+        assert_eq!(entries, vec!["Philips Imaging DD 001(2001,107B)=12"]);
+        assert!(entries
+            .iter()
+            .all(|e| !e.contains('\n') && !e.contains('\r')));
     }
 }

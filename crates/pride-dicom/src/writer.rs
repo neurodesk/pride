@@ -2,7 +2,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File, OpenOptions};
-use std::io::{self, BufReader, BufWriter, Read, Seek, SeekFrom};
+use std::io::{self, BufReader, BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
 use chrono::{DateTime, FixedOffset, Local, NaiveDate, Utc};
@@ -154,6 +154,11 @@ fn decode_valid_label_sample(v: f32) -> Option<u16> {
 /// Validated DICOM creation date (`DA`, `YYYYMMDD`) and time (`TM`, `HHMMSS` or `HHMMSS.ffffff`)
 /// stamped uniformly across all slices of a derived series (`SeriesDate`/`SeriesTime`,
 /// `ContentDate`/`ContentTime`, and `InstanceCreationDate`/`InstanceCreationTime`).
+///
+/// When passed explicitly to `*_and_timestamp` writer helpers, the timestamp is interpreted as
+/// local time in the source series' `TimezoneOffsetFromUTC` (`(0008,0201)`) when present, or local
+/// wall-clock time when absent. Validation checks DICOM PS3.5 `DA`/`TM` syntactic ranges (including
+/// leap-second `SS = 60`) without verifying historical IERS leap-second tables.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DerivedTimestamp {
     date: String,
@@ -246,9 +251,10 @@ fn validate_dicom_time(time: &str) -> Result<()> {
 }
 
 /// Parse DICOM `TimezoneOffsetFromUTC` (`(0008,0201)`, PS3.3 §C.12.1.1.8): `&HHMM` in
-/// `-1200..=+1400`, explicitly rejecting prohibited `-0000` and malformed values.
+/// `-1200..=+1400`, permitting only trailing DICOM space/NUL padding and explicitly rejecting
+/// leading spaces, prohibited `-0000`, and malformed values.
 fn parse_dicom_timezone_offset(raw: &str) -> Option<FixedOffset> {
-    let trimmed = raw.trim();
+    let trimmed = raw.trim_end_matches(['\0', ' ']);
     let bytes = trimmed.as_bytes();
     if bytes.len() != DICOM_TIMEZONE_OFFSET_LEN {
         return None;
@@ -284,18 +290,60 @@ fn parse_validated_timezone_offset(
     let Ok(element) = object.element(tags::TIMEZONE_OFFSET_FROM_UTC) else {
         return Ok(None);
     };
-    let raw = match element.to_str() {
-        Ok(s) => s.trim_end_matches(['\0', ' ']).trim().to_string(),
-        Err(err) => {
-            return Err(DicomError::InvalidAttribute {
+    if !matches!(element.vr(), VR::SH | VR::UN) {
+        return Err(DicomError::InvalidAttribute {
+            path: path.to_path_buf(),
+            attribute: "TimezoneOffsetFromUTC",
+            detail: format!(
+                "invalid TimezoneOffsetFromUTC VR {:?} (expected SH)",
+                element.vr()
+            ),
+        });
+    }
+    if element.value().multiplicity() > 1 {
+        return Err(DicomError::InvalidAttribute {
+            path: path.to_path_buf(),
+            attribute: "TimezoneOffsetFromUTC",
+            detail: "invalid TimezoneOffsetFromUTC: expected single value (VM=1)".to_string(),
+        });
+    }
+    let raw_untrimmed = if element.vr() == VR::UN {
+        let bytes = element
+            .to_bytes()
+            .map_err(|err| DicomError::InvalidAttribute {
                 path: path.to_path_buf(),
                 attribute: "TimezoneOffsetFromUTC",
                 detail: format!("invalid TimezoneOffsetFromUTC: {err}"),
-            });
-        }
+            })?;
+        std::str::from_utf8(bytes.as_ref())
+            .map_err(|err| DicomError::InvalidAttribute {
+                path: path.to_path_buf(),
+                attribute: "TimezoneOffsetFromUTC",
+                detail: format!("invalid TimezoneOffsetFromUTC: {err}"),
+            })?
+            .to_string()
+    } else {
+        element
+            .to_str()
+            .map_err(|err| DicomError::InvalidAttribute {
+                path: path.to_path_buf(),
+                attribute: "TimezoneOffsetFromUTC",
+                detail: format!("invalid TimezoneOffsetFromUTC: {err}"),
+            })?
+            .into_owned()
     };
+    // Only trailing DICOM SH space/NUL padding is permitted; leading spaces are prohibited by
+    // DICOM PS3.3 §C.12.1.1.8 and must fail validation.
+    let raw = raw_untrimmed.trim_end_matches(['\0', ' ']).to_string();
     if raw.is_empty() {
         return Ok(None);
+    }
+    if raw.contains('\\') {
+        return Err(DicomError::InvalidAttribute {
+            path: path.to_path_buf(),
+            attribute: "TimezoneOffsetFromUTC",
+            detail: format!("invalid TimezoneOffsetFromUTC '{raw}': expected single value (VM=1)"),
+        });
     }
     let Some(offset) = parse_dicom_timezone_offset(&raw) else {
         return Err(DicomError::InvalidAttribute {
@@ -351,14 +399,14 @@ fn derived_timestamp_from_utc(
 }
 
 fn resolve_derived_timestamp(
-    source_timezone: Option<(String, FixedOffset)>,
+    source_timezone: Option<&(String, FixedOffset)>,
     explicit_timestamp: Option<&DerivedTimestamp>,
 ) -> (DerivedTimestamp, String) {
     match explicit_timestamp {
         Some(timestamp) => (timestamp.clone(), SUMMARY_TZ_EXPLICIT.to_string()),
         None => {
             let (offset, basis) = match source_timezone {
-                Some((raw, offset)) => (Some(offset), format!("source:{raw}")),
+                Some((raw, offset)) => (Some(*offset), format!("source:{raw}")),
                 None => (None, SUMMARY_TZ_LOCAL.to_string()),
             };
             (derived_timestamp_from_utc(Utc::now(), offset), basis)
@@ -366,7 +414,21 @@ fn resolve_derived_timestamp(
     }
 }
 
-fn stamp_derived_timestamp(object: &mut InMemDicomObject, timestamp: &DerivedTimestamp) {
+fn apply_validated_timezone_offset(object: &mut InMemDicomObject, validated_tz: Option<&str>) {
+    match validated_tz {
+        Some(raw) => put_str(object, tags::TIMEZONE_OFFSET_FROM_UTC, VR::SH, raw),
+        None => {
+            object.remove_element(tags::TIMEZONE_OFFSET_FROM_UTC);
+        }
+    }
+}
+
+fn stamp_derived_timestamp(
+    object: &mut InMemDicomObject,
+    timestamp: &DerivedTimestamp,
+    validated_tz: Option<&str>,
+) {
+    apply_validated_timezone_offset(object, validated_tz);
     put_str(object, tags::SERIES_DATE, VR::DA, timestamp.date());
     put_str(object, tags::SERIES_TIME, VR::TM, timestamp.time());
     put_str(object, tags::CONTENT_DATE, VR::DA, timestamp.date());
@@ -385,6 +447,24 @@ fn stamp_derived_timestamp(object: &mut InMemDicomObject, timestamp: &DerivedTim
     );
 }
 
+fn emit_series_identity_summary(summary: &str) {
+    let mut stderr = io::stderr().lock();
+    let _ = writeln!(stderr, "{summary}");
+}
+
+fn sanitize_single_line_token(raw: &str) -> Option<String> {
+    let cleaned: String = raw
+        .chars()
+        .map(|ch| if ch.is_control() { ' ' } else { ch })
+        .collect();
+    let trimmed = cleaned.trim();
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(trimmed.to_string())
+    }
+}
+
 /// Format a one-line source-to-derived series-identity diagnostic summary for PRIDE logs.
 pub fn format_series_identity_summary(
     reference: &InMemDicomObject,
@@ -394,8 +474,7 @@ pub fn format_series_identity_summary(
 ) -> String {
     let read_summary_field = |tag| {
         read_trimmed_str(reference, tag)
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty())
+            .and_then(|s| sanitize_single_line_token(&s))
             .unwrap_or_else(|| SUMMARY_NONE.to_string())
     };
     let source_series_uid = read_summary_field(tags::SERIES_INSTANCE_UID);
@@ -619,7 +698,8 @@ pub fn write_derived_classic_series_with_report_opts(
 }
 
 /// Write a 3D NIfTI volume as a derived Classic MR series with an explicit [`DerivedTimestamp`]
-/// stamped across every written slice, returning a [`DerivedSeriesReport`].
+/// (interpreted in the source series' `TimezoneOffsetFromUTC` when present, or local time when
+/// absent) stamped across every written slice, returning a [`DerivedSeriesReport`].
 ///
 /// # Errors
 /// Returns [`DicomError`] if any source slice or Enhanced MR frame fails upfront validation
@@ -663,7 +743,8 @@ fn write_derived_classic_series_with_report_inner(
     let slices = load_and_validate_stack_with_options(reference_slice_paths, allow_enhanced_mr)?;
     let source_timezone = resolve_source_timezone_offset(&slices)?;
     let (derived_timestamp, tz_basis) =
-        resolve_derived_timestamp(source_timezone, explicit_timestamp);
+        resolve_derived_timestamp(source_timezone.as_ref(), explicit_timestamp);
+    let validated_tz = source_timezone.as_ref().map(|(raw, _)| raw.as_str());
 
     // Sample each slice using its own validated header geometry (`slice.plane`) before creating
     // output_dir or writing anything to disk so derived pixels always agree with their header.
@@ -914,7 +995,7 @@ fn write_derived_classic_series_with_report_inner(
                 &new_series_uid,
             );
             put_str(&mut object, tags::IMAGE_TYPE, VR::CS, image_type);
-            stamp_derived_timestamp(&mut object, &derived_timestamp);
+            stamp_derived_timestamp(&mut object, &derived_timestamp, validated_tz);
             put_str(
                 &mut object,
                 tags::SERIES_DESCRIPTION,
@@ -1052,7 +1133,7 @@ fn write_derived_classic_series_with_report_inner(
         return Err(err);
     }
 
-    eprintln!("{identity_summary}");
+    emit_series_identity_summary(&identity_summary);
 
     Ok(DerivedSeriesReport {
         files: created_files,
@@ -1211,12 +1292,13 @@ pub fn write_nifti_grid_classic_series_aligned_opts(
 }
 
 /// Write a 3D NIfTI volume directly on its own orthogonal physical LPS voxel grid with an explicit
-/// [`DerivedTimestamp`] stamped across every written slice.
+/// [`DerivedTimestamp`] (interpreted in the source series' `TimezoneOffsetFromUTC` when present,
+/// or local time when absent) stamped across every written slice.
 ///
 /// # Errors
 /// Returns [`DicomError`] if the source stack fails validation (including `TimezoneOffsetFromUTC`
-/// consistency), the NIfTI grid is non-orthogonal or has invalid dimensions, output files already
-/// exist, or writing fails.
+/// consistency across cloned templates), the NIfTI grid is non-orthogonal or has invalid
+/// dimensions, output files already exist, or writing fails.
 #[allow(clippy::too_many_arguments)]
 pub fn write_nifti_grid_classic_series_aligned_opts_and_timestamp(
     volume: &NiftiVolume,
@@ -1257,9 +1339,6 @@ fn write_nifti_grid_classic_series_aligned_inner(
         });
     }
     let slices = load_and_validate_stack_with_options(reference_slice_paths, allow_enhanced_mr)?;
-    let source_timezone = resolve_source_timezone_offset(&slices)?;
-    let (derived_timestamp, tz_basis) =
-        resolve_derived_timestamp(source_timezone, explicit_timestamp);
     let (nx, ny, nz) = volume.shape();
     if nx == 0 || ny == 0 || nz == 0 {
         return Err(DicomError::InvalidGeometry {
@@ -1336,6 +1415,20 @@ fn write_nifti_grid_classic_series_aligned_inner(
         });
         matched_source.push(found);
     }
+    // Validate TimezoneOffsetFromUTC across only the actual template slices that will be cloned
+    // into the derived series (including slice 0 only when an unmatched plane falls back to it),
+    // before encoding or creating output_dir.
+    let used_template_indices: BTreeSet<usize> = matched_source
+        .iter()
+        .map(|matched_idx| matched_idx.unwrap_or(0))
+        .collect();
+    let source_timezone =
+        resolve_source_timezone_offset(used_template_indices.iter().map(|&idx| &slices[idx]))?;
+    let (derived_timestamp, tz_basis) =
+        resolve_derived_timestamp(source_timezone.as_ref(), explicit_timestamp);
+    let validated_tz = source_timezone.as_ref().map(|(raw, _)| raw.as_str());
+    let summary_ref_idx = matched_source.first().copied().flatten().unwrap_or(0);
+
     // Measure physical coverage of the SOURCE slice pixel centers against `volume` in LPS space so
     // a displaced NIfTI output cannot report a vacuous 100% self-coverage.
     let mut total_voxels = 0usize;
@@ -1542,7 +1635,7 @@ fn write_nifti_grid_classic_series_aligned_inner(
     })?;
     let new_series_uid = new_uid();
     let identity_summary = format_series_identity_summary(
-        &slices[0].object,
+        &slices[summary_ref_idx].object,
         &new_series_uid,
         &derived_timestamp,
         &tz_basis,
@@ -1632,7 +1725,7 @@ fn write_nifti_grid_classic_series_aligned_inner(
                 &derived_frame_uid,
             );
             put_str(&mut object, tags::IMAGE_TYPE, VR::CS, image_type);
-            stamp_derived_timestamp(&mut object, &derived_timestamp);
+            stamp_derived_timestamp(&mut object, &derived_timestamp, validated_tz);
             put_str(
                 &mut object,
                 tags::SERIES_DESCRIPTION,
@@ -1837,7 +1930,7 @@ fn write_nifti_grid_classic_series_aligned_inner(
         return Err(err);
     }
 
-    eprintln!("{identity_summary}");
+    emit_series_identity_summary(&identity_summary);
 
     Ok(DerivedSeriesReport {
         files: created_files,
@@ -1912,7 +2005,9 @@ pub fn write_cell_exact_classic_series_from_frames(
 }
 
 /// Write a 3D `Array3<f32>` volume cell-for-cell onto Classic MR slices or Enhanced MR frames
-/// with an explicit [`DerivedTimestamp`] stamped across every written slice.
+/// with an explicit [`DerivedTimestamp`] (interpreted in the source series'
+/// `TimezoneOffsetFromUTC` when present, or local time when absent) stamped across every written
+/// slice.
 ///
 /// # Errors
 /// Returns [`DicomError`] if `volume` dimensions do not match the validated reference frames,
@@ -1957,7 +2052,8 @@ fn write_cell_exact_classic_series_from_frames_inner(
     let slices = load_selected_frames_as_stack(reference_frames, allow_enhanced_mr)?;
     let source_timezone = resolve_source_timezone_offset(&slices)?;
     let (derived_timestamp, tz_basis) =
-        resolve_derived_timestamp(source_timezone, explicit_timestamp);
+        resolve_derived_timestamp(source_timezone.as_ref(), explicit_timestamp);
+    let validated_tz = source_timezone.as_ref().map(|(raw, _)| raw.as_str());
     if slices
         .iter()
         .enumerate()
@@ -2160,7 +2256,7 @@ fn write_cell_exact_classic_series_from_frames_inner(
                 &new_series_uid,
             );
             put_str(&mut object, tags::IMAGE_TYPE, VR::CS, image_type);
-            stamp_derived_timestamp(&mut object, &derived_timestamp);
+            stamp_derived_timestamp(&mut object, &derived_timestamp, validated_tz);
             put_str(
                 &mut object,
                 tags::SERIES_DESCRIPTION,
@@ -2296,7 +2392,7 @@ fn write_cell_exact_classic_series_from_frames_inner(
         return Err(err);
     }
 
-    eprintln!("{identity_summary}");
+    emit_series_identity_summary(&identity_summary);
 
     Ok(created_files)
 }
@@ -2369,6 +2465,43 @@ pub fn write_burned_in_classic_report_with_uid(
     )
 }
 
+/// Write a single burned-in monochrome QC summary frame from a Classic MR slice or (when
+/// `allow_enhanced_mr` is `true`) a validated Enhanced MR reference file with an explicit
+/// [`DerivedTimestamp`] (interpreted in the source file's `TimezoneOffsetFromUTC` when present, or
+/// local time when absent), returning `(written_path, new_series_instance_uid)`.
+///
+/// # Errors
+/// Returns [`DicomError`] if `mode` is not [`DerivedOutputMode::BurnedInReport`], if `pixels.len()`
+/// does not equal `rows * columns`, if the reference file or its `TimezoneOffsetFromUTC` is
+/// invalid, or if output already exists.
+#[allow(clippy::too_many_arguments)]
+pub fn write_burned_in_classic_report_with_uid_and_timestamp(
+    pixels: &[u16],
+    rows: u16,
+    columns: u16,
+    reference_slice_path: &Path,
+    output_dir: &Path,
+    series_index: usize,
+    mode: &DerivedOutputMode,
+    allow_enhanced_mr: bool,
+    timestamp: &DerivedTimestamp,
+) -> Result<(PathBuf, String)> {
+    let mut slices = load_and_validate_stack_with_options(
+        &[reference_slice_path.to_path_buf()],
+        allow_enhanced_mr,
+    )?;
+    write_burned_in_classic_report_from_template(
+        pixels,
+        rows,
+        columns,
+        slices.remove(0),
+        output_dir,
+        series_index,
+        mode,
+        Some(timestamp),
+    )
+}
+
 /// Write a single burned-in monochrome QC summary frame from a specific Classic MR slice
 /// (`frame_index == None`) or a specific 0-based Enhanced MR frame (`frame_index == Some(idx)`),
 /// supporting multi-contrast Enhanced MR series (such as MAPSS T1rho/T2) without requiring the
@@ -2404,7 +2537,8 @@ pub fn write_burned_in_classic_report_from_frame(
 }
 
 /// Write a single burned-in monochrome QC summary frame from a specific Classic MR slice or
-/// Enhanced MR frame with an explicit [`DerivedTimestamp`].
+/// Enhanced MR frame with an explicit [`DerivedTimestamp`] (interpreted in the source frame's
+/// `TimezoneOffsetFromUTC` when present, or local time when absent).
 ///
 /// # Errors
 /// Returns [`DicomError`] if `mode` is not [`DerivedOutputMode::BurnedInReport`], if `pixels.len()`
@@ -2474,7 +2608,8 @@ fn write_burned_in_classic_report_from_template(
 
     let source_timezone = resolve_source_timezone_offset(std::iter::once(&template))?;
     let (derived_timestamp, tz_basis) =
-        resolve_derived_timestamp(source_timezone, explicit_timestamp);
+        resolve_derived_timestamp(source_timezone.as_ref(), explicit_timestamp);
+    let validated_tz = source_timezone.as_ref().map(|(raw, _)| raw.as_str());
 
     let new_series_uid = new_uid();
     let new_sop_uid = new_uid();
@@ -2511,7 +2646,7 @@ fn write_burned_in_classic_report_from_template(
         &fresh_for_uid,
     );
     put_str(&mut object, tags::IMAGE_TYPE, VR::CS, image_type);
-    stamp_derived_timestamp(&mut object, &derived_timestamp);
+    stamp_derived_timestamp(&mut object, &derived_timestamp, validated_tz);
     put_str(
         &mut object,
         tags::SERIES_DESCRIPTION,
@@ -2621,7 +2756,7 @@ fn write_burned_in_classic_report_from_template(
             detail: err.to_string(),
         });
     }
-    eprintln!("{identity_summary}");
+    emit_series_identity_summary(&identity_summary);
     Ok((out_path, new_series_uid))
 }
 
@@ -3710,7 +3845,8 @@ pub fn write_derived_4d_dwi_classic_series_with_report(
 }
 
 /// Write a 4D diffusion MRI NIfTI volume back onto its validated multi-volume reference stack with
-/// an explicit [`DerivedTimestamp`] stamped across every written slice.
+/// an explicit [`DerivedTimestamp`] (interpreted in the source series' `TimezoneOffsetFromUTC`
+/// when present, or local time when absent) stamped across every written slice.
 ///
 /// # Errors
 /// Returns [`DicomError`] if `mode` is not [`DerivedOutputMode::IntensityImage`], the reference
@@ -3811,7 +3947,8 @@ fn write_derived_4d_dwi_classic_series_with_report_inner(
             .map(|e| &e.slice),
     )?;
     let (derived_timestamp, tz_basis) =
-        resolve_derived_timestamp(source_timezone, explicit_timestamp);
+        resolve_derived_timestamp(source_timezone.as_ref(), explicit_timestamp);
+    let validated_tz = source_timezone.as_ref().map(|(raw, _)| raw.as_str());
 
     let nz = dwi_volumes[0].slices.len();
     let total_slices = nt_nifti
@@ -3959,7 +4096,7 @@ fn write_derived_4d_dwi_classic_series_with_report_inner(
                 &new_series_uid,
             );
             put_str(&mut object, tags::IMAGE_TYPE, VR::CS, image_type);
-            stamp_derived_timestamp(&mut object, &derived_timestamp);
+            stamp_derived_timestamp(&mut object, &derived_timestamp, validated_tz);
             put_str(
                 &mut object,
                 tags::SERIES_DESCRIPTION,
@@ -4121,7 +4258,7 @@ fn write_derived_4d_dwi_classic_series_with_report_inner(
         return Err(err);
     }
 
-    eprintln!("{identity_summary}");
+    emit_series_identity_summary(&identity_summary);
 
     Ok(DerivedSeriesReport {
         files: created_files,
@@ -11770,7 +11907,7 @@ mod tests {
         let whole_seconds = DerivedTimestamp::new("20261201", "090500").unwrap();
         assert_eq!(whole_seconds.time(), "090500");
 
-        let leap_second = DerivedTimestamp::new("20261201", "235960.5").unwrap();
+        let leap_second = DerivedTimestamp::new("20161231", "235960.5").unwrap();
         assert_eq!(leap_second.time(), "235960.5");
 
         for (date, time) in [
@@ -11809,10 +11946,12 @@ mod tests {
         assert!(DerivedTimestamp::new(ts_local.date(), ts_local.time()).is_ok());
 
         assert!(parse_dicom_timezone_offset("+0000").is_some());
+        assert!(parse_dicom_timezone_offset("+1000 ").is_some());
         assert!(parse_dicom_timezone_offset("+1400").is_some());
         assert!(parse_dicom_timezone_offset("-1200").is_some());
-        // DICOM PS3.3 §C.12.1.1.8 prohibits -0000.
+        // DICOM PS3.3 §C.12.1.1.8 prohibits -0000 and leading spaces.
         assert_eq!(parse_dicom_timezone_offset("-0000"), None);
+        assert_eq!(parse_dicom_timezone_offset(" +1000"), None);
         assert_eq!(parse_dicom_timezone_offset("+1430"), None);
         assert_eq!(parse_dicom_timezone_offset("-1300"), None);
         assert_eq!(parse_dicom_timezone_offset("+0160"), None);
@@ -12193,13 +12332,19 @@ mod tests {
         );
         assert!(!mixed_out.exists());
 
-        // 4. Prohibited -0000 and malformed "UTC" must fail explicitly before creating output_dir.
-        for bad_tz in ["-0000", "UTC"] {
-            let bad_dir = temp.path().join(format!("bad_tz_{bad_tz}"));
+        // 4. Prohibited -0000, leading-space " +1000", multi-valued "+1000\\+1000", and malformed
+        //    "UTC" must fail explicitly before creating output_dir.
+        for (label, bad_tz) in [
+            ("neg_zero", "-0000"),
+            ("leading_space", " +1000"),
+            ("multi_value", "+1000\\+1000"),
+            ("utc_text", "UTC"),
+        ] {
+            let bad_dir = temp.path().join(format!("bad_tz_{label}"));
             fs::create_dir_all(&bad_dir).unwrap();
             let b1 = write_source_slice(&bad_dir, "s1.dcm", 2.0, 1, "082001.000000", Some(bad_tz));
             let b2 = write_source_slice(&bad_dir, "s2.dcm", 4.0, 2, "082002.000000", Some(bad_tz));
-            let bad_out = temp.path().join(format!("bad_out_{bad_tz}"));
+            let bad_out = temp.path().join(format!("bad_out_{label}"));
             let err =
                 write_derived_classic_series(&vol, &[b1.clone(), b2], &bad_out, 1, &quant_mode)
                     .unwrap_err();
@@ -12209,7 +12354,7 @@ mod tests {
             );
             assert!(!bad_out.exists());
 
-            let bad_report_out = temp.path().join(format!("bad_report_out_{bad_tz}"));
+            let bad_report_out = temp.path().join(format!("bad_report_out_{label}"));
             let err = write_burned_in_classic_report(
                 &[100_u16; 16],
                 4,
@@ -12225,6 +12370,228 @@ mod tests {
                 "unexpected report error for '{bad_tz}': {err}"
             );
             assert!(!bad_report_out.exists());
+        }
+
+        // 5. Blank present TimezoneOffsetFromUTC mixed with absent is normalized to absent across
+        //    all derived slices, while blank mixed with +1000 is rejected as conflicting.
+        let blank_dir = temp.path().join("blank_tz");
+        fs::create_dir_all(&blank_dir).unwrap();
+        let bl1 = write_source_slice(&blank_dir, "s1.dcm", 2.0, 1, "082001.000000", Some("  "));
+        let bl2 = write_source_slice(&blank_dir, "s2.dcm", 4.0, 2, "082002.000000", None);
+        let rep_blank = write_derived_classic_series_with_report_opts_and_timestamp(
+            &vol,
+            &[bl1.clone(), bl2],
+            &temp.path().join("blank_out"),
+            1,
+            &quant_mode,
+            false,
+            &ts1,
+        )
+        .unwrap();
+        for p in &rep_blank.files {
+            let obj = open_file(p).unwrap().into_inner();
+            assert!(
+                obj.element(tags::TIMEZONE_OFFSET_FROM_UTC).is_err(),
+                "blank TimezoneOffsetFromUTC must be normalized away in {}",
+                p.display()
+            );
+        }
+        let bl_pos = write_source_slice(
+            &blank_dir,
+            "s2_pos.dcm",
+            4.0,
+            2,
+            "082002.000000",
+            Some("+1000"),
+        );
+        let bl_conflict_out = temp.path().join("blank_conflict_out");
+        let err =
+            write_derived_classic_series(&vol, &[bl1, bl_pos], &bl_conflict_out, 1, &quant_mode)
+                .unwrap_err();
+        assert!(err
+            .to_string()
+            .contains("conflicting TimezoneOffsetFromUTC"));
+        assert!(!bl_conflict_out.exists());
+
+        // 6. Cropped NIfTI grid uses only matched slices [1, 2] (+1000) and ignores unused slice 0
+        //    (+1100); an unmatched fallback plane uses slice 0 and stamps timestamps uniformly.
+        let crop_dir = temp.path().join("crop_grid");
+        fs::create_dir_all(&crop_dir).unwrap();
+        let cs0 = write_source_slice(&crop_dir, "s0.dcm", 0.0, 1, "082000.000000", Some("+1100"));
+        let cs1 = write_source_slice(&crop_dir, "s1.dcm", 2.0, 2, "082001.000000", Some("+1000"));
+        let cs2 = write_source_slice(&crop_dir, "s2.dcm", 4.0, 3, "082002.000000", Some("+1000"));
+        let rep_crop = write_nifti_grid_classic_series_aligned_opts_and_timestamp(
+            &vol,
+            &[cs0.clone(), cs1.clone(), cs2.clone()],
+            &temp.path().join("crop_grid_out"),
+            1,
+            &quant_mode,
+            false,
+            false,
+            &ts1,
+        )
+        .unwrap();
+        assert_eq!(rep_crop.files.len(), 2);
+        assert_derived_tags(&rep_crop.files, "20261201", "113512.100000", true);
+
+        // Fallback plane at z=3.0 (unmatched) falls back to slice 0 (+1100), conflicting with
+        // matched slice at z=2.0 (+1000) -> rejected before creating output_dir.
+        let fallback_vol = NiftiVolume::from_array(
+            Array3::from_shape_vec((4, 4, 2), vec![0.25_f32; 32]).unwrap(),
+            [
+                [-1.0, 0.0, 0.0, 0.0],
+                [0.0, -1.0, 0.0, 0.0],
+                [0.0, 0.0, 1.0, 2.0],
+                [0.0, 0.0, 0.0, 1.0],
+            ],
+        )
+        .unwrap();
+        let fallback_conflict_out = temp.path().join("fallback_conflict_out");
+        let err = write_nifti_grid_classic_series(
+            &fallback_vol,
+            &[cs0, cs1, cs2],
+            &fallback_conflict_out,
+            1,
+            &quant_mode,
+        )
+        .unwrap_err();
+        assert!(err
+            .to_string()
+            .contains("conflicting TimezoneOffsetFromUTC"));
+        assert!(!fallback_conflict_out.exists());
+
+        // Same fallback plane succeeds when slice 0 shares +1000 and stamps both matched and
+        // unmatched slices uniformly.
+        let rep_fallback = write_nifti_grid_classic_series_aligned_opts_and_timestamp(
+            &fallback_vol,
+            &[s1, s2],
+            &temp.path().join("fallback_ok_out"),
+            1,
+            &quant_mode,
+            false,
+            false,
+            &ts1,
+        )
+        .unwrap();
+        assert_eq!(rep_fallback.files.len(), 2);
+        assert_derived_tags(&rep_fallback.files, "20261201", "113512.100000", false);
+
+        // 7. Enhanced MR (allow_enhanced_mr = true) through slice-matched and burned-in report paths.
+        let enh_path = temp.path().join("source_enh.dcm");
+        let enh_study = new_uid();
+        let enh_series = new_uid();
+        let enh_for = new_uid();
+        let enh_sop = new_uid();
+        write_synthetic_enhanced_mr_file(
+            &enh_path,
+            &enh_study,
+            &enh_series,
+            &enh_for,
+            &enh_sop,
+            &[0.0, 2.0],
+            Some(&["1", "1"]),
+            None,
+        );
+        let mut enh_obj = open_file(&enh_path).unwrap().into_inner();
+        put_str(
+            &mut enh_obj,
+            tags::INSTANCE_CREATOR_UID,
+            VR::UI,
+            "1.3.46.670589.11.0.0.51.4.57.1",
+        );
+        put_str(&mut enh_obj, tags::STUDY_DATE, VR::DA, "20261124");
+        put_str(&mut enh_obj, tags::STUDY_TIME, VR::TM, "081500.000000");
+        put_str(&mut enh_obj, tags::SERIES_DATE, VR::DA, "20261124");
+        put_str(&mut enh_obj, tags::SERIES_TIME, VR::TM, "082005.000000");
+        put_str(
+            &mut enh_obj,
+            tags::TIMEZONE_OFFSET_FROM_UTC,
+            VR::SH,
+            "+1000",
+        );
+        enh_obj
+            .with_meta(
+                FileMetaTableBuilder::new()
+                    .transfer_syntax(uids::EXPLICIT_VR_LITTLE_ENDIAN)
+                    .media_storage_sop_class_uid(ENHANCED_MR_IMAGE_STORAGE)
+                    .media_storage_sop_instance_uid(&enh_sop),
+            )
+            .unwrap()
+            .write_to_file(&enh_path)
+            .unwrap();
+
+        let enh_vol = NiftiVolume::from_array(
+            Array3::from_shape_vec((2, 2, 2), vec![0.25_f32; 8]).unwrap(),
+            [
+                [-1.0, 0.0, 0.0, 0.0],
+                [0.0, -1.0, 0.0, 0.0],
+                [0.0, 0.0, 2.0, 0.0],
+                [0.0, 0.0, 0.0, 1.0],
+            ],
+        )
+        .unwrap();
+        let rep_enh = write_derived_classic_series_with_report_opts_and_timestamp(
+            &enh_vol,
+            std::slice::from_ref(&enh_path),
+            &temp.path().join("enh_matched_out"),
+            1,
+            &quant_mode,
+            true,
+            &ts1,
+        )
+        .unwrap();
+        assert_eq!(rep_enh.files.len(), 2);
+        let (enh_report_path, _) = write_burned_in_classic_report_with_uid_and_timestamp(
+            &[100_u16; 16],
+            4,
+            4,
+            &enh_path,
+            &temp.path().join("enh_report_out"),
+            2,
+            &report_mode,
+            true,
+            &ts1,
+        )
+        .unwrap();
+        for p in rep_enh
+            .files
+            .iter()
+            .chain(std::iter::once(&enh_report_path))
+        {
+            let obj = open_file(p).unwrap().into_inner();
+            assert!(obj.element(tags::INSTANCE_CREATOR_UID).is_err());
+            assert_eq!(
+                read_trimmed_str(&obj, tags::SERIES_DATE).as_deref(),
+                Some("20261201")
+            );
+            assert_eq!(
+                read_trimmed_str(&obj, tags::SERIES_TIME).as_deref(),
+                Some("113512.100000")
+            );
+            assert_eq!(
+                read_trimmed_str(&obj, tags::CONTENT_DATE).as_deref(),
+                Some("20261201")
+            );
+            assert_eq!(
+                read_trimmed_str(&obj, tags::CONTENT_TIME).as_deref(),
+                Some("113512.100000")
+            );
+            assert_eq!(
+                read_trimmed_str(&obj, tags::INSTANCE_CREATION_DATE).as_deref(),
+                Some("20261201")
+            );
+            assert_eq!(
+                read_trimmed_str(&obj, tags::INSTANCE_CREATION_TIME).as_deref(),
+                Some("113512.100000")
+            );
+            assert_eq!(
+                read_trimmed_str(&obj, tags::STUDY_DATE).as_deref(),
+                Some("20261124")
+            );
+            assert_eq!(
+                read_trimmed_str(&obj, tags::TIMEZONE_OFFSET_FROM_UTC).as_deref(),
+                Some("+1000")
+            );
         }
     }
 
@@ -12353,6 +12720,10 @@ mod tests {
             summary.contains("PHILIPS MR/PART(0021,1200)=6"),
             "{summary}"
         );
+        assert!(
+            !summary.contains('\n') && !summary.contains('\r'),
+            "series identity summary must stay strictly one line: {summary:?}"
+        );
     }
 
     #[test]
@@ -12376,6 +12747,7 @@ mod tests {
                          z_idx: usize,
                          bval: f64,
                          grad: [f64; 3],
+                         dir_override: Option<&str>,
                          tz: Option<&str>| {
             let mut obj = InMemDicomObject::new_empty();
             put_str(
@@ -12446,9 +12818,9 @@ mod tests {
                 VR::FD,
                 PrimitiveValue::from(bval),
             ));
-            let dir_code = if bval > 0.0 { "DIRECTIONAL" } else { "NONE" };
+            let dir_code = dir_override.unwrap_or(if bval > 0.0 { "DIRECTIONAL" } else { "NONE" });
             put_str(&mut obj, tags::DIFFUSION_DIRECTIONALITY, VR::CS, dir_code);
-            if bval > 0.0 {
+            if dir_code == "DIRECTIONAL" {
                 obj.put_element(DataElement::new(
                     tags::DIFFUSION_GRADIENT_ORIENTATION,
                     VR::FD,
@@ -12503,10 +12875,28 @@ mod tests {
                     k,
                     bval,
                     grad,
+                    None,
                     Some("+1000"),
                 );
                 ok_paths.push(p);
             }
+        }
+        // Include an ISOTROPIC trace volume with a conflicting timezone (+1100); because it is
+        // filtered out and never cloned, writing the retained +1000 volumes must succeed.
+        for k in 0..2 {
+            let p = dir.path().join(format!("dwi_ok_iso_k{k}.dcm"));
+            write_dwi(
+                &p,
+                &ser_ok,
+                &format!("{ser_ok}.iso.{k}"),
+                10 + k + 1,
+                k,
+                1000.0,
+                [0.0, 0.0, 0.0],
+                Some("ISOTROPIC"),
+                Some("+1100"),
+            );
+            ok_paths.push(p);
         }
         let ts = DerivedTimestamp::new("20261201", "113512.100000").unwrap();
         let rep = write_derived_4d_dwi_classic_series_with_report_and_timestamp(
@@ -12565,6 +12955,7 @@ mod tests {
                     k,
                     bval,
                     grad,
+                    None,
                     tz,
                 );
                 bad_paths.push(p);
