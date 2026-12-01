@@ -77,6 +77,10 @@ For each target app bundle (`synthseg`, `n4`, `brainchop`, `degibbs`, `dwidenois
 
 ## Stage 4 — Live PRIDE Registration & Operations
 
+- [ ] Run a full site health audit across all installed packages (non-destructive; acquires/holds shared `.pride-lifecycle.lock`, verifies `PACKAGE-MANIFEST.txt` integrity before executing `pride-runner.exe`, checks PRIDE XML sync, runs `self-check`, flags orphan Neurodesk XMLs/staging dirs while ignoring non-Neurodesk PRIDE XMLs in `foreign_xmls`, and summarizes active/reclaimable workspaces; `-JsonOut` must be a new file outside `-PrideRoot` and `-InputRoot`):
+  ```powershell
+  .\scripts\audit-site.ps1 -PrideRoot E:\Research\PRIDE -JsonOut C:\temp\site-audit.json
+  ```
 - [ ] Confirm `E:\Research\PRIDE\packageconfiguration\<App>.xml` appears in the Philips PRIDE package menu.
 - [ ] Run one live end-to-end PRIDE job on an anonymized test study and confirm the derived series re-imports into the Philips database cleanly.
 - [ ] Schedule periodic workspace cleanup with `pride-runner.exe gc` (skips any job with an active `.pride-job-active` marker).

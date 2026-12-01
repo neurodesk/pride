@@ -468,7 +468,7 @@ try {
         $InstallToken = "\$InstallDirName\pride-launch.pl"
         foreach ($XmlFile in @(Get-ChildItem -LiteralPath $TargetCfgDir -File -Filter '*.xml')) {
             if (($XmlFile.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0) { continue }
-            $XmlText = Get-Content -LiteralPath $XmlFile.FullName -Raw -Encoding UTF8
+            $XmlText = [IO.File]::ReadAllText($XmlFile.FullName, [Text.Encoding]::UTF8)
             if ($XmlText.IndexOf($InstallToken, [StringComparison]::OrdinalIgnoreCase) -ge 0) {
                 $MatchedXmls += $XmlFile
             }

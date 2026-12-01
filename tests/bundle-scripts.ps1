@@ -6,8 +6,8 @@ $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
 
 $RepoRoot = (Resolve-Path -LiteralPath (Join-Path $PSScriptRoot '..')).Path
-$BuildScript = Join-Path $RepoRoot 'scripts' 'build-bundle.ps1'
-$VerifyScript = Join-Path $RepoRoot 'scripts' 'verify-bundle.ps1'
+$BuildScript = Join-Path $RepoRoot (Join-Path 'scripts' 'build-bundle.ps1')
+$VerifyScript = Join-Path $RepoRoot (Join-Path 'scripts' 'verify-bundle.ps1')
 $RunnerCandidate = if ([IO.Path]::IsPathRooted($RunnerExe)) { $RunnerExe } else { Join-Path $RepoRoot $RunnerExe }
 $RunnerFull = (Resolve-Path -LiteralPath $RunnerCandidate).Path
 
@@ -248,7 +248,7 @@ required_notices = ["NOTICE\U0000002C2026.txt"]
     }
 
     # 5. install-bundle.ps1 fresh install + atomic upgrade into a clean PRIDE root must pass self-check.
-    $InstallScript = Join-Path $RepoRoot 'scripts' 'install-bundle.ps1'
+    $InstallScript = Join-Path $RepoRoot (Join-Path 'scripts' 'install-bundle.ps1')
     $PrideRoot = Join-Path $Work 'pride-root'
     & $InstallScript -Bundle $ValidBundle -PrideRoot $PrideRoot
     if (-not (Test-Path -LiteralPath (Join-Path $PrideRoot 'inlineNeurodeskProbe\pride-runner.exe') -PathType Leaf)) {
@@ -298,7 +298,7 @@ required_notices = ["NOTICE\U0000002C2026.txt"]
     # 5c. uninstall-bundle.ps1 must fail closed when InputRoot is absent, block while an active
     #     <guid>\<work_dir_name>\.pride-job-active marker exists, allow uninstall when only a
     #     completed GUID-level .pride-job.lock directory remains, and cleanly remove package + XML.
-    $UninstallScript = Join-Path $RepoRoot 'scripts' 'uninstall-bundle.ps1'
+    $UninstallScript = Join-Path $RepoRoot (Join-Path 'scripts' 'uninstall-bundle.ps1')
     $MissingInputRoot = Join-Path $Work 'does-not-exist-input-root'
     $RejectedMissingRoot = $false
     try {
@@ -636,7 +636,510 @@ source_url = "keep-literal-in-license"
     if (-not (Test-Path -LiteralPath (Join-Path $QibaPrideRoot (Join-Path 'packageconfiguration' 'QIBA_MSK.xml')) -PathType Leaf)) {
         throw 'install-bundle.ps1 failed to install QIBA_MSK.xml'
     }
+
+    # 10. Site health audit (`scripts/audit-site.ps1`): healthy multi-app site, active/inactive
+    #     workspace accounting, -JsonOut confinement & no-overwrite, explicit -InputRoot & symlink
+    #     rejection, foreign & 0-byte XML tolerance, non-launchable runner isolation, lifecycle lock
+    #     coordination, zero-exec tampered package detection, XML drift, and orphan Neurodesk XML.
+    $AuditScript = Join-Path $RepoRoot (Join-Path 'scripts' 'audit-site.ps1')
+    & $InstallScript -Bundle $ValidBundle -PrideRoot $QibaPrideRoot -SkipRamCheck
+    $ActiveJobDir = Join-Path $QibaInputRoot (Join-Path 'job-active-01' 'probe-work')
+    $InactiveJobDir = Join-Path $QibaInputRoot (Join-Path 'job-done-02' 'probe-work')
+    [void][IO.Directory]::CreateDirectory($ActiveJobDir)
+    [void][IO.Directory]::CreateDirectory($InactiveJobDir)
+    [IO.File]::WriteAllText((Join-Path $ActiveJobDir '.pride-job-active'), "pid=9999`n", $Utf8NoBom)
+    [IO.File]::WriteAllText((Join-Path $InactiveJobDir 'job-summary.json'), "{}`n", $Utf8NoBom)
+
+    # Foreign third-party XML (e.g. PhilipsDemo.xml) and a 0-byte XML must not break audit or uninstall.
+    $ForeignXmlPath = Join-Path $QibaPrideRoot (Join-Path 'packageconfiguration' 'PhilipsDemo.xml')
+    $ZeroByteXmlPath = Join-Path $QibaPrideRoot (Join-Path 'packageconfiguration' 'Empty.xml')
+    [IO.File]::WriteAllText($ForeignXmlPath, "<Package><CommandLine>C:\Philips\demo.exe</CommandLine></Package>`n", $Utf8NoBom)
+    [IO.File]::WriteAllText($ZeroByteXmlPath, '', $Utf8NoBom)
+
+    $AuditJsonPath = Join-Path $Work 'site-audit.json'
+    $AuditRaw = (& $AuditScript -PrideRoot $QibaPrideRoot -InputRoot $QibaInputRoot -SkipRamCheck -Json -JsonOut $AuditJsonPath | Out-String)
+    if ($LASTEXITCODE -ne 0) {
+        throw "audit-site.ps1 failed on healthy 2-app site (exit $LASTEXITCODE): $AuditRaw"
+    }
+    $AuditObj = $AuditRaw | ConvertFrom-Json
+    if ($AuditObj.status -ne 'healthy' -or [int]$AuditObj.installed_count -ne 2 -or [int]$AuditObj.healthy_count -ne 2) {
+        throw "Unexpected healthy audit-site.ps1 report: $AuditRaw"
+    }
+    if (-not ($AuditObj.foreign_xmls -contains 'PhilipsDemo.xml') -or -not ($AuditObj.foreign_xmls -contains 'Empty.xml') -or @($AuditObj.orphan_xmls).Count -ne 0) {
+        throw "Expected PhilipsDemo.xml and Empty.xml in foreign_xmls without failing audit: $AuditRaw"
+    }
+    if (-not (Test-Path -LiteralPath $AuditJsonPath -PathType Leaf)) {
+        throw 'audit-site.ps1 failed to write -JsonOut file'
+    }
+    $ProbeAudit = @($AuditObj.packages | Where-Object { $_.app_id -eq 'probe' })[0]
+    if ([int]$ProbeAudit.active_jobs -ne 1 -or [int]$ProbeAudit.inactive_work_dirs -ne 1 -or [int64]$ProbeAudit.workspace_bytes -le 0) {
+        throw "Unexpected probe workspace accounting in audit-site.ps1: $($ProbeAudit | ConvertTo-Json -Compress)"
+    }
+
+    # -JsonOut must refuse paths inside -PrideRoot (never overwriting Probe.xml), inside -InputRoot,
+    # and any pre-existing file outside -PrideRoot.
+    $ProbeXmlInstalled = Join-Path $QibaPrideRoot (Join-Path 'packageconfiguration' 'Probe.xml')
+    $OrigXmlContent = [IO.File]::ReadAllText($ProbeXmlInstalled, [Text.Encoding]::UTF8)
+    $RejectedJsonInsidePride = $false
+    try {
+        & $AuditScript -PrideRoot $QibaPrideRoot -InputRoot $QibaInputRoot -SkipRamCheck -Json -JsonOut $ProbeXmlInstalled | Out-Null
+    }
+    catch {
+        $RejectedJsonInsidePride = $_.Exception.Message -like '*outside -PrideRoot*'
+    }
+    if (-not $RejectedJsonInsidePride -or ([IO.File]::ReadAllText($ProbeXmlInstalled, [Text.Encoding]::UTF8) -ne $OrigXmlContent)) {
+        throw 'audit-site.ps1 failed to refuse -JsonOut inside -PrideRoot without modifying Probe.xml'
+    }
+
+    $RejectedJsonInsideInput = $false
+    try {
+        & $AuditScript -PrideRoot $QibaPrideRoot -InputRoot $QibaInputRoot -SkipRamCheck -Json -JsonOut (Join-Path $QibaInputRoot 'audit.json') | Out-Null
+    }
+    catch {
+        $RejectedJsonInsideInput = $_.Exception.Message -like '*outside -InputRoot*'
+    }
+    if (-not $RejectedJsonInsideInput) {
+        throw 'audit-site.ps1 failed to refuse -JsonOut inside -InputRoot'
+    }
+
+    $OrigAuditJson = [IO.File]::ReadAllText($AuditJsonPath, [Text.Encoding]::UTF8)
+    $RejectedJsonOverwrite = $false
+    try {
+        & $AuditScript -PrideRoot $QibaPrideRoot -InputRoot $QibaInputRoot -SkipRamCheck -Json -JsonOut $AuditJsonPath | Out-Null
+    }
+    catch {
+        $RejectedJsonOverwrite = $_.Exception.Message -like '*Refusing to overwrite existing -JsonOut*'
+    }
+    if (-not $RejectedJsonOverwrite -or ([IO.File]::ReadAllText($AuditJsonPath, [Text.Encoding]::UTF8) -ne $OrigAuditJson)) {
+        throw 'audit-site.ps1 failed to refuse overwriting existing -JsonOut file'
+    }
+
+    # On Windows, a subst drive alias targeting -PrideRoot or -InputRoot (including non-existent
+    # subdirectories) must still be caught by canonical NT path confinement.
+    if (-not $RunningOnLinux) {
+        $FreeDrive = $null
+        foreach ($CandLetter in @('Z', 'Y', 'X', 'W', 'V', 'U', 'T')) {
+            if (-not (Test-Path -LiteralPath "${CandLetter}:\")) {
+                $FreeDrive = $CandLetter
+                break
+            }
+        }
+        if ($null -ne $FreeDrive) {
+            & subst "${FreeDrive}:" $QibaPrideRoot | Out-Null
+            if ($LASTEXITCODE -eq 0) {
+                try {
+                    foreach ($SubstOut in @("${FreeDrive}:\subst-escape.json", "${FreeDrive}:\newsub\subst-escape.json")) {
+                        $RejectedSubst = $false
+                        try {
+                            & $AuditScript -PrideRoot $QibaPrideRoot -InputRoot $QibaInputRoot -SkipRamCheck -Json -JsonOut $SubstOut | Out-Null
+                        }
+                        catch {
+                            $RejectedSubst = $_.Exception.Message -like '*outside -PrideRoot*'
+                        }
+                        if (-not $RejectedSubst -or (Test-Path -LiteralPath (Join-Path $QibaPrideRoot 'newsub')) -or (Test-Path -LiteralPath (Join-Path $QibaPrideRoot 'subst-escape.json'))) {
+                            throw "audit-site.ps1 failed to block subst-aliased -JsonOut path: $SubstOut"
+                        }
+                    }
+                }
+                finally {
+                    & subst "${FreeDrive}:" /D | Out-Null
+                }
+            }
+
+            # Also verify an absent default Windows input root (`G:\Pride\PrideInternalInputseries`)
+            # cannot be written into through a second subst alias when G: is free on the test host.
+            if (-not (Test-Path -LiteralPath 'G:\')) {
+                $FakeGTarget = Join-Path $Work 'fake-g-drive'
+                [void][IO.Directory]::CreateDirectory($FakeGTarget)
+                & subst 'G:' $FakeGTarget | Out-Null
+                if ($LASTEXITCODE -eq 0) {
+                    try {
+                        & subst "${FreeDrive}:" $FakeGTarget | Out-Null
+                        if ($LASTEXITCODE -eq 0) {
+                            try {
+                                $AliasedDefaultOut = "${FreeDrive}:\Pride\PrideInternalInputseries\escape.json"
+                                $RejectedDefaultSubst = $false
+                                try {
+                                    & $AuditScript -PrideRoot $QibaPrideRoot -SkipRamCheck -Json -JsonOut $AliasedDefaultOut | Out-Null
+                                }
+                                catch {
+                                    $RejectedDefaultSubst = $_.Exception.Message -like '*outside -InputRoot*'
+                                }
+                                if (-not $RejectedDefaultSubst -or (Test-Path -LiteralPath (Join-Path $FakeGTarget 'Pride'))) {
+                                    throw "audit-site.ps1 failed to block subst-aliased write into absent default G: input root: $AliasedDefaultOut"
+                                }
+                            }
+                            finally {
+                                & subst "${FreeDrive}:" /D | Out-Null
+                            }
+                        }
+                    }
+                    finally {
+                        & subst 'G:' /D | Out-Null
+                    }
+                }
+            }
+        }
+    }
+
+    # Failed -JsonOut write must still emit the stdout JSON report cleanly (never throwing) and
+    # exit non-zero. Test cross-platform (parent path is a regular file so CreateDirectory fails on
+    # both Windows CI and Linux, including root) plus Linux unwritable-dir and ulimit flush-failure.
+    $JsonParentIsFile = Join-Path $Work 'json-parent-is-file'
+    [IO.File]::WriteAllText($JsonParentIsFile, 'not-a-directory', $Utf8NoBom)
+    $ImpossibleJsonOut = Join-Path $JsonParentIsFile 'report.json'
+    try {
+        $FileParentJsonRaw = (& $AuditScript -PrideRoot $QibaPrideRoot -InputRoot $QibaInputRoot -SkipRamCheck -Json -JsonOut $ImpossibleJsonOut 2>$null | Out-String)
+        $FileParentJsonExit = $LASTEXITCODE
+    }
+    catch {
+        throw "audit-site.ps1 threw instead of preserving stdout JSON on -JsonOut CreateDirectory failure: $_"
+    }
+    if ($FileParentJsonExit -eq 0) {
+        throw 'audit-site.ps1 unexpectedly exited 0 when -JsonOut parent was a regular file'
+    }
+    $FileParentJsonObj = $FileParentJsonRaw | ConvertFrom-Json
+    if ($FileParentJsonObj.status -ne 'healthy' -or [int]$FileParentJsonObj.installed_count -ne 2) {
+        throw "audit-site.ps1 failed to preserve stdout JSON when -JsonOut parent was a file: $FileParentJsonRaw"
+    }
+
+    if ($RunningOnLinux -and (& /usr/bin/id -u) -ne '0') {
+        $UnwritableOutDir = Join-Path $Work 'unwritable-json-out'
+        [void][IO.Directory]::CreateDirectory($UnwritableOutDir)
+        $UnwritableJsonFile = Join-Path $UnwritableOutDir 'report.json'
+        try {
+            & /bin/chmod 555 $UnwritableOutDir
+            try {
+                $UnwJsonRaw = (& $AuditScript -PrideRoot $QibaPrideRoot -InputRoot $QibaInputRoot -SkipRamCheck -Json -JsonOut $UnwritableJsonFile 2>$null | Out-String)
+                $UnwJsonExit = $LASTEXITCODE
+            }
+            catch {
+                throw "audit-site.ps1 threw instead of preserving stdout JSON on unwritable -JsonOut dir: $_"
+            }
+            if ($UnwJsonExit -eq 0) {
+                throw 'audit-site.ps1 unexpectedly exited 0 when -JsonOut write failed'
+            }
+            $UnwJsonObj = $UnwJsonRaw | ConvertFrom-Json
+            if ($UnwJsonObj.status -ne 'healthy' -or [int]$UnwJsonObj.installed_count -ne 2 -or (Test-Path -LiteralPath $UnwritableJsonFile)) {
+                throw "audit-site.ps1 failed to preserve stdout JSON when -JsonOut write failed: $UnwJsonRaw"
+            }
+        }
+        finally {
+            & /bin/chmod 755 $UnwritableOutDir
+        }
+    }
+
+    # Buffered flush/dispose failure (EFBIG via ulimit -f 0 on Linux) must be caught cleanly,
+    # preserve stdout JSON, write the structured ERROR message to stderr, clean up the partial file,
+    # and exit 1 without an unhandled PowerShell exception.
+    if ($RunningOnLinux) {
+        $FlushFailJson = Join-Path $Work 'flush-fail-report.json'
+        $PwshExe = (Get-Process -Id $PID).Path
+        $FlushPsi = New-Object System.Diagnostics.ProcessStartInfo
+        $FlushPsi.FileName = '/bin/sh'
+        $FlushPsi.UseShellExecute = $false
+        $FlushPsi.RedirectStandardOutput = $true
+        $FlushPsi.RedirectStandardError = $true
+        foreach ($Arg in @('-c', 'trap "" XFSZ && ulimit -f 0 && exec "$@"', 'sh', $PwshExe, '-NoProfile', '-File', $AuditScript, '-PrideRoot', $QibaPrideRoot, '-InputRoot', $QibaInputRoot, '-SkipRamCheck', '-Json', '-JsonOut', $FlushFailJson)) {
+            [void]$FlushPsi.ArgumentList.Add($Arg)
+        }
+        $FlushProc = [System.Diagnostics.Process]::Start($FlushPsi)
+        try {
+            $FlushOutTask = $FlushProc.StandardOutput.ReadToEndAsync()
+            $FlushErrTask = $FlushProc.StandardError.ReadToEndAsync()
+            $FlushProc.WaitForExit()
+            $FlushOut = $FlushOutTask.GetAwaiter().GetResult()
+            $FlushErr = $FlushErrTask.GetAwaiter().GetResult()
+            $FlushExit = [int]$FlushProc.ExitCode
+        }
+        finally {
+            $FlushProc.Dispose()
+        }
+        if ($FlushExit -ne 1) {
+            throw "Expected exit 1 on buffered -JsonOut flush failure, got $FlushExit (stderr: $FlushErr)"
+        }
+        if ($FlushErr -notlike '*ERROR: Failed to write -JsonOut*') {
+            throw "Expected structured -JsonOut write error on stderr during flush failure, got: $FlushErr"
+        }
+        $FlushObj = $FlushOut | ConvertFrom-Json
+        if ($FlushObj.status -ne 'healthy' -or [int]$FlushObj.installed_count -ne 2) {
+            throw "audit-site.ps1 failed to preserve stdout JSON on flush failure: $FlushOut"
+        }
+        if (Test-Path -LiteralPath $FlushFailJson) {
+            throw 'audit-site.ps1 left a partial/zero-byte -JsonOut file behind after flush failure'
+        }
+    }
+
+    # Explicit -InputRoot and -JsonOut must fail closed on blank/whitespace values, missing paths,
+    # dangling symlinks, and symlinks to files.
+    $RejectedBlankInput = $false
+    try {
+        & $AuditScript -PrideRoot $QibaPrideRoot -InputRoot '   ' -SkipRamCheck -Json | Out-Null
+    }
+    catch {
+        $RejectedBlankInput = $_.Exception.Message -like '*-InputRoot must not be empty*'
+    }
+    if (-not $RejectedBlankInput) {
+        throw 'audit-site.ps1 failed to reject explicitly blank/whitespace -InputRoot'
+    }
+
+    $RejectedBlankJsonOut = $false
+    try {
+        & $AuditScript -PrideRoot $QibaPrideRoot -InputRoot $QibaInputRoot -JsonOut '   ' -SkipRamCheck -Json | Out-Null
+    }
+    catch {
+        $RejectedBlankJsonOut = $_.Exception.Message -like '*-JsonOut must not be empty*'
+    }
+    if (-not $RejectedBlankJsonOut) {
+        throw 'audit-site.ps1 failed to reject explicitly blank/whitespace -JsonOut'
+    }
+
+    $RejectedMissingInput = $false
+    try {
+        & $AuditScript -PrideRoot $QibaPrideRoot -InputRoot (Join-Path $Work 'missing-input-root') -SkipRamCheck -Json | Out-Null
+    }
+    catch {
+        $RejectedMissingInput = $_.Exception.Message -like '*input root*'
+    }
+    if (-not $RejectedMissingInput) {
+        throw 'audit-site.ps1 failed to reject missing explicit -InputRoot'
+    }
+
+    $DanglingInputLink = Join-Path $Work 'dangling-input-link'
+    $FileInputTarget = Join-Path $Work 'regular-file-target.txt'
+    $FileInputLink = Join-Path $Work 'file-input-link'
+    [IO.File]::WriteAllText($FileInputTarget, 'not-a-dir', $Utf8NoBom)
+    $SymlinkCreated = $true
+    try {
+        $null = New-Item -ItemType SymbolicLink -Path $DanglingInputLink -Target (Join-Path $Work 'nonexistent-target')
+        $null = New-Item -ItemType SymbolicLink -Path $FileInputLink -Target $FileInputTarget
+    }
+    catch {
+        $SymlinkCreated = $false
+    }
+    if ($SymlinkCreated) {
+        foreach ($BadLink in @($DanglingInputLink, $FileInputLink)) {
+            $RejectedBadLink = $false
+            try {
+                & $AuditScript -PrideRoot $QibaPrideRoot -InputRoot $BadLink -SkipRamCheck -Json | Out-Null
+            }
+            catch {
+                $RejectedBadLink = $_.Exception.Message -like '*symbolic link or junction*'
+            }
+            if (-not $RejectedBadLink) {
+                throw "audit-site.ps1 failed to reject symlinked -InputRoot: $BadLink"
+            }
+        }
+    }
+
+    # Held exclusive lifecycle lock must cleanly report lifecycle operation in progress (exit 1, valid JSON).
+    $LifecycleLockPath = Join-Path $QibaPrideRoot '.pride-lifecycle.lock'
+    $ExLock = [IO.File]::Open($LifecycleLockPath, [IO.FileMode]::OpenOrCreate, [IO.FileAccess]::ReadWrite, [IO.FileShare]::None)
+    try {
+        $ErrorActionPreference = 'Continue'
+        $LockedRaw = (& $AuditScript -PrideRoot $QibaPrideRoot -InputRoot $QibaInputRoot -SkipRamCheck -Json | Out-String)
+        $LockedExit = $LASTEXITCODE
+        $ErrorActionPreference = 'Stop'
+    }
+    finally {
+        $ExLock.Dispose()
+    }
+    if ($LockedExit -eq 0) {
+        throw 'audit-site.ps1 succeeded despite held exclusive .pride-lifecycle.lock'
+    }
+    $LockedObj = $LockedRaw | ConvertFrom-Json
+    if ($LockedObj.status -ne 'unhealthy' -or -not (@($LockedObj.site_errors) -join ' ' -like '*Lifecycle operation in progress*')) {
+        throw "Unexpected lifecycle-locked audit-site.ps1 report: $LockedRaw"
+    }
+
+    # Even when .pride-lifecycle.lock is initially ABSENT, audit-site.ps1 must initialize it and
+    # hold the shared read lock across all runner invocations (blocking concurrent exclusive locks).
+    if ($RunningOnLinux -and $null -ne (Get-Command flock -ErrorAction SilentlyContinue)) {
+        Remove-Item -LiteralPath $LifecycleLockPath -Force
+        $LockProbeDir = Join-Path $QibaPrideRoot 'zzLockProbe'
+        $LockAttemptFile = Join-Path $Work 'lock-probe-result.txt'
+        [void][IO.Directory]::CreateDirectory($LockProbeDir)
+        try {
+            $LpToml = Join-Path $LockProbeDir 'app.toml'
+            $LpRunner = Join-Path $LockProbeDir 'pride-runner.exe'
+            [IO.File]::WriteAllText($LpToml, "id = `"lockprobe`"`n", $Utf8NoBom)
+            $LpScript = "#!/bin/sh`nif flock -n -x '$LifecycleLockPath' true 2>/dev/null; then`n  echo ACQUIRED > '$LockAttemptFile'`nelse`n  echo BLOCKED > '$LockAttemptFile'`nfi`nexit 1`n"
+            [IO.File]::WriteAllText($LpRunner, $LpScript, $Utf8NoBom)
+            & /bin/chmod +x $LpRunner
+            $LpTomlHash = (Get-FileHash -LiteralPath $LpToml -Algorithm SHA256).Hash.ToLowerInvariant()
+            $LpRunnerHash = (Get-FileHash -LiteralPath $LpRunner -Algorithm SHA256).Hash.ToLowerInvariant()
+            $LpManifest = "Neurodesk PRIDE Package Integrity Manifest`n`nSHA-256  path`n$LpTomlHash  app.toml`n$LpRunnerHash  pride-runner.exe`n"
+            [IO.File]::WriteAllText((Join-Path $LockProbeDir 'PACKAGE-MANIFEST.txt'), $LpManifest, $Utf8NoBom)
+
+            $ErrorActionPreference = 'Continue'
+            $null = (& $AuditScript -PrideRoot $QibaPrideRoot -InputRoot $QibaInputRoot -SkipRamCheck -Json | Out-String)
+            $ErrorActionPreference = 'Stop'
+            if (-not (Test-Path -LiteralPath $LifecycleLockPath -PathType Leaf)) {
+                throw 'audit-site.ps1 failed to initialize absent .pride-lifecycle.lock'
+            }
+            if (-not (Test-Path -LiteralPath $LockAttemptFile -PathType Leaf)) {
+                throw 'lock-probe runner was not executed'
+            }
+            $AttemptResult = ([IO.File]::ReadAllText($LockAttemptFile, [Text.Encoding]::UTF8)).Trim()
+            if ($AttemptResult -ne 'BLOCKED') {
+                throw "Exclusive lock was NOT blocked during runner execution when .pride-lifecycle.lock was initially absent (got: $AttemptResult)"
+            }
+        }
+        finally {
+            if (Test-Path -LiteralPath $LockProbeDir) {
+                Remove-Item -LiteralPath $LockProbeDir -Recurse -Force
+            }
+            if (Test-Path -LiteralPath $LockAttemptFile) {
+                Remove-Item -LiteralPath $LockAttemptFile -Force
+            }
+        }
+    }
+
+    # Unreadable subdirectory or file inside one package must produce structured unhealthy JSON for
+    # that package without crashing or hiding the healthy status of other installed packages.
+    if ($RunningOnLinux -and (& /usr/bin/id -u) -ne '0') {
+        $UnreadableSubDir = Join-Path $QibaPrideRoot (Join-Path 'inlineNeurodeskProbe' 'zz-unreadable')
+        [void][IO.Directory]::CreateDirectory($UnreadableSubDir)
+        try {
+            & /bin/chmod 000 $UnreadableSubDir
+            $ErrorActionPreference = 'Continue'
+            $UnrDirRaw = (& $AuditScript -PrideRoot $QibaPrideRoot -InputRoot $QibaInputRoot -SkipRamCheck -Json | Out-String)
+            $UnrDirExit = $LASTEXITCODE
+            $ErrorActionPreference = 'Stop'
+            if ($UnrDirExit -eq 0) {
+                throw 'audit-site.ps1 unexpectedly succeeded with unreadable package subdirectory'
+            }
+            $UnrDirObj = $UnrDirRaw | ConvertFrom-Json
+            $UnrDirProbe = @($UnrDirObj.packages | Where-Object { $_.install_dir -eq 'inlineNeurodeskProbe' })[0]
+            $UnrDirQiba = @($UnrDirObj.packages | Where-Object { $_.app_id -eq 'qiba-msk' })[0]
+            if ($UnrDirObj.status -ne 'unhealthy' -or $UnrDirProbe.package_manifest_ok -ne $false -or $UnrDirQiba.status -ne 'healthy') {
+                throw "Unexpected unreadable-dir audit-site.ps1 report: $UnrDirRaw"
+            }
+        }
+        finally {
+            & /bin/chmod 755 $UnreadableSubDir
+            Remove-Item -LiteralPath $UnreadableSubDir -Recurse -Force
+        }
+
+        $ProbeLaunchForAcl = Join-Path $QibaPrideRoot (Join-Path 'inlineNeurodeskProbe' 'pride-launch.pl')
+        try {
+            & /bin/chmod 000 $ProbeLaunchForAcl
+            $ErrorActionPreference = 'Continue'
+            $UnrFileRaw = (& $AuditScript -PrideRoot $QibaPrideRoot -InputRoot $QibaInputRoot -SkipRamCheck -Json | Out-String)
+            $UnrFileExit = $LASTEXITCODE
+            $ErrorActionPreference = 'Stop'
+            if ($UnrFileExit -eq 0) {
+                throw 'audit-site.ps1 unexpectedly succeeded with unreadable package file'
+            }
+            $UnrFileObj = $UnrFileRaw | ConvertFrom-Json
+            $UnrFileProbe = @($UnrFileObj.packages | Where-Object { $_.install_dir -eq 'inlineNeurodeskProbe' })[0]
+            $UnrFileQiba = @($UnrFileObj.packages | Where-Object { $_.app_id -eq 'qiba-msk' })[0]
+            if ($UnrFileObj.status -ne 'unhealthy' -or $UnrFileProbe.package_manifest_ok -ne $false -or $UnrFileQiba.status -ne 'healthy') {
+                throw "Unexpected unreadable-file audit-site.ps1 report: $UnrFileRaw"
+            }
+        }
+        finally {
+            & /bin/chmod 644 $ProbeLaunchForAcl
+        }
+    }
+
+    # Runner whose SHA-256 matches PACKAGE-MANIFEST.txt but cannot execute must produce structured
+    # unhealthy JSON with zero state bleed from earlier healthy packages (and no false duplicate_app_ids).
+    $ZetaDir = Join-Path $QibaPrideRoot 'zetaBrokenRunner'
+    [void][IO.Directory]::CreateDirectory($ZetaDir)
+    try {
+        $ZetaToml = Join-Path $ZetaDir 'app.toml'
+        $ZetaRunner = Join-Path $ZetaDir 'pride-runner.exe'
+        [IO.File]::WriteAllText($ZetaToml, "id = `"zeta`"`n", $Utf8NoBom)
+        [IO.File]::WriteAllText($ZetaRunner, "not-a-valid-executable`n", $Utf8NoBom)
+        $ZetaTomlHash = (Get-FileHash -LiteralPath $ZetaToml -Algorithm SHA256).Hash.ToLowerInvariant()
+        $ZetaRunnerHash = (Get-FileHash -LiteralPath $ZetaRunner -Algorithm SHA256).Hash.ToLowerInvariant()
+        $ZetaManifestText = "Neurodesk PRIDE Package Integrity Manifest`n`nSHA-256  path`n$ZetaTomlHash  app.toml`n$ZetaRunnerHash  pride-runner.exe`n"
+        [IO.File]::WriteAllText((Join-Path $ZetaDir 'PACKAGE-MANIFEST.txt'), $ZetaManifestText, $Utf8NoBom)
+
+        $ErrorActionPreference = 'Continue'
+        $ZetaRaw = (& $AuditScript -PrideRoot $QibaPrideRoot -InputRoot $QibaInputRoot -SkipRamCheck -Json | Out-String)
+        $ZetaExit = $LASTEXITCODE
+        $ErrorActionPreference = 'Stop'
+        if ($ZetaExit -eq 0) {
+            throw 'audit-site.ps1 unexpectedly succeeded with non-executable runner package'
+        }
+        $ZetaObj = $ZetaRaw | ConvertFrom-Json
+        $ZetaPkg = @($ZetaObj.packages | Where-Object { $_.install_dir -eq 'zetaBrokenRunner' })[0]
+        if ($ZetaObj.status -ne 'unhealthy' `
+            -or $null -ne $ZetaPkg.app_id `
+            -or $ZetaPkg.package_manifest_ok -ne $true `
+            -or $ZetaPkg.manifest_ok -ne $false `
+            -or $ZetaPkg.xml_ok -ne $false `
+            -or $ZetaPkg.self_check_ok -ne $false `
+            -or @($ZetaObj.duplicate_app_ids).Count -ne 0 `
+            -or @($ZetaPkg.errors).Count -eq 0) {
+            throw "Unexpected non-executable runner audit-site.ps1 report (possible state bleed): $ZetaRaw"
+        }
+    }
+    finally {
+        if (Test-Path -LiteralPath $ZetaDir) {
+            Remove-Item -LiteralPath $ZetaDir -Recurse -Force
+        }
+    }
+
+    # Tampering with an installed file must fail PACKAGE-MANIFEST.txt before executing pride-runner.
+    $ProbeLaunchInstalled = Join-Path $QibaPrideRoot (Join-Path 'inlineNeurodeskProbe' 'pride-launch.pl')
+    $OrigLaunchContent = [IO.File]::ReadAllText($ProbeLaunchInstalled, [Text.Encoding]::UTF8)
+    [IO.File]::WriteAllText($ProbeLaunchInstalled, $OrigLaunchContent + "# tampered`n", $Utf8NoBom)
+    $ErrorActionPreference = 'Continue'
+    $TamperRaw = (& $AuditScript -PrideRoot $QibaPrideRoot -InputRoot $QibaInputRoot -SkipRamCheck -Json | Out-String)
+    $TamperExit = $LASTEXITCODE
+    $ErrorActionPreference = 'Stop'
+    [IO.File]::WriteAllText($ProbeLaunchInstalled, $OrigLaunchContent, $Utf8NoBom)
+    if ($TamperExit -eq 0) {
+        throw 'audit-site.ps1 failed to reject tampered installed package file'
+    }
+    $TamperObj = $TamperRaw | ConvertFrom-Json
+    $TamperedProbe = @($TamperObj.packages | Where-Object { $_.install_dir -eq 'inlineNeurodeskProbe' })[0]
+    if ($TamperObj.status -ne 'unhealthy' -or $TamperedProbe.package_manifest_ok -ne $false -or $TamperedProbe.self_check_ok -ne $false) {
+        throw "Unexpected tampered audit-site.ps1 report: $TamperRaw"
+    }
+
+    # Drifted PRIDE XML must be caught by check-xml.
+    [IO.File]::WriteAllText($ProbeXmlInstalled, $OrigXmlContent.Replace('Neurodesk PRIDE Scanner Probe', 'Drifted Probe Name'), $Utf8NoBom)
+    $ErrorActionPreference = 'Continue'
+    $DriftRaw = (& $AuditScript -PrideRoot $QibaPrideRoot -InputRoot $QibaInputRoot -SkipRamCheck -Json | Out-String)
+    $DriftExit = $LASTEXITCODE
+    $ErrorActionPreference = 'Stop'
+    [IO.File]::WriteAllText($ProbeXmlInstalled, $OrigXmlContent, $Utf8NoBom)
+    if ($DriftExit -eq 0) {
+        throw 'audit-site.ps1 failed to catch drifted PRIDE XML'
+    }
+    $DriftObj = $DriftRaw | ConvertFrom-Json
+    $DriftedProbe = @($DriftObj.packages | Where-Object { $_.app_id -eq 'probe' })[0]
+    if ($DriftObj.status -ne 'unhealthy' -or $DriftedProbe.xml_ok -ne $false) {
+        throw "Unexpected XML-drift audit-site.ps1 report: $DriftRaw"
+    }
+
+    # Orphan Neurodesk XML in packageconfiguration\ must be reported and fail the audit.
+    $OrphanXmlPath = Join-Path $QibaPrideRoot (Join-Path 'packageconfiguration' 'Orphan.xml')
+    [IO.File]::WriteAllText($OrphanXmlPath, "<Package><CommandLine>G:\Pride\missingDir\pride-launch.pl</CommandLine></Package>`n", $Utf8NoBom)
+    $ErrorActionPreference = 'Continue'
+    $OrphanRaw = (& $AuditScript -PrideRoot $QibaPrideRoot -InputRoot $QibaInputRoot -SkipRamCheck -Json | Out-String)
+    $OrphanExit = $LASTEXITCODE
+    $ErrorActionPreference = 'Stop'
+    Remove-Item -LiteralPath $OrphanXmlPath -Force
+    if ($OrphanExit -eq 0) {
+        throw 'audit-site.ps1 failed to flag orphan PRIDE XML'
+    }
+    $OrphanObj = $OrphanRaw | ConvertFrom-Json
+    if ($OrphanObj.status -ne 'unhealthy' -or -not ($OrphanObj.orphan_xmls -contains 'Orphan.xml')) {
+        throw "Unexpected orphan-XML audit-site.ps1 report: $OrphanRaw"
+    }
+
+    # Uninstall with foreign + 0-byte XMLs still present in packageconfiguration\ (verifies ReadAllText fix).
+    Remove-Item -LiteralPath $ActiveJobDir -Recurse -Force
+    & $UninstallScript -App probe -PrideRoot $QibaPrideRoot -InputRoot $QibaInputRoot
     & $UninstallScript -App qiba-msk -PrideRoot $QibaPrideRoot -InputRoot $QibaInputRoot
+    if (-not (Test-Path -LiteralPath $ForeignXmlPath -PathType Leaf) -or -not (Test-Path -LiteralPath $ZeroByteXmlPath -PathType Leaf)) {
+        throw 'uninstall-bundle.ps1 unexpectedly removed unrelated foreign/empty XML files'
+    }
     if (Test-Path -LiteralPath (Join-Path $QibaPrideRoot 'inlineQibaMskPride')) {
         throw 'uninstall-bundle.ps1 left inlineQibaMskPride behind'
     }
@@ -644,7 +1147,7 @@ source_url = "keep-literal-in-license"
         throw 'uninstall-bundle.ps1 left packageconfiguration/QIBA_MSK.xml behind'
     }
 
-    Write-Host 'All bundle-script containment, single-source pin, qiba-msk, and installer regression checks passed.'
+    Write-Host 'All bundle-script containment, single-source pin, qiba-msk, site-audit, and installer regression checks passed.'
 }
 finally {
     Pop-Location -ErrorAction SilentlyContinue

@@ -79,6 +79,10 @@ Philips PRIDE scanner hosts are offline Windows systems with a fixed folder cont
      ```powershell
      .\scripts\uninstall-bundle.ps1 -App probe -PrideRoot E:\Research\PRIDE
      ```
+   - **Full-site health audit** (non-destructive; acquires/holds shared `.pride-lifecycle.lock`, verifies `PACKAGE-MANIFEST.txt` SHA-256 integrity across every installed app before executing `pride-runner.exe`, checks PRIDE XML sync, runs `self-check`, flags orphan Neurodesk XMLs/staging dirs while ignoring unrelated non-Neurodesk PRIDE XMLs in `foreign_xmls`, and summarizes active/reclaimable workspace counts; `-JsonOut` must be a new file outside `-PrideRoot` and `-InputRoot`):
+     ```powershell
+     .\scripts\audit-site.ps1 -PrideRoot E:\Research\PRIDE -JsonOut C:\temp\site-audit.json
+     ```
    - **Or manually:** copy `<install_dir>\` into `E:\Research\PRIDE\<install_dir>\` (when upgrading, delete and replace the entire `<install_dir>\` folder rather than merging files) and copy `packageconfiguration\<App>.xml` into `E:\Research\PRIDE\packageconfiguration\`.
 5. **Run the offline preflight self-check** on the scanner host before running any patient exam:
    ```powershell

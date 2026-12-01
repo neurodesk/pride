@@ -38,8 +38,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   > **Licensing note:** The `neurodesk-pride` framework and `pride-runner.exe` are Apache-2.0. Each offline bundle ZIP is self-contained and ships all upstream license/notice files (`neurodesk-pride.LICENSE`, `NOTICE`, `THIRD_PARTY_NOTICES.txt`, and app-specific notices). Note that `qsmxt` (`qsmxt.LICENSE`) and `qiba-msk` (`models/DOSMA.LICENSE`) bundle `GPL-3.0-only` upstream components.
 
 - **Packaging, Commissioning & CI Automation**
-  - Rollback-safe Windows bundle scripts (`scripts/build-bundle.ps1`, `verify-bundle.ps1`, `install-bundle.ps1`, `uninstall-bundle.ps1`, `export-vc-runtime.ps1`) plus upstream version sync checker (`scripts/sync_webapps.py`).
-  - Release workflow (`.github/workflows/release.yml`) with pre-baked `pride-servercore:vc2019` Docker image caching, optional dry-run `apps` filter (refused on tag publishes), and full Windows Server Core container E2E across `none` and `vc2019` including `qiba-msk` Classic MR `for-identity` and multi-frame Enhanced MR `registration=rigid`.
+  - Rollback-safe Windows bundle scripts (`scripts/build-bundle.ps1`, `verify-bundle.ps1`, `install-bundle.ps1`, `uninstall-bundle.ps1`, `audit-site.ps1`, `export-vc-runtime.ps1`) plus upstream version sync checker (`scripts/sync_webapps.py`) and cross-file repository invariant tests (`tests/test_repo_invariants.py`).
+  - Release workflow (`.github/workflows/release.yml`) with pre-baked `pride-servercore:vc2019` Docker image caching, optional dry-run `apps` filter (forwarded automatically by `.github/workflows/sync-webapps.yml` and refused on tag publishes), and full Windows Server Core container E2E across `none` and `vc2019` including `qiba-msk` Classic MR `for-identity` and multi-frame Enhanced MR `registration=rigid`.
   - Site commissioning checklist (`docs/site-commissioning-checklist.md`).
 
 ### Audited & Deferred Upstream `neurodesk/webapps` Candidates

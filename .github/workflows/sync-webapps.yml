@@ -256,6 +256,12 @@ jobs:
           print(f"Verified type-exact pin-only TOML diff for {len(files)} manifest(s)")
           PY
 
+          UPDATED_APPS="$(git diff --cached --name-only | sed -n 's|^apps/\([a-z0-9-]\+\)/app\.toml$|\1|p' | sort -u | paste -sd, -)"
+          if [ -z "${UPDATED_APPS}" ]; then
+            echo "Failed to determine updated app IDs from staged manifests" >&2
+            exit 1
+          fi
+
           git commit -m "chore(apps): sync pinned neurodesk/webapps release hashes"
           git push --force origin HEAD:refs/heads/chore/sync-webapps
 
@@ -279,7 +285,9 @@ jobs:
           gh workflow run ci.yml --repo "$GITHUB_REPOSITORY" --ref chore/sync-webapps
 
           if [ "${DISPATCH_RELEASE}" = "true" ]; then
-            gh workflow run release.yml --repo "$GITHUB_REPOSITORY" --ref chore/sync-webapps -f upload_artifacts=false
+            gh workflow run release.yml --repo "$GITHUB_REPOSITORY" --ref chore/sync-webapps \
+              -f upload_artifacts=false \
+              -f "apps=${UPDATED_APPS}"
             gh pr comment "${PR_NUM}" --repo "$GITHUB_REPOSITORY" \
-              --body "Dispatched \`CI\` and \`Release Bundles\` Windows Server Core dry-run verification against \`chore/sync-webapps\` (see Actions tab)."
+              --body "Dispatched \`CI\` and targeted \`Release Bundles\` Windows Server Core dry-run verification (\`apps=${UPDATED_APPS}\`) against \`chore/sync-webapps\` (see Actions tab)."
           fi
