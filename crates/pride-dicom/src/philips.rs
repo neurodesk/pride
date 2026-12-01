@@ -1102,11 +1102,20 @@ fn decode_private_display_value(
             }
         }
         PrivateDisplayKind::IntegerString => {
-            let text = decode_private_ascii(element)?;
-            if text.is_empty() || text.chars().any(char::is_control) {
+            let raw = if matches!(element.vr(), VR::UN | VR::OB | VR::OW) {
+                let bytes = element.to_bytes().ok()?;
+                std::str::from_utf8(&bytes).ok()?.to_string()
+            } else if let Ok(text) = element.to_str() {
+                text.into_owned()
+            } else {
+                let bytes = element.to_bytes().ok()?;
+                std::str::from_utf8(&bytes).ok()?.to_string()
+            };
+            let trimmed = raw.trim_matches(['\0', ' ']);
+            if trimmed.is_empty() || trimmed.chars().any(char::is_control) {
                 return None;
             }
-            text.parse::<i64>().ok().map(|value| value.to_string())
+            trimmed.parse::<i64>().ok().map(|value| value.to_string())
         }
     }
 }
@@ -2040,6 +2049,21 @@ mod tests {
             ),
             VR::UN,
             PrimitiveValue::from(vec![0x36, 0x00]),
+        ));
+        // Leading control char (e.g. tab) in UN bytes for IS must also be omitted.
+        diag.put_element(DataElement::new(
+            Tag(PHILIPS_PART_SLICE_GROUP, 0x0010),
+            VR::LO,
+            PHILIPS_MR_PART,
+        ));
+        diag.put_element(DataElement::new(
+            private_tag(
+                PHILIPS_PART_SLICE_GROUP,
+                0x10,
+                PHILIPS_PART_RECONSTRUCTION_NUMBER,
+            ),
+            VR::UN,
+            PrimitiveValue::from(b"\t12".to_vec()),
         ));
         let entries = inspect_philips_identity_tags(&diag);
         assert_eq!(entries, vec!["Philips Imaging DD 001(2001,107B)=12"]);

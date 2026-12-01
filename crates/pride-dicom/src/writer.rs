@@ -300,7 +300,7 @@ fn parse_validated_timezone_offset(
             ),
         });
     }
-    if element.value().multiplicity() > 1 {
+    if element.vr() != VR::UN && element.value().multiplicity() > 1 {
         return Err(DicomError::InvalidAttribute {
             path: path.to_path_buf(),
             attribute: "TimezoneOffsetFromUTC",
@@ -12593,6 +12593,69 @@ mod tests {
                 Some("+1000")
             );
         }
+        // 8. Explicit-VR file roundtrip with TimezoneOffsetFromUTC encoded as VR::UN:
+        //    valid padded b"+1000 " must be accepted and normalized to VR::SH "+1000", while
+        //    multi-valued UN b"+1000\\+1000" must be rejected before creating output_dir.
+        let un_dir = temp.path().join("un_tz");
+        fs::create_dir_all(&un_dir).unwrap();
+        let make_un_tz_slice = |name: &str, z: f64, inst: usize, raw_tz: &[u8]| -> PathBuf {
+            let p = write_source_slice(&un_dir, name, z, inst, "082001.000000", None);
+            let mut obj = open_file(&p).unwrap().into_inner();
+            let sop = read_trimmed_str(&obj, tags::SOP_INSTANCE_UID).unwrap();
+            obj.put_element(DataElement::new(
+                tags::TIMEZONE_OFFSET_FROM_UTC,
+                VR::UN,
+                PrimitiveValue::from(raw_tz.to_vec()),
+            ));
+            obj.with_meta(
+                FileMetaTableBuilder::new()
+                    .transfer_syntax(uids::EXPLICIT_VR_LITTLE_ENDIAN)
+                    .media_storage_sop_class_uid(CLASSIC_MR_IMAGE_STORAGE)
+                    .media_storage_sop_instance_uid(&sop),
+            )
+            .unwrap()
+            .write_to_file(&p)
+            .unwrap();
+            p
+        };
+        let un_s1 = make_un_tz_slice("un1.dcm", 2.0, 1, b"+1000 ");
+        let un_s2 = make_un_tz_slice("un2.dcm", 4.0, 2, b"+1000 ");
+        let rep_un = write_derived_classic_series_with_report_opts_and_timestamp(
+            &vol,
+            &[un_s1, un_s2],
+            &temp.path().join("un_tz_ok_out"),
+            1,
+            &quant_mode,
+            false,
+            &ts1,
+        )
+        .unwrap();
+        assert_eq!(rep_un.files.len(), 2);
+        for p in &rep_un.files {
+            let obj = open_file(p).unwrap().into_inner();
+            let tz_elem = obj.element(tags::TIMEZONE_OFFSET_FROM_UTC).unwrap();
+            assert_eq!(tz_elem.vr(), VR::SH);
+            assert_eq!(
+                read_trimmed_str(&obj, tags::TIMEZONE_OFFSET_FROM_UTC).as_deref(),
+                Some("+1000")
+            );
+        }
+        let un_multi1 = make_un_tz_slice("un_m1.dcm", 2.0, 1, b"+1000\\+1000");
+        let un_multi2 = make_un_tz_slice("un_m2.dcm", 4.0, 2, b"+1000\\+1000");
+        let un_multi_out = temp.path().join("un_tz_multi_out");
+        let err = write_derived_classic_series(
+            &vol,
+            &[un_multi1, un_multi2],
+            &un_multi_out,
+            1,
+            &quant_mode,
+        )
+        .unwrap_err();
+        assert!(
+            err.to_string().contains("invalid TimezoneOffsetFromUTC"),
+            "unexpected multi-value UN error: {err}"
+        );
+        assert!(!un_multi_out.exists());
     }
 
     #[test]
