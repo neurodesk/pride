@@ -71,6 +71,10 @@ pub enum DicomError {
     #[error("quantitative scaling error: {reason}")]
     Scaling { reason: String },
 
+    /// Derived DICOM creation timestamp (`DA`/`TM`) validation error.
+    #[error("invalid derived DICOM timestamp: {reason}")]
+    InvalidTimestamp { reason: String },
+
     /// Refusing to write into a non-empty output directory or overwrite existing files.
     #[error("refusing to write into non-empty output directory '{path}'")]
     OutputNotEmpty { path: PathBuf },

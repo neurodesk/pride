@@ -6,6 +6,7 @@ license.workspace = true
 description = "Unified Philips PRIDE DICOM catalog, Enhanced/Classic reader, Philips FP scaling, LPS resampler, and derived series writer"
 
 [dependencies]
+chrono = { version = "0.4", default-features = false, features = ["clock"] }
 dicom = { workspace = true }
 flate2 = "1.1"
 ndarray = { workspace = true }

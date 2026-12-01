@@ -43,8 +43,14 @@ pub const PHILIPS_IMAGING_DIFFUSION_B_FACTOR: u8 = 0x03;
 pub const PHILIPS_IMAGING_SLICE_NUMBER: u8 = 0x0a;
 /// Offset for `Slice Orientation` in `Philips Imaging DD 001`.
 pub const PHILIPS_IMAGING_SLICE_ORIENTATION: u8 = 0x0b;
+/// Offset for `Number of Echoes` (`2001,xx14`, `SL`) in `Philips Imaging DD 001`.
+pub const PHILIPS_IMAGING_NUMBER_OF_ECHOES: u8 = 0x14;
 /// Offset for `Number of Slices MR` in `Philips Imaging DD 001`.
 pub const PHILIPS_IMAGING_NUMBER_OF_SLICES: u8 = 0x18;
+/// Offset for `Reconstruction Number MR` (`2001,xx1D`, `IS`) in `Philips Imaging DD 001`.
+pub const PHILIPS_IMAGING_RECONSTRUCTION_NUMBER: u8 = 0x1d;
+/// Offset for `Acquisition Number MR` (`2001,xx7B`, `IS`) in `Philips Imaging DD 001`.
+pub const PHILIPS_IMAGING_ACQUISITION_NUMBER: u8 = 0x7b;
 
 /// Offset for `MR Scale Intercept` (`2005,xx0D`) in `Philips MR Imaging DD 001`.
 pub const PHILIPS_MR_SCALE_INTERCEPT: u8 = 0x0d;
@@ -67,6 +73,8 @@ pub const PHILIPS_MR_DD005_RESCALE_INTERCEPT: u8 = 0x09;
 pub const PHILIPS_MR_DD005_RESCALE_SLOPE: u8 = 0x0a;
 pub const PHILIPS_MR_DD005_IMAGE_ATTRS_SEQ: u8 = 0x0f;
 
+/// Offset for legacy `Reconstruction Number` (`0021,xx00`, `IS`) in `Philips MR/PART`.
+pub const PHILIPS_PART_RECONSTRUCTION_NUMBER: u8 = 0x00;
 /// Offset for `Slice Number` (`0021,xx20`) in `Philips MR/PART`.
 pub const PHILIPS_PART_SLICE_NUMBER: u8 = 0x20;
 
@@ -1035,20 +1043,145 @@ pub fn decode_private_ds(element: &InMemElement) -> Option<f64> {
     decode_private_f64(element)
 }
 
+/// Locate the allocated block (`0x10..=0xFF`) and actual stored creator string for a private
+/// creator inside `object`, optionally matching ASCII case-insensitively.
+pub fn find_private_creator_block_matching(
+    object: &InMemDicomObject,
+    group: u16,
+    creator: &str,
+    ignore_case: bool,
+) -> Option<(u8, String)> {
+    for block in 0x0010_u16..=0x00ff_u16 {
+        let Ok(element) = object.element(Tag(group, block)) else {
+            continue;
+        };
+        let Some(found) = decode_private_ascii(element) else {
+            continue;
+        };
+        let matches_creator = if ignore_case {
+            found.eq_ignore_ascii_case(creator)
+        } else {
+            found == creator
+        };
+        if matches_creator {
+            return u8::try_from(block).ok().map(|slot| (slot, found));
+        }
+    }
+    None
+}
+
 /// Locate the allocated block (`0x10..=0xFF`) for a Philips private creator inside `object`.
 pub fn find_private_creator_block(
     object: &InMemDicomObject,
     group: u16,
     creator: &str,
 ) -> Option<u8> {
-    for block in 0x0010_u16..=0x00ff_u16 {
-        if let Ok(element) = object.element(Tag(group, block)) {
-            if decode_private_ascii(element).as_deref() == Some(creator) {
-                return u8::try_from(block).ok();
+    find_private_creator_block_matching(object, group, creator, false).map(|(block, _)| block)
+}
+
+#[derive(Debug, Clone, Copy)]
+enum PrivateDisplayKind {
+    IntegerString,
+    SignedLong32,
+}
+
+fn decode_private_display_value(
+    element: &InMemElement,
+    kind: PrivateDisplayKind,
+) -> Option<String> {
+    match kind {
+        PrivateDisplayKind::SignedLong32 => {
+            if matches!(element.vr(), VR::SL | VR::SS | VR::UL | VR::US) {
+                element.to_int::<i64>().ok().map(|value| value.to_string())
+            } else if element.vr() == VR::UN {
+                let bytes = element.to_bytes().ok()?;
+                let raw = <[u8; 4]>::try_from(bytes.as_ref()).ok()?;
+                Some(i32::from_le_bytes(raw).to_string())
+            } else {
+                None
             }
         }
+        PrivateDisplayKind::IntegerString => {
+            let raw = if matches!(element.vr(), VR::UN | VR::OB | VR::OW) {
+                let bytes = element.to_bytes().ok()?;
+                std::str::from_utf8(&bytes).ok()?.to_string()
+            } else if let Ok(text) = element.to_str() {
+                text.into_owned()
+            } else {
+                let bytes = element.to_bytes().ok()?;
+                std::str::from_utf8(&bytes).ok()?.to_string()
+            };
+            let trimmed = raw.trim_matches(['\0', ' ']);
+            if trimmed.is_empty() || trimmed.chars().any(char::is_control) {
+                return None;
+            }
+            trimmed.parse::<i64>().ok().map(|value| value.to_string())
+        }
     }
-    None
+}
+
+#[derive(Debug, Clone, Copy)]
+struct InspectedPrivateGroup {
+    group: u16,
+    creator: &'static str,
+    offsets: &'static [(u8, PrivateDisplayKind)],
+}
+
+const INSPECTED_PRIVATE_GROUPS: &[InspectedPrivateGroup] = &[
+    InspectedPrivateGroup {
+        group: PHILIPS_IMAGING_GROUP,
+        creator: PHILIPS_IMAGING_DD_001,
+        offsets: &[
+            (
+                PHILIPS_IMAGING_RECONSTRUCTION_NUMBER,
+                PrivateDisplayKind::IntegerString,
+            ),
+            (
+                PHILIPS_IMAGING_ACQUISITION_NUMBER,
+                PrivateDisplayKind::IntegerString,
+            ),
+            (
+                PHILIPS_IMAGING_NUMBER_OF_ECHOES,
+                PrivateDisplayKind::SignedLong32,
+            ),
+        ],
+    },
+    InspectedPrivateGroup {
+        group: PHILIPS_PART_SLICE_GROUP,
+        creator: PHILIPS_MR_PART,
+        offsets: &[(
+            PHILIPS_PART_RECONSTRUCTION_NUMBER,
+            PrivateDisplayKind::IntegerString,
+        )],
+    },
+];
+
+/// Inspect Philips series-numbering private tags in `object`, decoding each tag according to its
+/// documented VR (`SL` vs `IS`) so Implicit VR `UN` binary integers are never misread as ASCII and
+/// malformed/control-character payloads are omitted.
+///
+/// Returns creator-qualified `Creator(GGGG,EEEE)=value` entries preserving the actual stored
+/// creator string (matched ASCII case-insensitively so legacy `"PHILIPS MR/PART"` is reported).
+pub fn inspect_philips_identity_tags(object: &InMemDicomObject) -> Vec<String> {
+    INSPECTED_PRIVATE_GROUPS
+        .iter()
+        .flat_map(|spec| {
+            find_private_creator_block_matching(object, spec.group, spec.creator, true)
+                .into_iter()
+                .filter(|(_, actual_creator)| !actual_creator.chars().any(char::is_control))
+                .flat_map(move |(block, actual_creator)| {
+                    spec.offsets.iter().filter_map(move |&(offset, kind)| {
+                        let tag = private_tag(spec.group, block, offset);
+                        let element = object.element(tag).ok()?;
+                        let value = decode_private_display_value(element, kind)?;
+                        Some(format!(
+                            "{actual_creator}({:04X},{:04X})={value}",
+                            tag.0, tag.1
+                        ))
+                    })
+                })
+        })
+        .collect()
 }
 
 /// Return the first item inside Philips `MR Image Attributes Sequence (2005,xx0F)` if present.
@@ -1851,5 +1984,91 @@ mod tests {
         let loaded = open_dicom_file(&rle_path).unwrap();
         let scaling = PhilipsIntensityScaling::from_object(&loaded).unwrap();
         assert_eq!(scaling.scale_slope, Some(0.25));
+    }
+
+    #[test]
+    fn private_creator_lookup_accepts_non_lo_vr_for_scaling_and_sanitizes_identity_tags() {
+        // Non-conforming anonymizers sometimes store private creators with VR::SH instead of LO;
+        // find_private_creator_block and PhilipsIntensityScaling must still resolve them.
+        let mut obj = InMemDicomObject::new_empty();
+        obj.put_element(DataElement::new(
+            Tag(PHILIPS_MR_GROUP, 0x0010),
+            VR::SH,
+            PHILIPS_MR_IMAGING_DD_001,
+        ));
+        obj.put_element(DataElement::new(
+            private_tag(PHILIPS_MR_GROUP, 0x10, PHILIPS_MR_SCALE_SLOPE),
+            VR::FL,
+            PrimitiveValue::from(0.5_f32),
+        ));
+        obj.put_element(DataElement::new(
+            private_tag(PHILIPS_MR_GROUP, 0x10, PHILIPS_MR_SCALE_INTERCEPT),
+            VR::FL,
+            PrimitiveValue::from(1.0_f32),
+        ));
+        assert_eq!(
+            find_private_creator_block(&obj, PHILIPS_MR_GROUP, PHILIPS_MR_IMAGING_DD_001),
+            Some(0x10)
+        );
+        let scaling = PhilipsIntensityScaling::from_object(&obj).unwrap();
+        assert_eq!(scaling.scale_slope, Some(0.5));
+        assert_eq!(scaling.scale_intercept, Some(1.0));
+
+        // Malformed IS with embedded newline, non-4-byte UN for SL, and textual VR for SL
+        // must be omitted rather than corrupting the one-line diagnostic summary.
+        let mut diag = InMemDicomObject::new_empty();
+        diag.put_element(DataElement::new(
+            Tag(PHILIPS_IMAGING_GROUP, 0x0010),
+            VR::LO,
+            PHILIPS_IMAGING_DD_001,
+        ));
+        diag.put_element(DataElement::new(
+            private_tag(
+                PHILIPS_IMAGING_GROUP,
+                0x10,
+                PHILIPS_IMAGING_RECONSTRUCTION_NUMBER,
+            ),
+            VR::UN,
+            PrimitiveValue::from(b"6\ninjected=1".to_vec()),
+        ));
+        diag.put_element(DataElement::new(
+            private_tag(
+                PHILIPS_IMAGING_GROUP,
+                0x10,
+                PHILIPS_IMAGING_ACQUISITION_NUMBER,
+            ),
+            VR::IS,
+            "12",
+        ));
+        // 2-byte UN for SL (must be exact 4-byte LE i32) -> omitted.
+        diag.put_element(DataElement::new(
+            private_tag(
+                PHILIPS_IMAGING_GROUP,
+                0x10,
+                PHILIPS_IMAGING_NUMBER_OF_ECHOES,
+            ),
+            VR::UN,
+            PrimitiveValue::from(vec![0x36, 0x00]),
+        ));
+        // Leading control char (e.g. tab) in UN bytes for IS must also be omitted.
+        diag.put_element(DataElement::new(
+            Tag(PHILIPS_PART_SLICE_GROUP, 0x0010),
+            VR::LO,
+            PHILIPS_MR_PART,
+        ));
+        diag.put_element(DataElement::new(
+            private_tag(
+                PHILIPS_PART_SLICE_GROUP,
+                0x10,
+                PHILIPS_PART_RECONSTRUCTION_NUMBER,
+            ),
+            VR::UN,
+            PrimitiveValue::from(b"\t12".to_vec()),
+        ));
+        let entries = inspect_philips_identity_tags(&diag);
+        assert_eq!(entries, vec!["Philips Imaging DD 001(2001,107B)=12"]);
+        assert!(entries
+            .iter()
+            .all(|e| !e.contains('\n') && !e.contains('\r')));
     }
 }
