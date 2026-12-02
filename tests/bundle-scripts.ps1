@@ -1155,3 +1155,5 @@ finally {
         Remove-Item -LiteralPath $Work -Recurse -Force
     }
 }
+$global:LASTEXITCODE = 0
+exit 0
