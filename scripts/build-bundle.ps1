@@ -55,12 +55,27 @@ public static class PrideBundleNativeRename
 function Move-PathNoReplace([string]$Source, [string]$Destination) {
     if ($RunningOnLinux) {
         [PrideBundleNativeRename]::MoveNoReplace($Source, $Destination)
+        return
     }
-    elseif (Test-Path -LiteralPath $Source -PathType Container) {
-        [IO.Directory]::Move($Source, $Destination)
-    }
-    else {
-        [IO.File]::Move($Source, $Destination)
+    $IsDir = Test-Path -LiteralPath $Source -PathType Container
+    for ($Attempt = 1; $Attempt -le 6; $Attempt++) {
+        try {
+            if ($IsDir) {
+                [IO.Directory]::Move($Source, $Destination)
+            }
+            else {
+                [IO.File]::Move($Source, $Destination)
+            }
+            return
+        }
+        catch {
+            # Retry only on transient Windows sharing/AV scan locks when destination does not exist.
+            if ($Attempt -eq 6 -or (Test-Path -LiteralPath $Destination)) {
+                throw
+            }
+            Write-Warning "Transient move failure '$Source' -> '$Destination' (attempt $Attempt/6): $($_.Exception.Message)"
+            Start-Sleep -Seconds ($Attempt * 2)
+        }
     }
 }
 

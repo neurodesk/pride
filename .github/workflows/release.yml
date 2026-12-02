@@ -217,6 +217,12 @@ jobs:
           }
           Write-DiskFree 'pre-bundle-build'
           New-Item -ItemType Directory -Force dist\release | Out-Null
+          New-Item -ItemType Directory -Force C:\e2e | Out-Null
+          try {
+              # Avoid transient Windows Defender real-time scan locks while staging/renaming/removing
+              # thousands of node_modules files across 15 offline bundles on hosted windows-2022 runners.
+              Add-MpPreference -ExclusionPath (Resolve-Path -LiteralPath dist).Path, 'C:\e2e' -ErrorAction SilentlyContinue
+          } catch { }
           $DownloadCache = 'dist\download-cache'
 
           # 1. Phase 0 Probe
