@@ -302,7 +302,7 @@ if ($App -in @('synthseg', 'synthsr', 'flames', 'n4', 'brainchop', 'totalsegment
         'degibbs'          = 'C:\e2e\phantoms\brain-160mm'
         'brain-extraction' = 'C:\e2e\phantoms\brain-160mm'
         'tumour-report'    = 'C:\e2e\phantoms\brain-160mm'
-        'bison'            = 'C:\e2e\phantoms\brain-160mm'
+        'bison'            = 'C:\e2e\phantoms\bison-112mm'
         'dwidenoise'       = 'C:\e2e\phantoms\dwi-8vol'
         'flames'           = 'C:\e2e\phantoms\flair-160mm'
         'synthsr'          = 'C:\e2e\phantoms\t1w-32mm'
@@ -362,6 +362,11 @@ if ($App -in @('synthseg', 'synthsr', 'flames', 'n4', 'brainchop', 'totalsegment
         if (Test-Path -LiteralPath $SummaryOnFail -PathType Leaf) {
             Write-Host '--- Failure job-summary.json ---'
             Get-Content -LiteralPath $SummaryOnFail
+        }
+        $AppLogOnFail = Join-Path $ReplayWork "$App.log"
+        if (Test-Path -LiteralPath $AppLogOnFail -PathType Leaf) {
+            Write-Host "--- Failure $App.log (tail) ---"
+            Get-Content -LiteralPath $AppLogOnFail -Tail 80
         }
         throw "pride-runner.exe replay failed for $App ($SystemRuntime) with exit code $ReplayExit after $([math]::Round($Sw.Elapsed.TotalSeconds, 1))s"
     }

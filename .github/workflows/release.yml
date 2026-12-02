@@ -329,12 +329,21 @@ jobs:
           New-Item -ItemType Directory -Force C:\e2e\tools | Out-Null
           Copy-Item -LiteralPath target\release\examples\make_phantom.exe -Destination C:\e2e\tools\make_phantom.exe -Force
 
-          # 160 mm asymmetric multi-compartment brain phantom (32x32x32 @ 5 mm) for synthseg, n4, brainchop, degibbs, brain-extraction, tumour-report, bison.
-          if (Test-AnySelected @('synthseg', 'n4', 'brainchop', 'degibbs', 'brain-extraction', 'tumour-report', 'bison')) {
+          # 160 mm asymmetric multi-compartment brain phantom (32x32x32 @ 5 mm) for synthseg, n4, brainchop, degibbs, brain-extraction, tumour-report.
+          if (Test-AnySelected @('synthseg', 'n4', 'brainchop', 'degibbs', 'brain-extraction', 'tumour-report')) {
               & C:\e2e\tools\make_phantom.exe `
                   --output-dir C:\e2e\phantoms\brain-160mm `
                   --series-description T1W_3D_PHANTOM `
                   --dims 32x32x32 --spacing 5.0x5.0x5.0 --origin -80.0,-80.0,-80.0
+              if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
+
+          # 112 mm brain-scale T1w phantom (64x64x64 @ 1.75 mm <= 2 mm) for BISON (MAX_T1_VOXEL_MM = 2).
+          if (Test-AnySelected @('bison')) {
+              & C:\e2e\tools\make_phantom.exe `
+                  --output-dir C:\e2e\phantoms\bison-112mm `
+                  --series-description T1W_3D_PHANTOM `
+                  --dims 64x64x64 --spacing 1.75x1.75x1.75 --origin -56.0,-56.0,-56.0
               if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           }
 
