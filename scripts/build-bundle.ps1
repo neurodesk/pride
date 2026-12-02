@@ -606,6 +606,27 @@ if ([string]::IsNullOrEmpty($OutParent)) { $OutParent = Resolve-PSProviderPath '
 Assert-NoReparsePointInPath $OutParent 'output parent directory'
 Assert-NoReparsePointInPath $OutDirFull 'output directory'
 [void][IO.Directory]::CreateDirectory($OutParent)
+function Remove-DirWithRetry([string]$Path) {
+    for ($Attempt = 1; $Attempt -le 6; $Attempt++) {
+        if (-not (Test-Path -LiteralPath $Path)) { return }
+        try {
+            Remove-Item -LiteralPath $Path -Recurse -Force -ErrorAction Stop
+            return
+        }
+        catch {
+            if ($Attempt -eq 6) {
+                if (-not $RunningOnLinux) {
+                    & cmd /c rd /s /q "$Path"
+                    if (-not (Test-Path -LiteralPath $Path)) { return }
+                }
+                throw
+            }
+            Write-Warning "Transient directory removal failure for '$Path' (attempt $Attempt/6): $($_.Exception.Message)"
+            Start-Sleep -Seconds ($Attempt * 2)
+        }
+    }
+}
+
 $StageDir = Join-Path $OutParent ('.stage-' + [Guid]::NewGuid().ToString('N'))
 $BackupDir = Join-Path $OutParent ('.backup-' + [Guid]::NewGuid().ToString('N'))
 $ExtractTmp = Join-Path $OutParent ('.extract-' + [Guid]::NewGuid().ToString('N'))
@@ -926,15 +947,15 @@ try {
     }
 
     if ($BackedUp -and (Test-Path -LiteralPath $BackupDir)) {
-        Remove-Item -LiteralPath $BackupDir -Recurse -Force
+        Remove-DirWithRetry $BackupDir
     }
 }
 finally {
     if (Test-Path -LiteralPath $StageDir) {
-        Remove-Item -LiteralPath $StageDir -Recurse -Force
+        Remove-DirWithRetry $StageDir
     }
     if (Test-Path -LiteralPath $ExtractTmp) {
-        Remove-Item -LiteralPath $ExtractTmp -Recurse -Force
+        Remove-DirWithRetry $ExtractTmp
     }
 }
 
