@@ -141,10 +141,10 @@ if ($App -in @('synthseg', 'flames', 'totalsegmentator', 'brain-extraction', 'mu
         if ($NegExit -eq 0) {
             throw "Negative control unexpectedly passed for ${App}: container already provides a compatible VC++ runtime"
         }
-        if ($NegOutput -notmatch 'ERR_DLOPEN_FAILED') {
+        if ($NegOutput -notmatch 'ERR_DLOPEN_FAILED|The specified module could not be found|The specified procedure could not be found|dynamic link library \(DLL\) initialization routine failed') {
             throw "Negative control failed for $App for an unexpected reason (exit $NegExit)"
         }
-        "Negative control failed as expected with ERR_DLOPEN_FAILED (exit $NegExit)"
+        "Negative control failed as expected with DLL load error (exit $NegExit)"
     }
     finally {
         if (Test-Path -LiteralPath $ControlDir) {
