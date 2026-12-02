@@ -197,6 +197,24 @@ jobs:
                   Write-Host "[$Stage] Drive $($_.Name): free=$([math]::Round($_.Free / 1GB, 2)) GiB"
               }
           }
+          function Remove-DirWithRetry([string]$Path) {
+              for ($Attempt = 1; $Attempt -le 6; $Attempt++) {
+                  if (-not (Test-Path -LiteralPath $Path)) { return }
+                  try {
+                      Remove-Item -LiteralPath $Path -Recurse -Force -ErrorAction Stop
+                      return
+                  }
+                  catch {
+                      if ($Attempt -eq 6) {
+                          & cmd /c rd /s /q "$Path"
+                          if (-not (Test-Path -LiteralPath $Path)) { return }
+                          throw
+                      }
+                      Write-Warning "Transient directory removal failure for '$Path' (attempt $Attempt/6): $($_.Exception.Message)"
+                      Start-Sleep -Seconds ($Attempt * 2)
+                  }
+              }
+          }
           Write-DiskFree 'pre-bundle-build'
           New-Item -ItemType Directory -Force dist\release | Out-Null
           $DownloadCache = 'dist\download-cache'
@@ -206,12 +224,12 @@ jobs:
               $ProbeZip = "dist\release\neurodesk-pride-probe-$Tag-windows-x64.zip"
               ./scripts/build-bundle.ps1 -App probe -OutDir dist\probe -DownloadCacheDir $DownloadCache -Zip $ProbeZip -Force
               ./scripts/verify-bundle.ps1 -Bundle dist\probe -ExpectedManifest apps\probe\app.toml
-              Remove-Item -LiteralPath dist\probe -Recurse -Force
+              Remove-DirWithRetry dist\probe
               Expand-Archive -LiteralPath $ProbeZip -DestinationPath dist\check-probe -Force
               ./scripts/verify-bundle.ps1 -Bundle dist\check-probe -ExpectedManifest apps\probe\app.toml
               & dist\check-probe\inlineNeurodeskProbe\pride-runner.exe self-check --manifest dist\check-probe\inlineNeurodeskProbe\app.toml
               if ($LASTEXITCODE -ne 0) { throw 'Extracted probe self-check failed' }
-              Remove-Item -LiteralPath dist\check-probe -Recurse -Force
+              Remove-DirWithRetry dist\check-probe
           }
 
           # 2. QSMxT (Tier 1 native CLI + pinned app-local VC++ 14.44.35211.0 DLLs)
@@ -223,7 +241,7 @@ jobs:
                   -VcRuntimeChecksums packaging\vc-runtime\vc-runtime-14.44.35211.0.sha256 `
                   -Zip $QsmZip -Force
               ./scripts/verify-bundle.ps1 -Bundle dist\qsmxt -ExpectedManifest apps\qsmxt\app.toml
-              Remove-Item -LiteralPath dist\qsmxt -Recurse -Force
+              Remove-DirWithRetry dist\qsmxt
               Expand-Archive -LiteralPath $QsmZip -DestinationPath C:\e2e\qsmxt-bundle -Force
               ./scripts/verify-bundle.ps1 -Bundle C:\e2e\qsmxt-bundle -ExpectedManifest apps\qsmxt\app.toml
               & C:\e2e\qsmxt-bundle\inlineQSMxTPride\pride-runner.exe self-check --manifest C:\e2e\qsmxt-bundle\inlineQSMxTPride\app.toml
@@ -243,7 +261,7 @@ jobs:
                   -VcRuntimeChecksums packaging\vc-runtime\vc-runtime-14.44.35211.0.sha256 `
                   -SkipRamCheck -Zip $AppZip -Force
               ./scripts/verify-bundle.ps1 -Bundle "dist\$WebappApp" -ExpectedManifest "apps\$WebappApp\app.toml"
-              Remove-Item -LiteralPath "dist\$WebappApp" -Recurse -Force
+              Remove-DirWithRetry "dist\$WebappApp"
               Expand-Archive -LiteralPath $AppZip -DestinationPath "C:\e2e\$WebappApp-bundle" -Force
               ./scripts/verify-bundle.ps1 -Bundle "C:\e2e\$WebappApp-bundle" -ExpectedManifest "apps\$WebappApp\app.toml"
           }
@@ -253,7 +271,7 @@ jobs:
               ./scripts/build-bundle.ps1 -App $WasmApp -OutDir "dist\$WasmApp" `
                   -DownloadCacheDir $DownloadCache -SkipRamCheck -Zip $WasmZip -Force
               ./scripts/verify-bundle.ps1 -Bundle "dist\$WasmApp" -ExpectedManifest "apps\$WasmApp\app.toml"
-              Remove-Item -LiteralPath "dist\$WasmApp" -Recurse -Force
+              Remove-DirWithRetry "dist\$WasmApp"
               Expand-Archive -LiteralPath $WasmZip -DestinationPath "C:\e2e\$WasmApp-bundle" -Force
               ./scripts/verify-bundle.ps1 -Bundle "C:\e2e\$WasmApp-bundle" -ExpectedManifest "apps\$WasmApp\app.toml"
           }
@@ -264,13 +282,11 @@ jobs:
               ./scripts/build-bundle.ps1 -App qiba-msk -OutDir dist\qiba-msk `
                   -DownloadCacheDir $DownloadCache -SkipRamCheck -Zip $QibaZip -Force
               ./scripts/verify-bundle.ps1 -Bundle dist\qiba-msk -ExpectedManifest apps\qiba-msk\app.toml
-              Remove-Item -LiteralPath dist\qiba-msk -Recurse -Force
+              Remove-DirWithRetry dist\qiba-msk
               Expand-Archive -LiteralPath $QibaZip -DestinationPath C:\e2e\qiba-msk-bundle -Force
               ./scripts/verify-bundle.ps1 -Bundle C:\e2e\qiba-msk-bundle -ExpectedManifest apps\qiba-msk\app.toml
           }
-          if (Test-Path -LiteralPath $DownloadCache) {
-              Remove-Item -LiteralPath $DownloadCache -Recurse -Force
-          }
+          Remove-DirWithRetry $DownloadCache
           Write-DiskFree 'post-bundle-build'
 
           # Emit SHA-256 sidecar checksum files for every release ZIP and record built commit metadata.
@@ -469,8 +485,21 @@ jobs:
                   }
               }
               $ExtractedDir = "C:\e2e\$TargetApp-bundle"
-              if (Test-Path -LiteralPath $ExtractedDir) {
-                  Remove-Item -LiteralPath $ExtractedDir -Recurse -Force
+              for ($Attempt = 1; $Attempt -le 6; $Attempt++) {
+                  if (-not (Test-Path -LiteralPath $ExtractedDir)) { break }
+                  try {
+                      Remove-Item -LiteralPath $ExtractedDir -Recurse -Force -ErrorAction Stop
+                      break
+                  }
+                  catch {
+                      if ($Attempt -eq 6) {
+                          & cmd /c rd /s /q "$ExtractedDir"
+                          if (-not (Test-Path -LiteralPath $ExtractedDir)) { break }
+                          throw
+                      }
+                      Write-Warning "Transient directory removal failure for '$ExtractedDir' (attempt $Attempt/6): $($_.Exception.Message)"
+                      Start-Sleep -Seconds ($Attempt * 2)
+                  }
               }
           }
 
