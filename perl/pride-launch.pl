@@ -118,7 +118,8 @@ sub run_trampoline {
     }
     push @exec_args, ('--', @args);
     my $ts = utc_timestamp();
-    print "[$ts] Running: $runner @exec_args\n";
+    print "[$ts] Running: $runner @exec_args\n"
+        or die "Cannot write to PRIDE launch log: $!\n";
     my $status = system { $runner } $runner, @exec_args;
     die "Could not start $runner: $!\n" if $status == -1;
     die "$runner terminated by signal " . ($status & 127) . "\n" if $status & 127;
@@ -126,12 +127,35 @@ sub run_trampoline {
     return 0;
 }
 
-sub main {
-    my $log_path = resolve_log_path(@ARGV);
+sub redirect_std_handles_to_log {
+    my ($log_path) = @_;
+    my $devnull = File::Spec->devnull();
+    # Always rebind STDIN (and pre-bind STDOUT) to devnull before opening the log:
+    # if fd 0 was closed before Perl started, Perl can open this script itself on fd 0
+    # while fileno(STDIN) still reports 0, which would otherwise leak into pride-runner.
+    open STDIN,  '<', $devnull or die "Cannot reopen stdin: $!\n";
+    open STDOUT, '>', $devnull or die "Cannot reopen stdout: $!\n";
+    if (!defined fileno(STDERR) || fileno(STDERR) < 0) {
+        open STDERR, '>', $devnull or die "Cannot reopen stderr: $!\n";
+    }
+
     my $log = open_log_no_follow($log_path);
     open STDOUT, '>&', $log or die "Cannot redirect stdout: $!\n";
     open STDERR, '>&STDOUT' or die "Cannot redirect stderr: $!\n";
+    if (defined fileno($log) && fileno($log) != fileno(STDOUT) && fileno($log) != fileno(STDERR)) {
+        close $log or die "Cannot close temporary log handle: $!\n";
+    }
+    my $prev = select(STDOUT);
     $| = 1;
+    select(STDERR);
+    $| = 1;
+    select($prev);
+    return;
+}
+
+sub main {
+    my $log_path = resolve_log_path(@ARGV);
+    redirect_std_handles_to_log($log_path);
     run_trampoline($Bin, @ARGV);
     return;
 }
