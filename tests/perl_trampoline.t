@@ -1,6 +1,7 @@
 use strict;
 use warnings;
 use Cwd qw(realpath);
+use File::Copy qw(copy);
 use File::Spec;
 use File::Temp qw(tempdir);
 use FindBin qw($Bin);
@@ -104,15 +105,18 @@ SKIP: {
         'uses PRIDE_INPUT_ROOT/<guid>/pride-launch.log when PRIDE_INPUT_ROOT is set'
     );
     like(utc_timestamp(), qr/\A\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z\z/, 'utc_timestamp emits ISO-8601 UTC');
-    is(run_trampoline($bundle_dir, 'job_99', '1.2.3'), 0, 'trampoline forwards PRIDE_INPUT_ROOT');
-    open my $cf2, '<', $capture_path or die "Cannot read $capture_path: $!";
-    my @got2 = map { chomp; $_ } <$cf2>;
-    close $cf2;
-    is_deeply(
-        \@got2,
-        ['run', '--manifest', $manifest, '--input-root', $custom_root, '--', 'job_99', '1.2.3'],
-        'passes --input-root to pride-runner whenever PRIDE_INPUT_ROOT is set'
-    );
+    SKIP: {
+        skip 'Unix executable stub test skipped on MSWin32', 2 if $^O eq 'MSWin32';
+        is(run_trampoline($bundle_dir, 'job_99', '1.2.3'), 0, 'trampoline forwards PRIDE_INPUT_ROOT');
+        open my $cf2, '<', $capture_path or die "Cannot read $capture_path: $!";
+        my @got2 = map { chomp; $_ } <$cf2>;
+        close $cf2;
+        is_deeply(
+            \@got2,
+            ['run', '--manifest', $manifest, '--input-root', $custom_root, '--', 'job_99', '1.2.3'],
+            'passes --input-root to pride-runner whenever PRIDE_INPUT_ROOT is set'
+        );
+    }
 }
 
 # 7. Refuses symbolic links on PRIDE_LOG_DIR, linked ancestors, and launch log files.
@@ -148,6 +152,134 @@ SKIP: {
         eval { open_log_no_follow($link_log); };
         like($@, qr/Symbolic link refused|Cannot open PRIDE log/, 'open_log_no_follow refuses symlink target');
     }
+}
+
+# 8. Keeps STDOUT/STDERR on fds 1 and 2 when invoked with closed standard handles.
+{
+    my $fd_dir_guard = tempdir(CLEANUP => 1);
+    my $fd_dir = realpath($fd_dir_guard);
+
+    my $child_script = File::Spec->catfile($fd_dir, 'child.pl');
+    open my $ch, '>', $child_script or die "Cannot write $child_script: $!";
+    print {$ch} <<'END_CHILD';
+use strict;
+use warnings;
+print STDOUT "child-stdout-ok\n";
+print STDERR "child-stderr-ok\n";
+END_CHILD
+    close $ch or die "Cannot close $child_script: $!";
+
+    my $helper_script = File::Spec->catfile($fd_dir, 'closed_handles.pl');
+    open my $hh, '>', $helper_script or die "Cannot write $helper_script: $!";
+    print {$hh} <<'END_HELPER';
+use strict;
+use warnings;
+
+my ($trampoline, $log_path, $child_path, $mode) = @ARGV;
+require $trampoline;
+
+close STDIN if $mode eq 'all';
+close STDOUT;
+close STDERR;
+
+redirect_std_handles_to_log($log_path);
+
+my $in_fd  = fileno(STDIN);
+my $out_fd = fileno(STDOUT);
+my $err_fd = fileno(STDERR);
+print STDOUT "fds:in=$in_fd,out=$out_fd,err=$err_fd\n"
+    or die "stdout print failed: $!\n";
+print STDERR "parent-stderr-ok\n"
+    or die "stderr print failed: $!\n";
+
+my $rc = system { $^X } $^X, $child_path;
+die "child failed with status $rc\n" if $rc != 0;
+END_HELPER
+    close $hh or die "Cannot close $helper_script: $!";
+
+    for my $mode ('out-err', 'all') {
+        my $fd_log = File::Spec->catfile($fd_dir, "closed-$mode.log");
+        my $rc = system { $^X } $^X, $helper_script, $script, $fd_log, $child_script, $mode;
+        is($rc, 0, "closed-handle redirect helper ($mode) exits 0");
+
+        open my $lf, '<', $fd_log or die "Cannot read $fd_log: $!";
+        local $/;
+        my $content = <$lf>;
+        close $lf;
+
+        like($content, qr/^fds:in=0,out=1,err=2\r?$/m, "keeps STDIN/STDOUT/STDERR on fds 0/1/2 ($mode)");
+        like($content, qr/^parent-stderr-ok\r?$/m, "routes parent STDERR to launch log ($mode)");
+        like($content, qr/^child-stdout-ok\r?$/m, "routes child stdout to launch log ($mode)");
+        like($content, qr/^child-stderr-ok\r?$/m, "routes child stderr to launch log ($mode)");
+    }
+}
+
+# 9. Process-start closed fds (0/1/2 closed before exec) do not leak launcher script on stdin.
+SKIP: {
+    skip 'Unix process-start closed-fd test skipped on MSWin32', 5 if $^O eq 'MSWin32';
+    my $start_dir_guard = tempdir(CLEANUP => 1);
+    my $start_dir = realpath($start_dir_guard);
+    my $start_log_dir = File::Spec->catdir($start_dir, 'logs');
+    mkdir $start_log_dir or die "mkdir $start_log_dir failed: $!";
+
+    my $copied_script = File::Spec->catfile($start_dir, 'pride-launch.pl');
+    copy($script, $copied_script) or die "Cannot copy $script to $copied_script: $!";
+
+    my $start_manifest = File::Spec->catfile($start_dir, 'app.toml');
+    open my $smf, '>', $start_manifest or die "Cannot write $start_manifest: $!";
+    print {$smf} "id = \"probe\"\n";
+    close $smf or die "Cannot close $start_manifest: $!";
+
+    my $start_runner = File::Spec->catfile($start_dir, 'pride-runner');
+    open my $srf, '>', $start_runner or die "Cannot write $start_runner: $!";
+    print {$srf} "#!$^X\n";
+    print {$srf} <<'END_RUNNER';
+use strict;
+use warnings;
+use File::Spec;
+my $in_fd  = fileno(STDIN);
+my $out_fd = fileno(STDOUT);
+my $err_fd = fileno(STDERR);
+my ($in_dev, $in_ino) = stat(STDIN);
+my ($null_dev, $null_ino) = stat(File::Spec->devnull());
+my $stdin_is_devnull = (defined $in_dev && defined $null_dev && $in_dev == $null_dev && $in_ino == $null_ino) ? 1 : 0;
+print STDOUT "runner-fds=$in_fd,$out_fd,$err_fd\n";
+print STDOUT "runner-stdin-devnull=$stdin_is_devnull\n";
+print STDOUT "runner-stdout-ok\n";
+print STDERR "runner-stderr-ok\n";
+END_RUNNER
+    close $srf or die "Cannot close $start_runner: $!";
+    chmod 0755, $start_runner or die "chmod failed: $!";
+
+    my $spawner_script = File::Spec->catfile($start_dir, 'spawn_closed.pl');
+    open my $spf, '>', $spawner_script or die "Cannot write $spawner_script: $!";
+    print {$spf} <<'END_SPAWNER';
+use strict;
+use warnings;
+use POSIX ();
+
+my ($trampoline, @args) = @ARGV;
+POSIX::close(0);
+POSIX::close(1);
+POSIX::close(2);
+exec { $^X } $^X, $trampoline, @args or POSIX::_exit(127);
+END_SPAWNER
+    close $spf or die "Cannot close $spawner_script: $!";
+
+    local $ENV{PRIDE_LOG_DIR} = $start_log_dir;
+    my $rc = system { $^X } $^X, $spawner_script, $copied_script, 'job_closed', '1.2.3';
+    is($rc, 0, 'trampoline launched with pre-closed fds 0/1/2 exits 0');
+
+    my $start_log = File::Spec->catfile($start_log_dir, 'pride-launch-job_closed.log');
+    open my $slf, '<', $start_log or die "Cannot read $start_log: $!";
+    local $/;
+    my $start_content = <$slf>;
+    close $slf;
+
+    like($start_content, qr/^runner-fds=0,1,2$/m, 'runner inherits STDIN/STDOUT/STDERR on fds 0/1/2');
+    like($start_content, qr/^runner-stdin-devnull=1$/m, 'runner stdin is devnull, not launcher script');
+    like($start_content, qr/^runner-stdout-ok$/m, 'runner stdout reaches launch log after pre-closed startup');
+    like($start_content, qr/^runner-stderr-ok$/m, 'runner stderr reaches launch log after pre-closed startup');
 }
 
 done_testing();
