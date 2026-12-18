@@ -1447,7 +1447,13 @@ pub fn safe_extract_zip(archive_path: &Path, dest_dir: &Path) -> Result<()> {
             path: archive_path.to_path_buf(),
             reason: format!("reading ZIP entry {i}: {err}"),
         })?;
-        let raw_name = entry.name().to_string();
+        let raw_name = entry
+            .name()
+            .map_err(|err| PrideError::InvalidManifest {
+                path: archive_path.to_path_buf(),
+                reason: format!("invalid ZIP entry name at index {i}: {err}"),
+            })?
+            .into_owned();
         if raw_name.contains('\0') {
             return Err(PrideError::InvalidManifest {
                 path: archive_path.to_path_buf(),
