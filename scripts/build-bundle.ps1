@@ -773,39 +773,65 @@ try {
     }
 
     $VcTargetDirs = @()
-    $VcOverwriteDirs = New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::Ordinal)
+    $VcVerifyOnlyDirs = @()
     if ($VcRuntimeDirFull) {
         if (-not [string]::IsNullOrWhiteSpace($ResolvedPins.extra_vc_rel_dir)) {
             $ExtraVcDir = Join-Path $PackageDir $ResolvedPins.extra_vc_rel_dir
             if (-not (Test-Path -LiteralPath $ExtraVcDir -PathType Container)) {
                 throw "Expected app-local VC++ runtime target directory not found: $ExtraVcDir"
             }
-            # Place VC++ 14.40+ DLLs both next to the native runtime/executable AND next to dcm2niix.exe.
-            # Allow overwriting older upstream CRT DLLs only inside $ExtraVcDir (e.g. flames' bundled
-            # onnxruntime-node folder), while failing closed on unexpected collisions in $PackageDir.
-            [void]$VcOverwriteDirs.Add($ExtraVcDir)
-            $VcTargetDirs = @($ExtraVcDir, $PackageDir)
+            # Preserve upstream neurodesk/webapps portable archive trees byte-for-byte whenever the
+            # archive already ships manifest.json and app-local VC++ 14.40+ DLLs in $ExtraVcDir.
+            # Overwriting upstream DLLs would invalidate the archive's own manifest.json.
+            $UpstreamRoot = if ($ResolvedPins.is_webapp -and -not [string]::IsNullOrWhiteSpace($ResolvedPins.sub_dir)) {
+                Join-Path $PackageDir $ResolvedPins.sub_dir
+            } else { $null }
+            $HasUpstreamManifest = (-not [string]::IsNullOrWhiteSpace($UpstreamRoot)) `
+                -and (Test-Path -LiteralPath (Join-Path $UpstreamRoot 'manifest.json') -PathType Leaf)
+            $HasUpstreamVc = (Test-Path -LiteralPath (Join-Path $ExtraVcDir 'msvcp140.dll') -PathType Leaf) `
+                -and (Test-Path -LiteralPath (Join-Path $ExtraVcDir 'vcruntime140.dll') -PathType Leaf)
+            if ($HasUpstreamManifest -and $HasUpstreamVc) {
+                Write-Host "Preserving upstream webapps VC++ runtime intact in $ExtraVcDir (covered by upstream manifest.json)"
+                $VcVerifyOnlyDirs = @($ExtraVcDir)
+                $VcTargetDirs = @($PackageDir)
+            }
+            else {
+                # Upstream archive (e.g. flat Rust zip without bundled CRT) lacks app-local VC++ DLLs:
+                # stage VC++ 14.40+ DLLs next to both the native executable and wrapper-owned dcm2niix.exe.
+                $VcTargetDirs = @($ExtraVcDir, $PackageDir)
+            }
         }
         else {
             $VcTargetDirs = @($PackageDir)
         }
 
+        foreach ($VerifyDir in $VcVerifyOnlyDirs) {
+            foreach ($FileName in $ExpectedVcFiles) {
+                if ([String]::Equals($FileName, $VcNoticeName, [StringComparison]::OrdinalIgnoreCase)) { continue }
+                $ExistingPath = Join-Path $VerifyDir $FileName
+                if (-not (Test-Path -LiteralPath $ExistingPath -PathType Leaf)) { continue }
+                $ExistingItem = Get-Item -LiteralPath $ExistingPath -Force
+                if (($ExistingItem.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0) {
+                    throw "Upstream VC++ runtime file must not be a symbolic link or junction: $ExistingPath"
+                }
+                Assert-MicrosoftAuthenticode $ExistingPath
+            }
+            $UpstreamMsvcp = Join-Path $VerifyDir 'msvcp140.dll'
+            $Info = (Get-Item -LiteralPath $UpstreamMsvcp).VersionInfo
+            $VcVersion = [version]('{0}.{1}.{2}.{3}' -f $Info.FileMajorPart, $Info.FileMinorPart, $Info.FileBuildPart, $Info.FilePrivatePart)
+            if ($VcVersion -lt $MinimumVcRuntime) {
+                throw "Upstream Visual C++ runtime $VcVersion in $VerifyDir is older than required $MinimumVcRuntime"
+            }
+        }
+
         foreach ($TargetDir in $VcTargetDirs) {
-            $AllowOverwrite = $VcOverwriteDirs.Contains($TargetDir)
             foreach ($FileName in $ExpectedVcFiles) {
                 $SrcPath = Join-Path $VcRuntimeDirFull $FileName
                 $DstPath = Join-Path $TargetDir $FileName
                 if (Test-Path -LiteralPath $DstPath) {
-                    if (-not $AllowOverwrite) {
-                        throw "Unexpected pre-existing VC++ file collision at $DstPath"
-                    }
-                    $PrevHash = (Get-FileHash -LiteralPath $DstPath -Algorithm SHA256).Hash.ToUpperInvariant()
-                    Write-Host "Replacing older upstream VC++ file $DstPath (previous SHA-256: $PrevHash)"
-                    Copy-Item -LiteralPath $SrcPath -Destination $DstPath -Force
+                    throw "Unexpected pre-existing VC++ file collision at $DstPath"
                 }
-                else {
-                    Copy-Item -LiteralPath $SrcPath -Destination $DstPath
-                }
+                Copy-Item -LiteralPath $SrcPath -Destination $DstPath
                 $StagedItem = Get-Item -LiteralPath $DstPath -Force
                 if (($StagedItem.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0) {
                     throw "Staged VC++ runtime file must not be a symbolic link or junction: $DstPath"

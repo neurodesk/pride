@@ -10,6 +10,7 @@ pub mod paths;
 pub mod process;
 pub mod publish;
 pub mod roles;
+pub mod scanner_descriptor;
 
 use std::path::PathBuf;
 

@@ -454,9 +454,19 @@ pub fn run(ctx: &EngineContext<'_>) -> Result<EngineOutcome> {
     let webapp_out_dir_cli = strip_windows_verbatim(&webapp_out_dir);
     let output_file_target = match &webapp.output {
         WebappOutputSpec::File { filename } => Some(webapp_out_dir.join(filename)),
+        WebappOutputSpec::ReportRole {
+            output_filename: Some(filename),
+            ..
+        } => Some(webapp_out_dir.join(filename)),
         _ => None,
     };
     let output_file_cli = output_file_target.as_deref().map(strip_windows_verbatim);
+    let report_file_target = webapp
+        .args
+        .iter()
+        .any(|a| a == "{report}")
+        .then(|| ctx.workspace.work_dir.join("webapp-report.json"));
+    let report_file_cli = report_file_target.as_deref().map(strip_windows_verbatim);
 
     let expanded_args = expand_webapp_args(
         webapp,
@@ -466,6 +476,7 @@ pub fn run(ctx: &EngineContext<'_>) -> Result<EngineOutcome> {
         input_bval_cli.as_deref(),
         &webapp_out_dir_cli,
         output_file_cli.as_deref(),
+        report_file_cli.as_deref(),
         ctx.resolved_options,
     )?;
 
@@ -565,6 +576,11 @@ pub fn run(ctx: &EngineContext<'_>) -> Result<EngineOutcome> {
         });
     }
 
+    let report_artifacts = match report_file_target.as_deref() {
+        Some(report_path) => Some(load_webapp_report_artifacts(report_path, &webapp_out_dir)?),
+        None => None,
+    };
+
     // Resolve and deduplicate every output NIfTI path before reading/writing any DICOM so two
     // selectors (e.g. literal vs stem-derived) can never publish one volume as two series.
     let mut resolved_outputs: Vec<(WebappOutputJob<'_>, PathBuf)> =
@@ -576,6 +592,7 @@ pub fn run(ctx: &EngineContext<'_>) -> Result<EngineOutcome> {
             &webapp_out_dir,
             job.out_selector,
             ctx.resolved_options,
+            report_artifacts.as_ref(),
         )?;
         let meta = fs::symlink_metadata(&output_nifti).with_context(|| {
             format!(
@@ -1062,6 +1079,7 @@ fn expand_webapp_args(
     input_bval: Option<&Path>,
     output_dir: &Path,
     output_file: Option<&Path>,
+    report_file: Option<&Path>,
     resolved_options: &BTreeMap<String, String>,
 ) -> Result<Vec<OsString>> {
     let mut out = Vec::with_capacity(webapp.args.len());
@@ -1098,6 +1116,17 @@ fn expand_webapp_args(
                 anyhow::anyhow!("webapp.args uses {{output_file}} without a File output spec")
             })?;
             out.push(file.as_os_str().to_os_string());
+        } else if token == "{report}" {
+            let file = report_file.ok_or_else(|| {
+                anyhow::anyhow!("webapp.args uses {{report}} without a report target path")
+            })?;
+            out.push(file.as_os_str().to_os_string());
+        } else if token == "{threads}" {
+            let threads = std::thread::available_parallelism()
+                .map(|n| n.get())
+                .unwrap_or(1)
+                .clamp(1, 16);
+            out.push(OsString::from(threads.to_string()));
         } else if let Some(opt_name) = token
             .strip_prefix("{opt:")
             .and_then(|s| s.strip_suffix('}'))
@@ -1551,12 +1580,89 @@ fn bids_derivative_nifti_filename(input_filename: &str, desc: &str) -> String {
     }
 }
 
+fn load_webapp_report_artifacts(
+    report_path: &Path,
+    output_dir: &Path,
+) -> Result<BTreeMap<String, PathBuf>> {
+    let raw = fs::read_to_string(report_path)
+        .with_context(|| format!("reading CLI --report JSON {}", report_path.display()))?;
+    let parsed: serde_json::Value = serde_json::from_str(&raw)
+        .with_context(|| format!("parsing CLI --report JSON {}", report_path.display()))?;
+    let artifacts = parsed
+        .get("artifacts")
+        .and_then(|v| v.as_array())
+        .ok_or_else(|| {
+            anyhow::anyhow!(
+                "CLI --report JSON {} missing 'artifacts' array",
+                report_path.display()
+            )
+        })?;
+    let canonical_out_dir = fs::canonicalize(output_dir)
+        .with_context(|| format!("canonicalizing webapp output dir {}", output_dir.display()))?;
+    let mut by_role = BTreeMap::new();
+    for item in artifacts {
+        let Some(role) = item.get("role").and_then(|v| v.as_str()) else {
+            continue;
+        };
+        let Some(raw_path) = item.get("path").and_then(|v| v.as_str()) else {
+            continue;
+        };
+        let p = PathBuf::from(raw_path);
+        let candidate = if p.is_absolute() {
+            p
+        } else {
+            output_dir.join(p)
+        };
+        let meta = fs::symlink_metadata(&candidate).with_context(|| {
+            format!(
+                "CLI --report artifact for role '{role}' missing: {}",
+                candidate.display()
+            )
+        })?;
+        if meta.file_type().is_symlink() || !meta.is_file() || meta.len() == 0 {
+            bail!(
+                "CLI --report artifact for role '{role}' is symlinked, non-regular, or empty: {}",
+                candidate.display()
+            );
+        }
+        let canonical = fs::canonicalize(&candidate).with_context(|| {
+            format!(
+                "canonicalizing CLI --report artifact for role '{role}': {}",
+                candidate.display()
+            )
+        })?;
+        if !canonical.starts_with(&canonical_out_dir) {
+            bail!(
+                "CLI --report artifact for role '{role}' escapes output directory: {}",
+                canonical.display()
+            );
+        }
+        by_role.insert(role.to_string(), candidate);
+    }
+    Ok(by_role)
+}
+
 fn resolve_webapp_output_nifti(
     input_nifti: &Path,
     output_dir: &Path,
     spec: &WebappOutputSpec,
     resolved_options: &BTreeMap<String, String>,
+    report_artifacts: Option<&BTreeMap<String, PathBuf>>,
 ) -> Result<PathBuf> {
+    if let WebappOutputSpec::ReportRole { role, .. } = spec {
+        let map = report_artifacts.ok_or_else(|| {
+            anyhow::anyhow!(
+                "output selector 'report-role' ('{role}') requires CLI --report JSON output"
+            )
+        })?;
+        let candidate = map.get(role).ok_or_else(|| {
+            anyhow::anyhow!(
+                "CLI --report JSON did not include expected artifact role '{role}' (available: {:?})",
+                map.keys().collect::<Vec<_>>()
+            )
+        })?;
+        return Ok(candidate.clone());
+    }
     let input_name = input_nifti
         .file_name()
         .and_then(OsStr::to_str)
@@ -1587,6 +1693,9 @@ fn resolve_webapp_output_nifti(
         }
         WebappOutputSpec::DirectoryBidsDerivative { desc } => {
             bids_derivative_nifti_filename(input_name, desc)
+        }
+        WebappOutputSpec::ReportRole { role, .. } => {
+            bail!("unexpected report-role '{role}' in filename selector path")
         }
     };
     if !is_safe_nifti_filename(&expected_name) {
@@ -1785,7 +1894,8 @@ mod tests {
 
     fn load_test_manifest(app: &str, cli_id: &str, cli_rel: &str) -> AppManifest {
         let mut m = AppManifest::load(
-            &Path::new(env!("CARGO_MANIFEST_DIR")).join(format!("../../apps/{app}/app.toml")),
+            &Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join(format!("test-fixtures/webapp-manifests/{app}.toml")),
         )
         .unwrap();
         m.assets = vec![

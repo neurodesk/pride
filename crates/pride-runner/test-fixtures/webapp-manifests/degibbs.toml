@@ -54,15 +54,9 @@ required_notices = [
 [[assets]]
 id = "degibbs-cli"
 relative_path = "degibbs/degibbs.exe"
-file_sha256 = "c9115aa0e4ee81bce4485aa3038916eaad1ff5fbf1978382c921953d5cb41082"
-archive_sha256 = "bcb01a3e52a6038473d13425ba63e1484602f75870869feca633078027732706"
-source_url = "https://github.com/neurodesk/webapps/releases/download/degibbs-v0.4.20261119/degibbs-0.4.20261119-windows-x64.zip"
 license = "MPL-2.0 (MRtrix3 mrdegibbs port; see degibbs/LICENSE, degibbs/NOTICE, degibbs/licenses/node/LICENSE, and degibbs/licenses/npm/THIRD_PARTY.txt)"
 
 [[assets]]
 id = "dcm2niix"
 relative_path = "dcm2niix.exe"
-file_sha256 = "583b3066cdc961f33662562be15fbd925411b3ff6126aa822a8050550449cb0a"
-archive_sha256 = "71ab03724075c2bf95841588a12efa64c89aff5cc52a36b04d40ac378e9c31fd"
-source_url = "https://github.com/rordenlab/dcm2niix/releases/download/v1.0.20261029/dcm2niix_win.zip"
 license = "BSD-2-Clause (see dcm2niix.LICENSE)"

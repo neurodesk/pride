@@ -295,15 +295,10 @@ fn run_e2e_preflights_before_workspace_strips_verbatim_path_writes_summary_and_g
     assert!(work_dir.is_dir(), "recent work_dir must not be pruned");
 
     // 4. `validate-manifest --json` emits single-line valid JSON exposing assets and archive_layout.
-    let repo_root = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .parent()
-        .unwrap()
-        .parent()
-        .unwrap();
-    let ts_manifest = repo_root
-        .join("apps")
-        .join("totalsegmentator")
-        .join("app.toml");
+    let ts_manifest = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("test-fixtures")
+        .join("webapp-manifests")
+        .join("totalsegmentator.toml");
     let vm_out = Command::new(runner)
         .args([
             "validate-manifest",
@@ -328,8 +323,6 @@ fn run_e2e_preflights_before_workspace_strips_verbatim_path_writes_summary_and_g
     );
     assert_eq!(parsed["webapp"]["archive_layout"], "single-top-dir");
     assert_eq!(parsed["assets"][0]["id"], "totalsegmentator-cli");
-    assert!(parsed["assets"][0]["source_url"].is_string());
-    assert!(parsed["assets"][0]["archive_sha256"].is_string());
 }
 
 #[cfg(unix)]
@@ -480,11 +473,6 @@ fn replay_e2e_verifies_preflight_flames_override_and_brainchop_option_suffix() {
     }
 
     let runner = env!("CARGO_BIN_EXE_pride-runner");
-    let repo_root = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .parent()
-        .unwrap()
-        .parent()
-        .unwrap();
 
     // --- 1. FLAMeS binary replay E2E: preflight corruption rejection, role override (both fail &
     //        succeed summaries), and 0-lesion ImageComments ---
@@ -526,10 +514,11 @@ fn replay_e2e_verifies_preflight_flames_override_and_brainchop_option_suffix() {
         let loaded = AppManifest::load(src_toml).unwrap();
         let mut raw = fs::read_to_string(src_toml).unwrap();
         for asset in &loaded.assets {
-            if let Some(ref old_sha) = asset.file_sha256 {
-                let new_sha = sha256_file(&bundle_dir.join(&asset.relative_path)).unwrap();
-                raw = raw.replace(old_sha, &new_sha);
-            }
+            let new_sha = sha256_file(&bundle_dir.join(&asset.relative_path)).unwrap();
+            raw = pride_core::manifest::rewrite_manifest_asset_pin(
+                &raw, src_toml, &asset.id, &new_sha, false,
+            )
+            .unwrap();
         }
         fs::write(dst_toml, raw).unwrap();
         // Confirm patched manifest loads and validates cleanly.
@@ -538,7 +527,10 @@ fn replay_e2e_verifies_preflight_flames_override_and_brainchop_option_suffix() {
 
     let flames_toml_path = flames_bundle.join("app.toml");
     write_patched_manifest(
-        &repo_root.join("apps").join("flames").join("app.toml"),
+        &Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("test-fixtures")
+            .join("webapp-manifests")
+            .join("flames.toml"),
         &flames_bundle,
         &flames_toml_path,
     );
@@ -753,7 +745,10 @@ fn replay_e2e_verifies_preflight_flames_override_and_brainchop_option_suffix() {
 
     let bc_toml_path = bc_bundle.join("app.toml");
     write_patched_manifest(
-        &repo_root.join("apps").join("brainchop").join("app.toml"),
+        &Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("test-fixtures")
+            .join("webapp-manifests")
+            .join("brainchop.toml"),
         &bc_bundle,
         &bc_toml_path,
     );

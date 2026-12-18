@@ -22,6 +22,10 @@ use pride_core::process::{
     run_captured_status_with_env_and_timeout, run_captured_with_timeout, CHILD_ENV_SCRUB_LIST,
     DEFAULT_EXPORT_TIMEOUT, DEFAULT_SELF_CHECK_TIMEOUT,
 };
+use pride_core::scanner_descriptor::{
+    discover_installed_webapps, install_webapp_archive, verify_upstream_manifest,
+    InstallArchiveOptions, ScannerDescriptor, ScannerSiteConfig,
+};
 use pride_core::{PrideError, DEFAULT_PRIDE_INPUT_ROOT};
 use pride_dicom::catalog::DicomCatalog;
 use pride_dicom::commission::{analyze_probe_report, render_commissioning_summary};
@@ -47,12 +51,68 @@ struct Cli {
 
 #[derive(Debug, Subcommand)]
 enum Command {
-    /// Validate an app.toml manifest file.
+    /// Validate an app.toml manifest or upstream scanner.json descriptor.
     ValidateManifest {
-        /// Path to app.toml.
+        /// Path to app.toml or scanner.json.
         #[arg(long)]
         manifest: PathBuf,
+        /// Optional path to site-config.json for series naming hints.
+        #[arg(long)]
+        site_config: Option<PathBuf>,
         /// Emit the validated manifest as single-line JSON for packaging scripts.
+        #[arg(long, default_value_t = false)]
+        json: bool,
+    },
+
+    /// Verify and install an untouched neurodesk/webapps portable CLI ZIP archive into a PRIDE
+    /// installation root and auto-generate its PRIDE XML configuration.
+    Install {
+        /// Path to the untouched neurodesk/webapps windows-x64.zip archive.
+        archive: PathBuf,
+        /// PRIDE installation root directory (default `G:\pride`).
+        #[arg(long, default_value = r"G:\pride")]
+        install_root: PathBuf,
+        /// Optional PRIDE packageconfiguration directory where `<App>.xml` is also written.
+        #[arg(long)]
+        xml_dir: Option<PathBuf>,
+        /// Path to signed external scanner-catalog.json.
+        #[arg(long)]
+        catalog: Option<PathBuf>,
+        /// Path to detached Ed25519 signature for scanner-catalog.json.
+        #[arg(long)]
+        catalog_sig: Option<PathBuf>,
+        /// Path to Ed25519 public key (SPKI PEM or base64).
+        #[arg(long)]
+        pubkey: Option<PathBuf>,
+        /// Allow installing without signed catalog verification (development/testing only).
+        #[arg(long, default_value_t = false)]
+        allow_unverified: bool,
+        /// Optional path to host-owned dcm2niix executable to copy alongside the installed app.
+        #[arg(long)]
+        dcm2niix: Option<PathBuf>,
+        /// Optional path to perl/pride-launch.pl trampoline to copy alongside the installed app.
+        #[arg(long)]
+        trampoline: Option<PathBuf>,
+        /// Optional path to site-config.json for series naming hints.
+        #[arg(long)]
+        site_config: Option<PathBuf>,
+        /// Skip running preflight self-check after extraction.
+        #[arg(long, default_value_t = false)]
+        skip_self_check: bool,
+        /// Skip available RAM budget check during post-install self-check.
+        #[arg(long, default_value_t = false)]
+        skip_ram_check: bool,
+        /// Overwrite an existing installed directory for the same app.
+        #[arg(long, default_value_t = false)]
+        force: bool,
+    },
+
+    /// List all neurodesk/webapps archives installed under a PRIDE root directory.
+    ListInstalled {
+        /// PRIDE installation root directory (default `G:\pride`).
+        #[arg(long, default_value = r"G:\pride")]
+        install_root: PathBuf,
+        /// Emit machine-readable JSON output.
         #[arg(long, default_value_t = false)]
         json: bool,
     },
@@ -74,11 +134,14 @@ enum Command {
         clear_remote_provenance: bool,
     },
 
-    /// Render or write the PRIDE XML configuration derived from app.toml.
+    /// Render or write the PRIDE XML configuration derived from app.toml or scanner.json.
     GenXml {
-        /// Path to app.toml.
+        /// Path to app.toml or scanner.json.
         #[arg(long)]
         manifest: PathBuf,
+        /// Optional path to site-config.json.
+        #[arg(long)]
+        site_config: Option<PathBuf>,
         /// Optional path to write the XML; prints to stdout when omitted.
         #[arg(long)]
         output: Option<PathBuf>,
@@ -97,9 +160,12 @@ enum Command {
     /// Run preflight checks (bundle-confined assets, SHA-256 verification, RAM budget, runtime self-check)
     /// before touching the PRIDE exporter.
     SelfCheck {
-        /// Path to app.toml.
+        /// Path to app.toml or scanner.json.
         #[arg(long)]
         manifest: PathBuf,
+        /// Optional path to site-config.json.
+        #[arg(long)]
+        site_config: Option<PathBuf>,
         /// Directory containing deployed bundle files (defaults to manifest parent directory).
         #[arg(long)]
         bundle_dir: Option<PathBuf>,
@@ -154,9 +220,12 @@ enum Command {
 
     /// Execute one Philips PRIDE job using the shared export/work/publish contract.
     Run {
-        /// Path to app.toml.
+        /// Path to app.toml or scanner.json.
         #[arg(long)]
         manifest: PathBuf,
+        /// Optional path to site-config.json.
+        #[arg(long)]
+        site_config: Option<PathBuf>,
         /// Override PRIDE input root (for tests/offline staging).
         #[arg(long)]
         input_root: Option<PathBuf>,
@@ -177,9 +246,12 @@ enum Command {
 
     /// Replay a pre-exported DICOM directory offline on a workstation without PrideImportExport.
     Replay {
-        /// Path to app.toml.
+        /// Path to app.toml or scanner.json.
         #[arg(long)]
         manifest: PathBuf,
+        /// Optional path to site-config.json.
+        #[arg(long)]
+        site_config: Option<PathBuf>,
         /// Directory containing deployed bundle files (defaults to manifest parent directory).
         #[arg(long)]
         bundle_dir: Option<PathBuf>,
@@ -225,8 +297,12 @@ enum Command {
 fn main() -> Result<()> {
     let cli = Cli::parse();
     match cli.command {
-        Command::ValidateManifest { manifest, json } => {
-            let loaded = AppManifest::load(&manifest)
+        Command::ValidateManifest {
+            manifest,
+            site_config,
+            json,
+        } => {
+            let loaded = load_manifest_for_cli(&manifest, site_config.as_deref())
                 .with_context(|| format!("validating manifest {}", manifest.display()))?;
             if json {
                 let encoded = serde_json::to_string(&loaded)
@@ -237,6 +313,147 @@ fn main() -> Result<()> {
                     "Manifest valid: id={} version={} tier={:?}",
                     loaded.id, loaded.version, loaded.runtime_tier
                 );
+            }
+        }
+        Command::Install {
+            archive,
+            install_root,
+            xml_dir,
+            catalog,
+            catalog_sig,
+            pubkey,
+            allow_unverified,
+            dcm2niix,
+            trampoline,
+            site_config,
+            skip_self_check,
+            skip_ram_check,
+            force,
+        } => {
+            let site_cfg = match site_config.as_deref() {
+                Some(p) => Some(
+                    ScannerSiteConfig::load(p)
+                        .with_context(|| format!("loading site config {}", p.display()))?,
+                ),
+                None => None,
+            };
+            let installed = install_webapp_archive(&InstallArchiveOptions {
+                archive_path: &archive,
+                install_root: &install_root,
+                catalog_path: catalog.as_deref(),
+                catalog_sig_path: catalog_sig.as_deref(),
+                pubkey_path: pubkey.as_deref(),
+                allow_unverified,
+                dcm2niix_rel_path: "dcm2niix.exe",
+                site_config: site_cfg.as_ref(),
+                force,
+            })
+            .with_context(|| format!("installing webapp archive {}", archive.display()))?;
+
+            if let Some(ref dcm_src) = dcm2niix {
+                let dst = installed.app_dir.join("dcm2niix.exe");
+                fs::copy(dcm_src, &dst).with_context(|| {
+                    format!(
+                        "copying host dcm2niix '{}' -> '{}'",
+                        dcm_src.display(),
+                        dst.display()
+                    )
+                })?;
+            }
+            if let Some(ref pl_src) = trampoline {
+                let dst = installed.app_dir.join("pride-launch.pl");
+                fs::copy(pl_src, &dst).with_context(|| {
+                    format!(
+                        "copying PRIDE trampoline '{}' -> '{}'",
+                        pl_src.display(),
+                        dst.display()
+                    )
+                })?;
+            }
+            if let Some(ref cfg_src) = site_config {
+                let dst = installed.app_dir.join("site-config.json");
+                fs::copy(cfg_src, &dst).with_context(|| {
+                    format!(
+                        "copying site config '{}' -> '{}'",
+                        cfg_src.display(),
+                        dst.display()
+                    )
+                })?;
+            }
+
+            let xml_content = installed.manifest.render_pride_xml();
+            let xml_name = format!("{}.xml", installed.manifest.pride.install_dir);
+            let local_xml = installed.app_dir.join(&xml_name);
+            fs::write(&local_xml, &xml_content)
+                .with_context(|| format!("writing PRIDE XML {}", local_xml.display()))?;
+            if let Some(ref target_xml_dir) = xml_dir {
+                fs::create_dir_all(target_xml_dir).with_context(|| {
+                    format!(
+                        "creating PRIDE packageconfiguration dir {}",
+                        target_xml_dir.display()
+                    )
+                })?;
+                let reg_xml = target_xml_dir.join(&xml_name);
+                fs::write(&reg_xml, &xml_content)
+                    .with_context(|| format!("writing PRIDE XML {}", reg_xml.display()))?;
+            }
+
+            if !skip_self_check {
+                let desc_path = installed.app_dir.join("upstream").join("scanner.json");
+                let loaded = load_manifest_for_cli(&desc_path, site_config.as_deref())?;
+                run_self_check(&loaded, &installed.app_dir, None, skip_ram_check, false)?;
+            }
+
+            println!(
+                "Installed '{}' {} into {} (verified {} upstream file(s), sha256={}...)",
+                installed.descriptor.app,
+                installed.descriptor.version,
+                installed.app_dir.display(),
+                installed.verified_file_count,
+                &installed.archive_sha256[..16]
+            );
+        }
+        Command::ListInstalled { install_root, json } => {
+            let apps = discover_installed_webapps(&install_root).with_context(|| {
+                format!(
+                    "discovering installed webapps under {}",
+                    install_root.display()
+                )
+            })?;
+            if json {
+                let rows: Vec<serde_json::Value> = apps
+                    .iter()
+                    .map(|(path, desc)| {
+                        serde_json::json!({
+                            "app": desc.app,
+                            "displayName": desc.display_name,
+                            "version": desc.version,
+                            "target": desc.target,
+                            "descriptorPath": path.display().to_string(),
+                        })
+                    })
+                    .collect();
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&rows)
+                        .context("serializing installed webapps JSON")?
+                );
+            } else if apps.is_empty() {
+                println!(
+                    "No neurodesk/webapps archives installed under {}",
+                    install_root.display()
+                );
+            } else {
+                for (path, desc) in &apps {
+                    println!(
+                        "{} {} ({}) — {} [{}]",
+                        desc.app,
+                        desc.version,
+                        desc.target,
+                        desc.display_name,
+                        path.display()
+                    );
+                }
             }
         }
         Command::PinAsset {
@@ -260,8 +477,12 @@ fn main() -> Result<()> {
                     .with_context(|| format!("writing updated manifest {}", manifest.display()))?;
             }
         }
-        Command::GenXml { manifest, output } => {
-            let loaded = AppManifest::load(&manifest)?;
+        Command::GenXml {
+            manifest,
+            site_config,
+            output,
+        } => {
+            let loaded = load_manifest_for_cli(&manifest, site_config.as_deref())?;
             let xml = loaded.render_pride_xml();
             match output {
                 Some(path) => {
@@ -286,12 +507,13 @@ fn main() -> Result<()> {
         }
         Command::SelfCheck {
             manifest,
+            site_config,
             bundle_dir,
             log,
             skip_ram_check,
             allow_missing_package_manifest,
         } => {
-            let loaded = AppManifest::load(&manifest)?;
+            let loaded = load_manifest_for_cli(&manifest, site_config.as_deref())?;
             let root = resolve_bundle_dir(&manifest, bundle_dir.as_deref());
             run_self_check(
                 &loaded,
@@ -416,6 +638,7 @@ fn main() -> Result<()> {
         }
         Command::Run {
             manifest,
+            site_config,
             input_root,
             output_root,
             exporter,
@@ -432,15 +655,30 @@ fn main() -> Result<()> {
             };
             let raw_bundle_dir = resolve_bundle_dir(&abs_manifest, None);
             // Acquire the shared lifecycle lock on `<PrideRoot>\.pride-lifecycle.lock` BEFORE
-            // reading `app.toml` or running preflight so an upgrade/uninstall cannot swap the
-            // package between manifest load and execution.
+            // reading `app.toml` or `scanner.json` or running preflight so an upgrade/uninstall
+            // cannot swap the package between manifest load and execution.
             let _lifecycle_guard = LifecycleReadGuard::acquire(&raw_bundle_dir)?;
             let bundle_dir = AppManifest::validate_bundle_root(&raw_bundle_dir)?;
-            let manifest_name = abs_manifest
-                .file_name()
-                .ok_or_else(|| anyhow!("manifest path '{}' has no filename", manifest.display()))?;
-            let canonical_manifest = bundle_dir.join(manifest_name);
-            let loaded = AppManifest::load(&canonical_manifest)?;
+            let canonical_manifest = if abs_manifest
+                .extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|e| e.eq_ignore_ascii_case("json"))
+                && abs_manifest
+                    .parent()
+                    .and_then(|p| p.file_name())
+                    .is_some_and(|n| n == "upstream")
+            {
+                let manifest_name = abs_manifest.file_name().ok_or_else(|| {
+                    anyhow!("manifest path '{}' has no filename", manifest.display())
+                })?;
+                bundle_dir.join("upstream").join(manifest_name)
+            } else {
+                let manifest_name = abs_manifest.file_name().ok_or_else(|| {
+                    anyhow!("manifest path '{}' has no filename", manifest.display())
+                })?;
+                bundle_dir.join(manifest_name)
+            };
+            let loaded = load_manifest_for_cli(&canonical_manifest, site_config.as_deref())?;
             // Fail fast BEFORE exporting if the requested app adapter is not yet implemented.
             if !is_supported_engine(&loaded) {
                 bail!(
@@ -562,6 +800,7 @@ fn main() -> Result<()> {
         }
         Command::Replay {
             manifest,
+            site_config,
             bundle_dir,
             input_dir,
             output_dir,
@@ -571,7 +810,7 @@ fn main() -> Result<()> {
             allow_missing_package_manifest,
             options,
         } => {
-            let loaded = AppManifest::load(&manifest)?;
+            let loaded = load_manifest_for_cli(&manifest, site_config.as_deref())?;
             if !is_supported_engine(&loaded) {
                 bail!(
                     "app engine '{}' declared in {} is not yet implemented in pride-runner",
@@ -838,15 +1077,95 @@ fn validate_and_probe_export(
     Ok((catalog, probe_report))
 }
 
+fn load_manifest_for_cli(
+    manifest_path: &Path,
+    site_config_path: Option<&Path>,
+) -> Result<AppManifest> {
+    let is_json = manifest_path
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("json"));
+    if !is_json {
+        return Ok(AppManifest::load(manifest_path)?);
+    }
+    let site_cfg = match site_config_path {
+        Some(p) => Some(
+            ScannerSiteConfig::load(p)
+                .with_context(|| format!("loading site config {}", p.display()))?,
+        ),
+        None => None,
+    };
+    let desc = ScannerDescriptor::load(manifest_path)?;
+    let upstream_subdir = manifest_path
+        .parent()
+        .and_then(|p| p.file_name())
+        .and_then(|n| n.to_str())
+        .filter(|n| *n == "upstream");
+    let mut loaded = desc.to_app_manifest(
+        manifest_path,
+        upstream_subdir,
+        "dcm2niix.exe",
+        site_cfg.as_ref(),
+    )?;
+    // Populate verified upstream CLI SHA-256 directly from upstream manifest.json if present.
+    if let Some(desc_dir) = manifest_path.parent() {
+        let up_manifest_path = desc_dir.join("manifest.json");
+        if let Ok(raw) = fs::read_to_string(&up_manifest_path) {
+            if let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw) {
+                let mut file_shas: BTreeMap<String, String> = BTreeMap::new();
+                if let Some(arr) = val.get("files").and_then(|v| v.as_array()) {
+                    for item in arr {
+                        if let (Some(p), Some(s)) = (
+                            item.get("path").and_then(|v| v.as_str()),
+                            item.get("sha256").and_then(|v| v.as_str()),
+                        ) {
+                            file_shas.insert(p.to_string(), s.to_ascii_lowercase());
+                        }
+                    }
+                } else if let Some(obj) = val.get("files").and_then(|v| v.as_object()) {
+                    for (p, s) in obj {
+                        if let Some(sha) = s.as_str() {
+                            file_shas.insert(p.clone(), sha.to_ascii_lowercase());
+                        }
+                    }
+                }
+                if let Some(cli_sha) = file_shas.get(&desc.executable) {
+                    if let Some(cli_asset) = loaded
+                        .assets
+                        .iter_mut()
+                        .find(|a| a.id == format!("{}-cli", desc.app))
+                    {
+                        cli_asset.file_sha256 = Some(cli_sha.clone());
+                    }
+                    loaded.self_check.command_sha256 = Some(cli_sha.clone());
+                }
+            }
+        }
+    }
+    Ok(loaded)
+}
+
 fn resolve_bundle_dir(manifest: &Path, explicit: Option<&Path>) -> PathBuf {
     if let Some(dir) = explicit {
         return dir.to_path_buf();
     }
-    manifest
+    let parent = manifest
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."))
-        .to_path_buf()
+        .unwrap_or_else(|| Path::new("."));
+    if manifest
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("json"))
+        && parent.file_name().is_some_and(|n| n == "upstream")
+    {
+        return parent
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."))
+            .to_path_buf();
+    }
+    parent.to_path_buf()
 }
 
 fn run_self_check(
@@ -864,14 +1183,42 @@ fn run_self_check(
         check_available_memory(manifest.self_check.min_free_ram_mib)?;
     }
 
-    let pkg_manifest_sha =
-        verify_package_manifest(manifest, &canon_bundle_dir, require_package_manifest)?;
+    let upstream_manifest_root = if canon_bundle_dir
+        .join("upstream")
+        .join("manifest.json")
+        .is_file()
+    {
+        Some(canon_bundle_dir.join("upstream"))
+    } else if canon_bundle_dir.join("manifest.json").is_file()
+        && canon_bundle_dir.join("scanner.json").is_file()
+    {
+        Some(canon_bundle_dir.clone())
+    } else {
+        None
+    };
+
+    let pkg_manifest_sha = if let Some(ref up_root) = upstream_manifest_root {
+        verify_upstream_manifest(up_root).with_context(|| {
+            format!(
+                "verifying upstream neurodesk/webapps manifest.json under {}",
+                up_root.display()
+            )
+        })?;
+        let mut mf = File::open(up_root.join("manifest.json"))
+            .context("opening verified upstream manifest.json")?;
+        Some(sha256_reader(&mut mf, &up_root.join("manifest.json"))?)
+    } else {
+        verify_package_manifest(manifest, &canon_bundle_dir, require_package_manifest)?
+    };
 
     for asset in &manifest.assets {
         let (asset_path, mut asset_file) = manifest
             .open_confined_file(&canon_bundle_dir, &asset.relative_path)
             .with_context(|| format!("resolving pinned asset '{}'", asset.id))?;
         let Some(expected_sha) = asset.file_sha256.as_deref() else {
+            if upstream_manifest_root.is_some() && asset.id == "dcm2niix" {
+                continue;
+            }
             bail!(
                 "pinned asset '{}' has no file_sha256 configured; cannot verify deployed file {}",
                 asset.id,
@@ -2811,7 +3158,7 @@ mod tests {
         assert!(from_json.shared_frame_of_reference);
         assert_eq!(from_json.recommended_qiba_registration, "for-identity");
         let summary = render_commissioning_summary(&from_json);
-        assert!(summary.contains("[READY  ] bison"));
+        assert!(summary.contains("[READY  ] webapp-single-3d"));
 
         // Verify commissioning JSON output refuses to overwrite an existing file.
         let comm_out = temp.path().join("commissioning.json");

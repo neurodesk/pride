@@ -113,6 +113,14 @@ pub enum WebappOutputSpec {
         /// Output filename created inside the private webapp output directory.
         filename: String,
     },
+    /// CLI emits a structured `--report <file>` JSON manifest; select the artifact matching `role`.
+    ReportRole {
+        /// Artifact role declared in `scanner.json` outputs and `--report` JSON.
+        role: String,
+        /// Optional explicit output filename when the CLI also uses `{output_file}`.
+        #[serde(default)]
+        output_filename: Option<String>,
+    },
 }
 
 /// Additional derived output produced by the same `[webapp]` CLI invocation (mapped in order
@@ -852,6 +860,36 @@ impl AppManifest {
                 }
                 Ok(false)
             }
+            WebappOutputSpec::ReportRole {
+                role,
+                output_filename,
+            } => {
+                if !is_valid_option_token(role) {
+                    return Err(fail(format!(
+                        "invalid webapp report-role '{role}': expected ASCII [A-Za-z0-9_-]+"
+                    )));
+                }
+                if !webapp.args.iter().any(|arg| arg == "{report}") {
+                    return Err(fail(format!(
+                        "webapp output kind 'report-role' ('{role}') requires '{{report}}' in webapp.args"
+                    )));
+                }
+                if let Some(filename) = output_filename {
+                    if !allow_file {
+                        return Err(fail(
+                            "webapp.extra_outputs cannot specify output_filename on report-role"
+                                .to_string(),
+                        ));
+                    }
+                    if !is_safe_nifti_filename(filename) {
+                        return Err(fail(format!(
+                            "unsafe webapp output filename '{filename}': expected a single Windows-safe .nii or .nii.gz filename"
+                        )));
+                    }
+                    return Ok(true);
+                }
+                Ok(false)
+            }
         }
     }
 
@@ -881,6 +919,9 @@ impl AppManifest {
                 .unwrap_or_default(),
             WebappOutputSpec::DirectoryBidsDerivative { desc } => {
                 vec![format!("{SAMPLE_STEM}_desc-{desc}.nii.gz").to_lowercase()]
+            }
+            WebappOutputSpec::ReportRole { role, .. } => {
+                vec![format!("report-role:{}", role.to_lowercase())]
             }
         }
     }
@@ -1161,11 +1202,13 @@ impl AppManifest {
                 saw_output_dir = true;
             } else if arg == "{output_file}" {
                 saw_output_file = true;
+            } else if arg == "{report}" || arg == "{threads}" {
+                // Allowed structured report and thread-count placeholders.
             } else if arg.starts_with("{opt:") {
                 validate_opt_placeholder(arg, "webapp.args")?;
             } else if arg.contains('{') || arg.contains('}') {
                 return Err(fail(format!(
-                    "unsupported or partial placeholder '{arg}' in webapp.args (only whole-argument {{input}}, {{input:<role>}}, {{input_bval}}, {{output_dir}}, {{output_file}}, {{opt:<name>}} are permitted)"
+                    "unsupported or partial placeholder '{arg}' in webapp.args (only whole-argument {{input}}, {{input:<role>}}, {{input_bval}}, {{output_dir}}, {{output_file}}, {{report}}, {{threads}}, {{opt:<name>}} are permitted)"
                 )));
             }
         }
@@ -1234,6 +1277,7 @@ impl AppManifest {
                 }
             }
         }
+        let uses_report_role = matches!(webapp.output, WebappOutputSpec::ReportRole { .. });
         if expects_file {
             if !saw_output_file || saw_output_dir {
                 return Err(fail(
@@ -1241,9 +1285,14 @@ impl AppManifest {
                         .to_string(),
                 ));
             }
-        } else if !saw_output_dir || saw_output_file {
+        } else if !uses_report_role && (!saw_output_dir || saw_output_file) {
             return Err(fail(
                 "webapp directory output requires {output_dir} and forbids {output_file} in webapp.args"
+                    .to_string(),
+            ));
+        } else if uses_report_role && !saw_output_dir && !saw_output_file {
+            return Err(fail(
+                "webapp report-role output requires {output_dir} or {output_file} in webapp.args"
                     .to_string(),
             ));
         }
@@ -1790,14 +1839,14 @@ fn is_safe_nifti_suffix(raw: &str) -> bool {
         && strip_nifti_extension_ci(raw).is_some()
 }
 
-fn is_valid_option_token(raw: &str) -> bool {
+pub(crate) fn is_valid_option_token(raw: &str) -> bool {
     !raw.is_empty()
         && raw
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
 }
 
-fn is_valid_sha256_hex(raw: &str) -> bool {
+pub(crate) fn is_valid_sha256_hex(raw: &str) -> bool {
     raw.len() == 64 && raw.bytes().all(|b| b.is_ascii_hexdigit())
 }
 

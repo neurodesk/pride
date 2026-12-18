@@ -39,11 +39,10 @@ const QSMXT_PIPELINE_CONFIG_NAME: &str = "pipeline-default.toml";
 ///    magnitude/phase provenance and patient binding, convert directly to Classic MR DICOM with
 ///    unsigned 16-bit ppm RWVM + Philips private scaling, and publish atomically to `output_dir`.
 pub fn run(ctx: &EngineContext<'_>) -> Result<EngineOutcome> {
-    let qsmxt_exe = strip_windows_verbatim(&resolve_bundled_asset(
-        ctx.manifest,
-        ctx.bundle_dir,
-        "qsmxt",
-    )?);
+    let qsmxt_exe = strip_windows_verbatim(
+        &resolve_bundled_asset(ctx.manifest, ctx.bundle_dir, "qsmbly")
+            .or_else(|_| resolve_bundled_asset(ctx.manifest, ctx.bundle_dir, "qsmxt"))?,
+    );
     let dcm2niix_exe = strip_windows_verbatim(&resolve_bundled_asset(
         ctx.manifest,
         ctx.bundle_dir,
@@ -59,7 +58,11 @@ pub fn run(ctx: &EngineContext<'_>) -> Result<EngineOutcome> {
     let validate_log = ctx.workspace.work_dir.join("qsmxt-validate.log");
     let run_log = ctx.workspace.work_dir.join("qsmxt-run.log");
 
-    let envs = [(OsStr::new("QSMXT_DCM2NIIX"), dcm2niix_exe.as_os_str())];
+    let envs = [
+        (OsStr::new("QSMXT_DCM2NIIX"), dcm2niix_exe.as_os_str()),
+        (OsStr::new("QSMBLY_OFFLINE"), OsStr::new("1")),
+        (OsStr::new("QSMBLY_CLASSICAL_ONLY"), OsStr::new("1")),
+    ];
 
     let convert_status = run_captured_status_with_timeout(
         &qsmxt_exe,

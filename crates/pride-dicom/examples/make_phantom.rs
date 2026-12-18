@@ -2890,7 +2890,7 @@ mod tests {
         let dwi_compat = comm
             .app_compatibility
             .iter()
-            .find(|a| a.app_id == "dwidenoise")
+            .find(|a| a.app_id == "webapp-4d-dwi")
             .unwrap();
         assert_eq!(
             dwi_compat.status,

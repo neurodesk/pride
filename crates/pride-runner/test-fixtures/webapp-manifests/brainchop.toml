@@ -61,15 +61,9 @@ required_notices = [
 [[assets]]
 id = "brainchop-cli"
 relative_path = "brainchop/brainchop.exe"
-file_sha256 = "f4d8790aa3347c2c1b0ab34e301652ae5e380b144d774f5baa9452033037f91c"
-archive_sha256 = "ce1157a4fc7cbd2657aad4773aa359e5b12ff3215d95a1717ef002809f009795"
-source_url = "https://github.com/neurodesk/webapps/releases/download/brainchop-v0.1.20261124/brainchop-0.1.20261124-windows-x64.zip"
 license = "MIT (see brainchop/LICENSE, brainchop/NOTICE, brainchop/app/node_modules/@brainchop/core/THIRD_PARTY_NOTICES.md, and brainchop/licenses/node/LICENSE)"
 
 [[assets]]
 id = "dcm2niix"
 relative_path = "dcm2niix.exe"
-file_sha256 = "583b3066cdc961f33662562be15fbd925411b3ff6126aa822a8050550449cb0a"
-archive_sha256 = "71ab03724075c2bf95841588a12efa64c89aff5cc52a36b04d40ac378e9c31fd"
-source_url = "https://github.com/rordenlab/dcm2niix/releases/download/v1.0.20261029/dcm2niix_win.zip"
 license = "BSD-2-Clause (see dcm2niix.LICENSE)"
