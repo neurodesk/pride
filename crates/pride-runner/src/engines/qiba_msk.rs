@@ -46,7 +46,7 @@ use pride_qiba::fit::{fit_relaxation_volume, RelaxationFitConfig};
 use pride_qiba::onnx::segment_dess_onnx;
 use pride_qiba::report::{render_qc_report_512, QibaMetricsReport, REPORT_HEIGHT, REPORT_WIDTH};
 
-use super::{resolve_bundled_asset, EngineContext, EngineOutcome};
+use super::{prepare_staged_dicoms, resolve_bundled_asset, EngineContext, EngineOutcome};
 
 const ROLE_DESS: &str = "dess";
 const ROLE_MAPSS_T1RHO: &str = "mapss_t1rho";
@@ -863,6 +863,7 @@ pub fn run_with_segmenter(
         &ctx.workspace.output_dir,
         &ctx.workspace.work_dir,
         |staged| {
+            prepare_staged_dicoms(staged, ctx.invocation.mode)?;
             validate_derived_classic_mr_files(staged, &expected_study_uid)
                 .map_err(|err| err.to_string())
         },

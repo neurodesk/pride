@@ -12,15 +12,16 @@ use std::time::{Duration, Instant, SystemTime};
 
 use anyhow::{anyhow, bail, Context, Result};
 use clap::{Parser, Subcommand};
-use pride_core::args::JobInvocation;
+use pride_core::args::{InvocationMode, JobInvocation};
 use pride_core::manifest::{sha256_reader, AppManifest};
 use pride_core::paths::{
-    discover_export_dir, reject_if_symlink, strip_windows_verbatim, JobWorkspace, PrideEnvironment,
-    ACTIVE_JOB_MARKER_NAME, LIFECYCLE_LOCK_NAME,
+    discover_export_dir, discover_export_dirs, reject_if_symlink, resolve_default_exporter,
+    strip_windows_verbatim, JobWorkspace, PrideEnvironment, ACTIVE_JOB_MARKER_NAME,
+    LIFECYCLE_LOCK_NAME,
 };
 use pride_core::process::{
     run_captured_status_with_env_and_timeout, run_captured_with_timeout, CHILD_ENV_SCRUB_LIST,
-    DEFAULT_EXPORT_TIMEOUT, DEFAULT_SELF_CHECK_TIMEOUT,
+    DEFAULT_EXPORT_TIMEOUT, DEFAULT_IMPORT_TIMEOUT, DEFAULT_SELF_CHECK_TIMEOUT,
 };
 use pride_core::{PrideError, DEFAULT_PRIDE_INPUT_ROOT};
 use pride_dicom::catalog::DicomCatalog;
@@ -34,6 +35,19 @@ use crate::engines::{execute_engine, is_supported_engine, EngineContext};
 const PACKAGE_MANIFEST_FILENAME: &str = "PACKAGE-MANIFEST.txt";
 const JOB_SUMMARY_FILENAME: &str = "job-summary.json";
 const JOB_SUMMARY_SCHEMA_VERSION: u32 = 1;
+/// Substrings emitted by Philips R12.2.0 `PrideImportExport_win_cs.exe` when an export or import
+/// fails despite returning exit code 0 (`Main` returns `void`).
+const LEGACY_EXPORTER_ERROR_MARKERS: &[&str] = &[
+    "command parameters not provided",
+    "pride export file information missing",
+    "invalid export path specified",
+    "invalid export/import file type",
+    "series instance uid not specified",
+    "not exist in database",
+    "unhandled exception",
+    "failed to export",
+    "failed to import",
+];
 
 #[derive(Debug, Parser)]
 #[command(
@@ -163,16 +177,13 @@ enum Command {
         /// Override PRIDE output root (for tests/offline staging).
         #[arg(long)]
         output_root: Option<PathBuf>,
-        /// Override PrideImportExport_win_cs.exe path (for tests/offline staging).
+        /// Override PrideImportExport_win_cs.exe path (for tests/offline staging or custom R12 installs).
         #[arg(long)]
         exporter: Option<PathBuf>,
-        /// PRIDE job GUID (workspace identifier).
-        guid: String,
-        /// Comma-separated SeriesInstanceUID list (no spaces).
-        series_uids: String,
-        /// Optional key=value command arguments forwarded from PRIDE XML.
-        #[arg(trailing_var_arg = true)]
-        options: Vec<String>,
+        /// PRIDE positional arguments: `<job-guid> <comma-separated-SeriesInstanceUIDs> [key=value ...]`
+        /// (modern PRIDE) or `<SeriesInstanceUID[:StudyUID]> [key=value ...]` (legacy R12.2.0 PRIDE).
+        #[arg(required = true, trailing_var_arg = true)]
+        pride_args: Vec<String>,
     },
 
     /// Replay a pre-exported DICOM directory offline on a workstation without PrideImportExport.
@@ -419,9 +430,7 @@ fn main() -> Result<()> {
             input_root,
             output_root,
             exporter,
-            guid,
-            series_uids,
-            options,
+            pride_args,
         } => {
             let abs_manifest = if manifest.is_absolute() {
                 manifest.clone()
@@ -451,7 +460,7 @@ fn main() -> Result<()> {
                 );
             }
 
-            let invocation = JobInvocation::parse(&guid, &series_uids, &options)?;
+            let invocation = JobInvocation::parse_cli_args(&pride_args)?;
             let resolved_options = loaded.resolve_options(&invocation)?;
 
             let mut env = PrideEnvironment::default();
@@ -461,12 +470,7 @@ fn main() -> Result<()> {
             if let Some(root) = output_root {
                 env.output_root = root;
             }
-            if let Some(exp) = exporter {
-                env.exporter = exp;
-            }
-            if !env.exporter.is_file() {
-                bail!("PRIDE exporter not found: {}", env.exporter.display());
-            }
+            env.exporter = resolve_default_exporter(exporter.as_deref(), invocation.mode)?;
 
             let job_start = Instant::now();
             let mut stage_timings_ms: BTreeMap<String, u64> = BTreeMap::new();
@@ -487,6 +491,12 @@ fn main() -> Result<()> {
 
             let workspace =
                 JobWorkspace::prepare(&env, &invocation.guid, &loaded.pride.work_dir_name)?;
+            println!(
+                "PRIDE job workspace: guid={} mode={} work_dir={}",
+                invocation.guid,
+                invocation.mode.as_str(),
+                workspace.work_dir.display()
+            );
             let _active_guard = ActiveJobGuard::create(&workspace.work_dir)?;
             if temp_sc_log.is_file() {
                 let _ = fs::copy(&temp_sc_log, workspace.work_dir.join("self-check.log"));
@@ -498,23 +508,41 @@ fn main() -> Result<()> {
                 let export_log = workspace.work_dir.join("pride-export.log");
                 let exporter_cli = strip_windows_verbatim(&env.exporter);
                 let input_dir_cli = strip_windows_verbatim(&workspace.input_dir);
+                let mut export_args: Vec<String> = vec![
+                    "-p".to_string(),
+                    input_dir_cli.to_string_lossy().into_owned(),
+                    "-t".to_string(),
+                    "DICOM".to_string(),
+                ];
+                match invocation.mode {
+                    InvocationMode::Guid => export_args.push(invocation.raw_series_uids.clone()),
+                    InvocationMode::LegacyRoid => {
+                        export_args.extend(invocation.export_identifiers.iter().cloned());
+                    }
+                }
                 run_captured_with_timeout(
                     &exporter_cli,
-                    [
-                        "-p",
-                        &input_dir_cli.to_string_lossy(),
-                        "-t",
-                        "DICOM",
-                        &invocation.raw_series_uids,
-                    ],
+                    &export_args,
                     &export_log,
                     Some(DEFAULT_EXPORT_TIMEOUT),
                 )
                 .context("exporting source DICOM via PrideImportExport")?;
+                if invocation.mode == InvocationMode::LegacyRoid {
+                    verify_legacy_dicom_export(&export_log)?;
+                }
                 stage_timings_ms.insert("export".to_string(), elapsed_ms(t_exp));
 
                 let t_probe = Instant::now();
-                let export_dir = discover_export_dir(&workspace.input_dir)?;
+                let export_dir = match invocation.mode {
+                    InvocationMode::Guid => discover_export_dir(&workspace.input_dir)?,
+                    InvocationMode::LegacyRoid => {
+                        let dirs = discover_export_dirs(
+                            &workspace.input_dir,
+                            invocation.series_uids.len(),
+                        )?;
+                        materialize_legacy_export_dirs(&dirs, &workspace.work_dir)?
+                    }
+                };
                 let (catalog, probe_report) =
                     validate_and_probe_export(&loaded, &invocation, &export_dir)?;
                 stage_timings_ms.insert("probe_and_validate".to_string(), elapsed_ms(t_probe));
@@ -533,13 +561,51 @@ fn main() -> Result<()> {
                 };
                 let outcome = execute_engine(&ctx)?;
                 stage_timings_ms.insert("engine".to_string(), elapsed_ms(t_eng));
+
+                if invocation.mode == InvocationMode::LegacyRoid && !outcome.published.is_empty() {
+                    let t_imp = Instant::now();
+                    let import_log = workspace.work_dir.join("pride-import.log");
+                    let output_dir_cli = strip_windows_verbatim(&workspace.output_dir);
+                    let mut import_args: Vec<String> = vec![
+                        "-p".to_string(),
+                        output_dir_cli.to_string_lossy().into_owned(),
+                        "-t".to_string(),
+                        "IMPDicom".to_string(),
+                    ];
+                    import_args.extend(invocation.export_identifiers.iter().cloned());
+                    run_captured_with_timeout(
+                        &exporter_cli,
+                        &import_args,
+                        &import_log,
+                        Some(DEFAULT_IMPORT_TIMEOUT),
+                    )
+                    .context(
+                        "importing derived DICOM via PrideImportExport \
+                         (check the Philips scanner database before rerunning to avoid duplicates)",
+                    )?;
+                    verify_legacy_dicom_import(
+                        &import_log,
+                        &workspace.output_dir,
+                        &workspace.derived_dir,
+                    )?;
+                    stage_timings_ms.insert("import".to_string(), elapsed_ms(t_imp));
+                }
+
                 Ok(outcome)
             })();
+
+            // Best-effort removal of an empty synthetic output directory on both success and
+            // pre-import failure (`remove_dir` never deletes non-empty directories, so failed
+            // imports still preserve unimported files for operator inspection).
+            if invocation.mode == InvocationMode::LegacyRoid {
+                let _ = fs::remove_dir(&workspace.output_dir);
+            }
 
             stage_timings_ms.insert("total".to_string(), elapsed_ms(job_start));
             write_job_summary(
                 &workspace.work_dir,
                 "run",
+                Some(invocation.mode.as_str()),
                 &loaded,
                 invocation.series_uids.len(),
                 pkg_manifest_sha,
@@ -552,6 +618,12 @@ fn main() -> Result<()> {
             let outcome = job_result?;
             if loaded.id == "probe" {
                 println!("Probe-only package completed; no derived DICOM published.");
+            } else if invocation.mode == InvocationMode::LegacyRoid {
+                println!(
+                    "App '{}' completed (legacy R12 mode); imported {} derived DICOM file(s) via IMPDicom.",
+                    loaded.id,
+                    outcome.published.len()
+                );
             } else {
                 println!(
                     "App '{}' completed; published {} derived DICOM file(s).",
@@ -674,6 +746,7 @@ fn main() -> Result<()> {
             write_job_summary(
                 &workspace.work_dir,
                 "replay",
+                None,
                 &loaded,
                 series_count,
                 pkg_manifest_sha,
@@ -733,6 +806,171 @@ fn reject_unreadable_or_malformed(dir: &Path, catalog: &DicomCatalog) -> Result<
         );
     }
     Ok(())
+}
+
+fn materialize_legacy_export_dirs(dirs: &[PathBuf], work_dir: &Path) -> Result<PathBuf> {
+    if dirs.is_empty() {
+        bail!("legacy PRIDE export produced zero DICOM_<id> directories");
+    }
+    if dirs.len() == 1 {
+        return Ok(dirs[0].clone());
+    }
+    let merged = work_dir.join("merged-export");
+    fs::create_dir(&merged).with_context(|| {
+        format!(
+            "creating legacy merged export directory {}",
+            merged.display()
+        )
+    })?;
+    for dir in dirs {
+        reject_if_symlink(dir)?;
+        let name = dir.file_name().ok_or_else(|| {
+            anyhow!(
+                "exported DICOM directory '{}' has no leaf name",
+                dir.display()
+            )
+        })?;
+        let dest = merged.join(name);
+        fs::create_dir(&dest)
+            .with_context(|| format!("creating merged export subdir {}", dest.display()))?;
+        copy_tree_no_symlinks(dir, &dest)?;
+    }
+    Ok(merged)
+}
+
+fn copy_tree_no_symlinks(src: &Path, dst: &Path) -> Result<()> {
+    let entries = fs::read_dir(src)
+        .with_context(|| format!("reading exported directory {}", src.display()))?;
+    let mut children = Vec::new();
+    for entry in entries {
+        let entry = entry
+            .with_context(|| format!("reading entry in exported directory {}", src.display()))?;
+        children.push(entry.path());
+    }
+    children.sort();
+
+    for path in children {
+        let meta = fs::symlink_metadata(&path)
+            .with_context(|| format!("inspecting exported entry {}", path.display()))?;
+        if meta.file_type().is_symlink() {
+            return Err(PrideError::SymlinkRefused { path }.into());
+        }
+        let name = path
+            .file_name()
+            .ok_or_else(|| anyhow!("exported entry '{}' has no filename", path.display()))?;
+        let target = dst.join(name);
+        if meta.file_type().is_dir() {
+            fs::create_dir(&target)
+                .with_context(|| format!("creating merged subdirectory {}", target.display()))?;
+            copy_tree_no_symlinks(&path, &target)?;
+        } else if meta.file_type().is_file() {
+            let mut reader = File::open(&path)
+                .with_context(|| format!("opening exported file {}", path.display()))?;
+            let mut writer = OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&target)
+                .with_context(|| format!("creating merged copy {}", target.display()))?;
+            std::io::copy(&mut reader, &mut writer)
+                .with_context(|| format!("copying {} -> {}", path.display(), target.display()))?;
+        } else {
+            bail!(
+                "refusing non-regular entry in exported DICOM directory: {}",
+                path.display()
+            );
+        }
+    }
+    Ok(())
+}
+
+fn find_legacy_exporter_error_marker(log_path: &Path) -> Result<Option<&'static str>> {
+    let raw_log = fs::read(log_path)
+        .with_context(|| format!("reading legacy PRIDE log {}", log_path.display()))?;
+    let log_lower = String::from_utf8_lossy(&raw_log).to_ascii_lowercase();
+    for marker in LEGACY_EXPORTER_ERROR_MARKERS {
+        if log_lower.contains(marker) {
+            return Ok(Some(marker));
+        }
+    }
+    Ok(None)
+}
+
+fn verify_legacy_dicom_export(export_log: &Path) -> Result<()> {
+    if let Some(marker) = find_legacy_exporter_error_marker(export_log)? {
+        bail!(
+            "exporting source DICOM via PrideImportExport reported '{marker}' (see {})",
+            export_log.display()
+        );
+    }
+    Ok(())
+}
+
+fn verify_legacy_dicom_import(
+    import_log: &Path,
+    output_dir: &Path,
+    derived_dir: &Path,
+) -> Result<()> {
+    let matched_marker = find_legacy_exporter_error_marker(import_log)?;
+
+    let mut remaining = 0usize;
+    match fs::read_dir(output_dir) {
+        Ok(entries) => {
+            for entry in entries {
+                let entry = entry.with_context(|| {
+                    format!(
+                        "inspecting output directory {} after legacy import",
+                        output_dir.display()
+                    )
+                })?;
+                let path = entry.path();
+                let ft = entry.file_type().with_context(|| {
+                    format!(
+                        "inspecting remaining entry {} after legacy import",
+                        path.display()
+                    )
+                })?;
+                if ft.is_symlink() {
+                    return Err(PrideError::SymlinkRefused { path }.into());
+                }
+                remaining += 1;
+            }
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+        Err(err) => {
+            return Err(err).with_context(|| {
+                format!(
+                    "inspecting output directory {} after legacy import",
+                    output_dir.display()
+                )
+            });
+        }
+    }
+
+    match (matched_marker, remaining) {
+        (Some(marker), 0) => bail!(
+            "importing derived DICOM via PrideImportExport: import status ambiguous \
+             (log matched '{marker}' but {} was cleared); check the Philips scanner database \
+             before rerunning to avoid duplicate imports (see {}; retained copies remain in {})",
+            output_dir.display(),
+            import_log.display(),
+            derived_dir.display()
+        ),
+        (Some(marker), n) => bail!(
+            "importing derived DICOM via PrideImportExport reported '{marker}' and left {n} \
+             unimported entry/entries in {} (see {}; retained derived DICOMs remain in {})",
+            output_dir.display(),
+            import_log.display(),
+            derived_dir.display()
+        ),
+        (None, n) if n > 0 => bail!(
+            "importing derived DICOM via PrideImportExport exited 0 but left {n} \
+             unimported entry/entries in {} (see {}; retained derived DICOMs remain in {})",
+            output_dir.display(),
+            import_log.display(),
+            derived_dir.display()
+        ),
+        (None, _) => Ok(()),
+    }
 }
 
 fn materialize_replay_input_if_subset(
@@ -1862,7 +2100,10 @@ fn classify_failure_code(err: &anyhow::Error) -> &'static str {
                 PrideError::ProcessFailed { .. } => "process_failed",
                 PrideError::DirectoryNotClean { .. } => "workspace_not_clean",
                 PrideError::SymlinkRefused { .. } => "symlink_refused",
-                PrideError::UnexpectedExportCount { .. } => "export_dir_mismatch",
+                PrideError::UnexpectedExportCount { .. }
+                | PrideError::UnexpectedExportSet { .. } => "export_dir_mismatch",
+                PrideError::ExporterNotFound { .. }
+                | PrideError::InvalidExporterOverride { .. } => "exporter_not_found",
                 PrideError::PublishValidationFailed { .. } => "publish_validation_failed",
                 PrideError::NoDerivedDicoms { .. } => "no_derived_dicoms",
                 PrideError::RoleAssignment { .. } => "role_assignment_failed",
@@ -1873,6 +2114,8 @@ fn classify_failure_code(err: &anyhow::Error) -> &'static str {
     let msg = format!("{err:#}").to_ascii_lowercase();
     if msg.contains("exporting source dicom") {
         "export_failed"
+    } else if msg.contains("importing derived dicom") {
+        "import_failed"
     } else if msg.contains("source integrity preflight") {
         "source_preflight_failed"
     } else if msg.contains("refusing to publish") {
@@ -1902,6 +2145,7 @@ fn detect_role_override_requested(
 fn write_job_summary(
     work_dir: &Path,
     mode: &str,
+    invocation_mode: Option<&str>,
     manifest: &AppManifest,
     input_series_count: usize,
     package_manifest_sha256: Option<String>,
@@ -1915,6 +2159,7 @@ fn write_job_summary(
         Ok(ok) => serde_json::json!({
             "schema_version": JOB_SUMMARY_SCHEMA_VERSION,
             "mode": mode,
+            "invocation_mode": invocation_mode,
             "app_id": manifest.id,
             "app_version": manifest.version,
             "status": "succeeded",
@@ -1949,6 +2194,7 @@ fn write_job_summary(
             serde_json::json!({
                 "schema_version": JOB_SUMMARY_SCHEMA_VERSION,
                 "mode": mode,
+                "invocation_mode": invocation_mode,
                 "app_id": manifest.id,
                 "app_version": manifest.version,
                 "status": "failed",
@@ -2821,5 +3067,121 @@ mod tests {
             format!("{err:#}").contains("refusing to overwrite"),
             "expected overwrite refusal, got: {err:#}"
         );
+    }
+
+    #[test]
+    fn materialize_legacy_export_dirs_merges_multiple_series_without_collision() {
+        let temp = tempfile::tempdir().unwrap();
+        let work_dir = temp.path().join("work");
+        fs::create_dir_all(&work_dir).unwrap();
+        let d1 = temp.path().join("DICOM_1001");
+        let d2 = temp.path().join("DICOM_1002");
+        fs::create_dir_all(d1.join("DICOM").join("00001")).unwrap();
+        fs::create_dir_all(d2.join("DICOM").join("00001")).unwrap();
+        fs::write(d1.join("DICOM").join("00001").join("IM_0001"), b"s1").unwrap();
+        fs::write(d2.join("DICOM").join("00001").join("IM_0001"), b"s2").unwrap();
+
+        // Single directory is returned directly with no copy.
+        let single = materialize_legacy_export_dirs(std::slice::from_ref(&d1), &work_dir).unwrap();
+        assert_eq!(single, d1);
+        assert!(!work_dir.join("merged-export").exists());
+
+        // Multiple directories are merged into distinct subtrees under work_dir/merged-export.
+        let merged = materialize_legacy_export_dirs(&[d1, d2], &work_dir).unwrap();
+        assert_eq!(merged, work_dir.join("merged-export"));
+        assert_eq!(
+            fs::read(
+                merged
+                    .join("DICOM_1001")
+                    .join("DICOM")
+                    .join("00001")
+                    .join("IM_0001")
+            )
+            .unwrap(),
+            b"s1"
+        );
+        assert_eq!(
+            fs::read(
+                merged
+                    .join("DICOM_1002")
+                    .join("DICOM")
+                    .join("00001")
+                    .join("IM_0001")
+            )
+            .unwrap(),
+            b"s2"
+        );
+    }
+
+    #[test]
+    fn verify_legacy_dicom_import_catches_silent_exit_zero_failures() {
+        let temp = tempfile::tempdir().unwrap();
+        let out_dir = temp.path().join("out");
+        let derived_dir = temp.path().join("derived");
+        let log_path = temp.path().join("pride-import.log");
+        fs::create_dir_all(&out_dir).unwrap();
+        fs::create_dir_all(&derived_dir).unwrap();
+
+        // Clean log + empty output dir (cleared by UpdateImportedStatus) succeeds.
+        fs::write(&log_path, b"Pride Import-Store Completed\n").unwrap();
+        verify_legacy_dicom_import(&log_path, &out_dir, &derived_dir).unwrap();
+
+        // Marker matched while output dir is empty reports ambiguous status (warn against dupes).
+        fs::write(
+            &log_path,
+            b"Invalid export/import file type is specified.\n",
+        )
+        .unwrap();
+        let err = verify_legacy_dicom_import(&log_path, &out_dir, &derived_dir).unwrap_err();
+        assert_eq!(classify_failure_code(&err), "import_failed");
+        assert!(format!("{err:#}").contains("import status ambiguous"));
+
+        // Marker matched while files remain reports definite failure.
+        fs::write(out_dir.join("S01_IM_0001.dcm"), b"dcm").unwrap();
+        let err_both = verify_legacy_dicom_import(&log_path, &out_dir, &derived_dir).unwrap_err();
+        assert_eq!(classify_failure_code(&err_both), "import_failed");
+        assert!(format!("{err_both:#}").contains("left 1 unimported"));
+
+        // Clean log + unimported files left in output_dir fails closed.
+        fs::write(&log_path, b"").unwrap();
+        let err2 = verify_legacy_dicom_import(&log_path, &out_dir, &derived_dir).unwrap_err();
+        assert_eq!(classify_failure_code(&err2), "import_failed");
+        assert!(format!("{err2:#}").contains("left 1 unimported"));
+
+        // Silent exit-0 export error marker is caught cleanly before export dir discovery.
+        let exp_log = temp.path().join("pride-export.log");
+        fs::write(
+            &exp_log,
+            b"Specified series instance uid not exist in database.\n",
+        )
+        .unwrap();
+        let exp_err = verify_legacy_dicom_export(&exp_log).unwrap_err();
+        assert_eq!(classify_failure_code(&exp_err), "export_failed");
+        assert!(format!("{exp_err:#}").contains("not exist in database"));
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+
+            // Symlink inside merged-export source must be refused.
+            let bad_src = temp.path().join("DICOM_9001");
+            let bad_src2 = temp.path().join("DICOM_9002");
+            let bad_work = temp.path().join("sym_work");
+            fs::create_dir_all(&bad_src).unwrap();
+            fs::create_dir_all(&bad_src2).unwrap();
+            fs::create_dir_all(&bad_work).unwrap();
+            symlink(&log_path, bad_src.join("evil.dcm")).unwrap();
+            let sym_err =
+                materialize_legacy_export_dirs(&[bad_src, bad_src2], &bad_work).unwrap_err();
+            assert_eq!(classify_failure_code(&sym_err), "symlink_refused");
+
+            // Symlink left inside output_dir after import must be refused.
+            let sym_out = temp.path().join("sym_out");
+            fs::create_dir_all(&sym_out).unwrap();
+            symlink(&log_path, sym_out.join("link.dcm")).unwrap();
+            let imp_sym_err =
+                verify_legacy_dicom_import(&log_path, &sym_out, &derived_dir).unwrap_err();
+            assert_eq!(classify_failure_code(&imp_sym_err), "symlink_refused");
+        }
     }
 }

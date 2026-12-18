@@ -22,6 +22,33 @@ sub safe_guid_from_args {
     return undef;
 }
 
+sub is_valid_dicom_uid {
+    my ($uid) = @_;
+    return 0 unless defined $uid && length($uid) >= 3 && length($uid) <= 64;
+    my @arcs = split /\./, $uid, -1;
+    return 0 unless @arcs >= 2;
+    for my $arc (@arcs) {
+        return 0 unless $arc =~ /\A[0-9]+\z/;
+        return 0 if length($arc) > 1 && substr($arc, 0, 1) eq '0';
+    }
+    return 1;
+}
+
+sub is_legacy_roid_arg {
+    my ($raw) = @_;
+    return 0 unless defined $raw && length($raw) && $raw !~ /\s/;
+    my @items = split /,/, $raw, -1;
+    return 0 unless @items >= 1;
+    for my $item (@items) {
+        my @parts = split /:/, $item, -1;
+        return 0 unless @parts == 1 || @parts == 2;
+        for my $part (@parts) {
+            return 0 unless is_valid_dicom_uid($part);
+        }
+    }
+    return 1;
+}
+
 sub utc_timestamp {
     return strftime('%Y-%m-%dT%H:%M:%SZ', gmtime());
 }
@@ -34,6 +61,11 @@ sub resolve_pride_input_root {
         return $override;
     }
     return $DEFAULT_PRIDE_INPUT_ROOT;
+}
+
+sub legacy_log_filename {
+    my $compact_ts = strftime('%Y%m%dT%H%M%SZ', gmtime());
+    return "pride-launch-legacy-$compact_ts-$$.log";
 }
 
 # Walk the target path and all existing ancestor directories to refuse symlinks.
@@ -79,15 +111,25 @@ sub resolve_log_path {
     }
 
     my $input_root = resolve_pride_input_root();
-    if (defined $guid && ($^O eq 'MSWin32' || (defined $ENV{PRIDE_INPUT_ROOT} && length $ENV{PRIDE_INPUT_ROOT}))) {
-        assert_no_symlink_path($input_root, 'PRIDE input root');
-        my $guid_dir = File::Spec->catdir($input_root, $guid);
-        assert_no_symlink_path($guid_dir, 'GUID directory');
-        eval { make_path($guid_dir); };
-        if (!-l $guid_dir && -d $guid_dir && -w $guid_dir) {
-            my $candidate = File::Spec->catfile($guid_dir, 'pride-launch.log');
-            assert_no_symlink_path($candidate, 'PRIDE launch log');
-            return $candidate;
+    if ($^O eq 'MSWin32' || (defined $ENV{PRIDE_INPUT_ROOT} && length $ENV{PRIDE_INPUT_ROOT})) {
+        if (defined $guid) {
+            assert_no_symlink_path($input_root, 'PRIDE input root');
+            my $guid_dir = File::Spec->catdir($input_root, $guid);
+            assert_no_symlink_path($guid_dir, 'GUID directory');
+            eval { make_path($guid_dir); };
+            if (!-l $guid_dir && -d $guid_dir && -w $guid_dir) {
+                my $candidate = File::Spec->catfile($guid_dir, 'pride-launch.log');
+                assert_no_symlink_path($candidate, 'PRIDE launch log');
+                return $candidate;
+            }
+        } elsif (@args >= 1 && is_legacy_roid_arg($args[0])) {
+            assert_no_symlink_path($input_root, 'PRIDE input root');
+            eval { make_path($input_root); };
+            if (!-l $input_root && -d $input_root && -w $input_root) {
+                my $candidate = File::Spec->catfile($input_root, legacy_log_filename());
+                assert_no_symlink_path($candidate, 'PRIDE launch log');
+                return $candidate;
+            }
         }
     }
 
@@ -106,7 +148,8 @@ sub run_trampoline {
     my $manifest = File::Spec->catfile($bin_dir, 'app.toml');
 
     die "Usage: $0 <job-guid> <comma-separated-SeriesInstanceUIDs> [key=value ...]\n"
-        unless @args >= 2;
+        . "       or (R12.2.0 legacy): $0 <SeriesInstanceUID[:StudyUID]> [key=value ...]\n"
+        unless @args >= 2 || (@args == 1 && is_legacy_roid_arg($args[0]));
     die "Required runner not found: $runner\n"     unless -f $runner;
     die "Required manifest not found: $manifest\n" unless -f $manifest;
 
