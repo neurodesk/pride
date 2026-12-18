@@ -10,6 +10,11 @@ use Test::More;
 my $script = File::Spec->catfile($Bin, '..', 'perl', 'pride-launch.pl');
 require $script;
 
+# Isolate tests from host environment overrides.
+local $ENV{PRIDE_INPUT_ROOT};
+local $ENV{PRIDE_LOG_DIR};
+local $ENV{PRIDE_EXPORTER};
+
 # 1. Per-GUID log path stays outside the installation directory (supports read-only installs).
 my $log_dir_guard = tempdir(CLEANUP => 1);
 my $log_dir = realpath($log_dir_guard);
@@ -280,6 +285,59 @@ END_SPAWNER
     like($start_content, qr/^runner-stdin-devnull=1$/m, 'runner stdin is devnull, not launcher script');
     like($start_content, qr/^runner-stdout-ok$/m, 'runner stdout reaches launch log after pre-closed startup');
     like($start_content, qr/^runner-stderr-ok$/m, 'runner stderr reaches launch log after pre-closed startup');
+}
+
+# 10. Legacy R12.2.0 ROID detection, single-arg launch, and per-launch legacy log path.
+{
+    my $roid = '1.3.46.670589.11.23033.5.0.22960.20260805095057901:1.3.46.670589.54.2.31538524814160961356.27538523734151655651';
+    ok(is_legacy_roid_arg($roid), 'accepts Philips R12.2.0 colon-delimited ROID');
+    ok(is_legacy_roid_arg('1.3.46.1'), 'accepts bare DICOM SeriesInstanceUID');
+    ok(is_legacy_roid_arg('1.3.46.1:1.3.46.9,1.3.46.2:1.3.46.9'), 'accepts comma-separated legacy ROIDs');
+    ok(!is_legacy_roid_arg('only-guid'), 'does not misclassify GUID as legacy ROID');
+    ok(!is_legacy_roid_arg('../bad'), 'rejects path traversal as legacy ROID');
+    ok(!is_legacy_roid_arg('1.2.03:1.2.4'), 'rejects leading-zero OID arc in legacy ROID');
+    ok(!is_legacy_roid_arg('1.2.3:1.2.4:1.2.5'), 'rejects triple-colon legacy ROID');
+    ok(!is_legacy_roid_arg('1.2.3 1.2.4'), 'rejects whitespace in legacy ROID');
+
+    my $legacy_root_guard = tempdir(CLEANUP => 1);
+    my $legacy_root = realpath($legacy_root_guard);
+    local $ENV{PRIDE_LOG_DIR};
+    local $ENV{PRIDE_INPUT_ROOT} = $legacy_root;
+    my $legacy_log = resolve_log_path($roid);
+    my $legacy_prefix = quotemeta(File::Spec->catfile($legacy_root, 'pride-launch-legacy-'));
+    like(
+        $legacy_log,
+        qr/\A${legacy_prefix}\d{8}T\d{6}Z-\Q$$\E\.log\z/,
+        'places per-launch legacy R12.2.0 log (timestamp + PID) under PRIDE_INPUT_ROOT'
+    );
+
+    SKIP: {
+        skip 'Unix executable stub test skipped on MSWin32', 4 if $^O eq 'MSWin32';
+        local $ENV{PRIDE_INPUT_ROOT};
+        is(run_trampoline($bundle_dir, $roid), 0, 'accepts single-argument legacy R12.2.0 ROID invocation');
+        open my $cf_leg, '<', $capture_path or die "Cannot read $capture_path: $!";
+        my @got_leg = map { chomp; $_ } <$cf_leg>;
+        close $cf_leg;
+        is_deeply(
+            \@got_leg,
+            ['run', '--manifest', $manifest, '--', $roid],
+            'forwards single legacy ROID verbatim after -- terminator'
+        );
+
+        is(
+            run_trampoline($bundle_dir, $roid, ' '),
+            0,
+            'accepts legacy ROID with blank CommandArguments placeholder'
+        );
+        open my $cf_exp, '<', $capture_path or die "Cannot read $capture_path: $!";
+        my @got_exp = map { chomp; $_ } <$cf_exp>;
+        close $cf_exp;
+        is_deeply(
+            \@got_exp,
+            ['run', '--manifest', $manifest, '--', $roid, ' '],
+            'forwards legacy ROID and blank trailing placeholder verbatim without mangling PRIDE_EXPORTER'
+        );
+    }
 }
 
 done_testing();

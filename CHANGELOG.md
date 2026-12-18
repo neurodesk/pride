@@ -6,6 +6,13 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Added
+
+- **Philips R12.2.0 legacy PRIDE compatibility (`crates/pride-core`, `crates/pride-dicom`, `crates/pride-runner`, `perl/pride-launch.pl`)**
+  - Automatic detection of legacy R12.2.0 ROID invocations (`<SeriesInstanceUID[:StudyUID]> [key=value ...]`, including single-argument launches and blank `" "` `<CommandArguments>` placeholders) alongside the existing modern `<job-guid> <comma-separated-SeriesInstanceUIDs>` contract.
+  - Mode-scoped exporter discovery with absolute-path `PRIDE_EXPORTER` / `--exporter` override support: modern GUID mode resolves `Mipnet91x64\PrideImportExport_win_cs.exe`, while legacy ROID mode also discovers standalone `G:\Pride\Tools\PrideImportExport\PrideImportExport_win_cs.exe` and `E:\Research\Pride\Tools\PrideImportExport\PrideImportExport_win_cs.exe` (handling Windows drive-not-ready errors cleanly).
+  - Multi-series legacy export discovery & symlink-safe `merged-export` staging, pre-validation `ProtocolName` stamping (from `SeriesDescription`, max 58 chars) on private staged copies so Philips `IMPDicom`'s `PRIDE-<ProtocolName>` renaming stays distinct per series, explicit `-t IMPDicom` re-import with `DEFAULT_IMPORT_TIMEOUT` and silent exit-0 failure / ambiguous-status detection, per-launch legacy trampoline logs (`pride-launch-legacy-<timestamp>-<pid>.log`), and empty synthetic output directory cleanup.
+
 ## [0.1.0] - 2026-12-02
 
 ### Added

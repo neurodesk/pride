@@ -19,9 +19,18 @@ use thiserror::Error;
 pub const DEFAULT_PRIDE_INPUT_ROOT: &str = r"G:\Pride\PrideInternalInputseries";
 /// Default PRIDE output series root on Philips scanner consoles.
 pub const DEFAULT_PRIDE_OUTPUT_ROOT: &str = r"G:\Pride\PrideInternalOutputseries";
-/// Default Philips PRIDE DICOM import/export utility path.
+/// Default Philips PRIDE DICOM import/export utility path (R11.1+ / R12.2.2+ Mipnet91x64).
 pub const DEFAULT_PRIDE_EXPORTER: &str =
     r"C:\Program Files (x86)\PMS\Mipnet91x64\PrideImportExport_win_cs.exe";
+/// Fallback standalone Philips PRIDE import/export utility paths used on R12.2.0 consoles
+/// where `Mipnet91x64` ships only `pridexmlleacher_win_cs.exe`.
+pub const FALLBACK_PRIDE_EXPORTERS: &[&str] = &[
+    r"G:\Pride\Tools\PrideImportExport\PrideImportExport_win_cs.exe",
+    r"E:\Research\Pride\Tools\PrideImportExport\PrideImportExport_win_cs.exe",
+];
+/// Environment variable permitting a site-level override of the Philips PRIDE exporter path
+/// outside the `PACKAGE-MANIFEST.txt`-pinned installation directory.
+pub const PRIDE_EXPORTER_ENV_VAR: &str = "PRIDE_EXPORTER";
 /// Maximum allowed PRIDE job GUID length (matches `perl/pride-launch.pl`).
 pub const MAX_GUID_LEN: usize = 64;
 
@@ -87,6 +96,22 @@ pub enum PrideError {
     #[error("expected exactly one DICOM_<id> export directory under '{root}', found {found}")]
     UnexpectedExportCount { root: PathBuf, found: usize },
 
+    /// Export produced zero or more `DICOM_<id>` subdirectories than requested series in legacy mode.
+    #[error("expected between 1 and {max_expected} DICOM_<id> export directories under '{root}', found {found}")]
+    UnexpectedExportSet {
+        root: PathBuf,
+        max_expected: usize,
+        found: usize,
+    },
+
+    /// No usable Philips PRIDE exporter executable was found at explicit or default paths.
+    #[error("PRIDE exporter not found (searched: {searched}); set {env_var} or pass --exporter", searched = format_path_list(searched), env_var = PRIDE_EXPORTER_ENV_VAR)]
+    ExporterNotFound { searched: Vec<PathBuf> },
+
+    /// Invalid explicit `--exporter` or `PRIDE_EXPORTER` override value.
+    #[error("invalid PRIDE exporter override '{value}': {reason}")]
+    InvalidExporterOverride { value: String, reason: String },
+
     /// Required binary, model, or configuration file is missing.
     #[error("required asset not found: '{path}'")]
     MissingAsset { path: PathBuf },
@@ -141,3 +166,11 @@ pub enum PrideError {
 
 /// Convenience result alias for `pride-core`.
 pub type Result<T> = std::result::Result<T, PrideError>;
+
+fn format_path_list(paths: &[PathBuf]) -> String {
+    paths
+        .iter()
+        .map(|p| p.display().to_string())
+        .collect::<Vec<_>>()
+        .join(", ")
+}

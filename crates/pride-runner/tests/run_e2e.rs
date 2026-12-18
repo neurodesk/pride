@@ -1400,3 +1400,619 @@ fn qiba_msk_cli_self_check_replay_and_parity_verification_e2e() {
         assert!(!bad_parity_out.exists());
     }
 }
+
+#[test]
+fn run_e2e_legacy_r12_roid_mode_supports_env_exporter_and_multi_dir_export() {
+    let temp = tempfile::tempdir().unwrap();
+    let bundle_dir = temp.path().join("bundle");
+    let input_root = temp.path().join("pride-in");
+    let output_root = temp.path().join("pride-out");
+    let fixture1 = temp.path().join("series1.dcm");
+    let fixture2 = temp.path().join("series2.dcm");
+    let calls_log = temp.path().join("exporter-calls.txt");
+    fs::create_dir_all(&bundle_dir).unwrap();
+    fs::create_dir_all(&input_root).unwrap();
+    fs::create_dir_all(&output_root).unwrap();
+
+    let study_uid = "1.3.46.670589.54.2.1000";
+    let series1_uid = "1.3.46.670589.11.23033.5.0.1001";
+    let series2_uid = "1.3.46.670589.11.23033.5.0.1002";
+    let roid1 = format!("{series1_uid}:{study_uid}");
+    let roid2 = format!("{series2_uid}:{study_uid}");
+    write_minimal_classic_mr(&fixture1, study_uid, series1_uid, "2.25.81001");
+    write_minimal_classic_mr(&fixture2, study_uid, series2_uid, "2.25.81002");
+
+    let probe_manifest_src = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("..")
+        .join("..")
+        .join("apps")
+        .join("probe")
+        .join("app.toml");
+    let bundle_manifest = bundle_dir.join("app.toml");
+    fs::copy(&probe_manifest_src, &bundle_manifest).unwrap();
+    let manifest_sha = sha256_file(&bundle_manifest).unwrap().to_ascii_uppercase();
+    fs::write(
+        bundle_dir.join("PACKAGE-MANIFEST.txt"),
+        format!(
+            "Neurodesk PRIDE package: probe\nCommit: test\n\nSHA-256  path\n{manifest_sha}  app.toml\n"
+        ),
+    )
+    .unwrap();
+
+    // Stub standalone PrideImportExport creating one DICOM_<id> folder per exported series.
+    #[cfg(unix)]
+    let exporter_path = {
+        use std::os::unix::fs::PermissionsExt;
+        let p = temp.path().join("legacy-exporter.sh");
+        fs::write(
+            &p,
+            format!(
+                "#!/bin/sh\nset -eu\nprintf '%s\\n' \"$*\" >> \"{}\"\nmkdir -p \"$2/DICOM_1001/DICOM/00001\" \"$2/DICOM_1002/DICOM/00001\"\ncp \"{}\" \"$2/DICOM_1001/DICOM/00001/IM_0001.dcm\"\ncp \"{}\" \"$2/DICOM_1002/DICOM/00001/IM_0001.dcm\"\n",
+                calls_log.display(),
+                fixture1.display(),
+                fixture2.display()
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(&p, fs::Permissions::from_mode(0o755)).unwrap();
+        p
+    };
+    #[cfg(windows)]
+    let exporter_path = {
+        let p = temp.path().join("legacy-exporter.cmd");
+        fs::write(
+            &p,
+            format!(
+                "@echo off\r\necho %*>>\"{}\"\r\nmkdir \"%~2\\DICOM_1001\\DICOM\\00001\"\r\nmkdir \"%~2\\DICOM_1002\\DICOM\\00001\"\r\ncopy /Y \"{}\" \"%~2\\DICOM_1001\\DICOM\\00001\\IM_0001.dcm\" > NUL\r\ncopy /Y \"{}\" \"%~2\\DICOM_1002\\DICOM\\00001\\IM_0001.dcm\" > NUL\r\n",
+                calls_log.display(),
+                fixture1.display(),
+                fixture2.display()
+            ),
+        )
+        .unwrap();
+        p
+    };
+
+    let runner = env!("CARGO_BIN_EXE_pride-runner");
+    let out = Command::new(runner)
+        .env("PRIDE_EXPORTER", &exporter_path)
+        .args([
+            "run",
+            "--manifest",
+            bundle_manifest.to_str().unwrap(),
+            "--input-root",
+            input_root.to_str().unwrap(),
+            "--output-root",
+            output_root.to_str().unwrap(),
+            "--",
+            &roid1,
+            &roid2,
+            " ",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "expected legacy R12 multi-series probe run to succeed:\nstdout={}\nstderr={}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    // Exporter must be called exactly once (-t DICOM with both ROIDs; NO -t IMPDicom for probe).
+    let calls_raw = fs::read_to_string(&calls_log).unwrap();
+    let calls: Vec<&str> = calls_raw.lines().collect();
+    assert_eq!(calls.len(), 1, "expected only export call, got: {calls:?}");
+    assert!(calls[0].contains("-t DICOM"));
+    assert!(calls[0].contains(&roid1));
+    assert!(calls[0].contains(&roid2));
+
+    // Discover the synthesized legacy-* GUID workspace under input_root.
+    let guid_dirs: Vec<_> = fs::read_dir(&input_root)
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .filter(|p| p.is_dir())
+        .collect();
+    assert_eq!(guid_dirs.len(), 1);
+    let guid_name = guid_dirs[0].file_name().unwrap().to_string_lossy();
+    assert!(
+        guid_name.starts_with("legacy-"),
+        "expected legacy-* workspace, got {guid_name}"
+    );
+    let work_dir = guid_dirs[0].join("probe-work");
+    assert!(work_dir.join("merged-export").is_dir());
+    assert!(work_dir.join("dicom-probe.json").is_file());
+    assert!(!work_dir.join("pride-import.log").exists());
+
+    let summary: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(work_dir.join("job-summary.json")).unwrap())
+            .unwrap();
+    assert_eq!(summary["status"], "succeeded");
+    assert_eq!(summary["invocation_mode"], "legacy_roid");
+    assert_eq!(summary["input_series_count"], 2);
+    // Stdout must trace the synthesized legacy-* GUID and work directory.
+    let stdout_text = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        stdout_text.contains(&format!("guid={guid_name}")),
+        "expected stdout to report legacy workspace guid, got: {stdout_text}"
+    );
+    // Empty synthetic output directory must be cleaned up after completion.
+    assert!(!output_root.join(guid_name.as_ref()).exists());
+}
+
+#[test]
+fn run_e2e_legacy_r12_roid_mode_stamps_protocol_name_and_invokes_impdicom() {
+    use dicom::core::Tag;
+    use dicom::object::open_file;
+    use pride_core::manifest::AppManifest;
+
+    let temp = tempfile::tempdir().unwrap();
+    let repo_root = Path::new(env!("CARGO_MANIFEST_DIR")).join("..").join("..");
+    let bundle_dir = temp.path().join("qiba-bundle");
+    let models_dir = bundle_dir.join("models");
+    let input_root = temp.path().join("pride-in");
+    let output_root = temp.path().join("pride-out");
+    let captured_import_dir = temp.path().join("imported-snapshot");
+    let calls_log = temp.path().join("exporter-calls.txt");
+    let silent_fail_sentinel = temp.path().join("force-silent-import-fail");
+    let dess_src_dir = temp.path().join("dess-src");
+    let mapss_src_dir = temp.path().join("mapss-src");
+    fs::create_dir_all(&models_dir).unwrap();
+    fs::create_dir_all(&input_root).unwrap();
+    fs::create_dir_all(&output_root).unwrap();
+    fs::create_dir_all(&captured_import_dir).unwrap();
+    fs::create_dir_all(&dess_src_dir).unwrap();
+    fs::create_dir_all(&mapss_src_dir).unwrap();
+
+    // Stage pure-Rust qiba-msk bundle (runs natively on both Linux and Windows with zero external CLIs).
+    let onnx_path = models_dir.join("goyal_sagittal.onnx");
+    fs::write(
+        &onnx_path,
+        pride_qiba::onnx::build_synthetic_test_onnx_model(),
+    )
+    .unwrap();
+    let onnx_sha = sha256_file(&onnx_path).unwrap();
+    fs::write(
+        models_dir.join("DOSMA.LICENSE"),
+        "GNU GENERAL PUBLIC LICENSE Version 3 (test fixture)\n",
+    )
+    .unwrap();
+    let src_manifest = repo_root.join("apps").join("qiba-msk").join("app.toml");
+    let mut raw_toml: String = fs::read_to_string(&src_manifest)
+        .unwrap()
+        .lines()
+        .map(|line| {
+            if line.trim_start().starts_with("file_sha256") {
+                format!("file_sha256 = \"{onnx_sha}\"")
+            } else if line.trim_start().starts_with("min_free_ram_mib") {
+                "min_free_ram_mib = 1".to_string()
+            } else {
+                line.to_string()
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    raw_toml.push('\n');
+    let bundle_toml = bundle_dir.join("app.toml");
+    fs::write(&bundle_toml, raw_toml).unwrap();
+    AppManifest::load(&bundle_toml).unwrap();
+
+    let mut pkg_lines = vec![
+        "Neurodesk PRIDE package: qiba-msk".to_string(),
+        "Commit: test".to_string(),
+        String::new(),
+        "SHA-256  path".to_string(),
+    ];
+    for rel in [
+        "app.toml",
+        "models/DOSMA.LICENSE",
+        "models/goyal_sagittal.onnx",
+    ] {
+        let sha = sha256_file(&bundle_dir.join(rel))
+            .unwrap()
+            .to_ascii_uppercase();
+        pkg_lines.push(format!("{sha}  {rel}"));
+    }
+    fs::write(
+        bundle_dir.join("PACKAGE-MANIFEST.txt"),
+        pkg_lines.join("\n") + "\n",
+    )
+    .unwrap();
+
+    // Build minimal synthetic Philips DESS + MAPSS T1rho series (distinct original ProtocolNames).
+    #[allow(clippy::too_many_arguments)]
+    fn write_qiba_slice(
+        path: &Path,
+        study_uid: &str,
+        series_uid: &str,
+        series_desc: &str,
+        proto_name: &str,
+        for_uid: &str,
+        sop_uid: &str,
+        rows: u16,
+        cols: u16,
+        pixel_mm: f64,
+        slice_z: f64,
+        thickness_mm: f64,
+        tsl_ms: Option<f64>,
+        te_ms: f64,
+        scale_slope: f64,
+        pixels: Vec<u16>,
+    ) {
+        let mut obj = InMemDicomObject::new_empty();
+        let put = |o: &mut InMemDicomObject, tag, vr, val: String| {
+            o.put_element(DataElement::new(tag, vr, PrimitiveValue::from(val)));
+        };
+        put(
+            &mut obj,
+            tags::SOP_CLASS_UID,
+            VR::UI,
+            CLASSIC_MR_IMAGE_STORAGE.to_string(),
+        );
+        put(
+            &mut obj,
+            tags::SOP_INSTANCE_UID,
+            VR::UI,
+            sop_uid.to_string(),
+        );
+        put(
+            &mut obj,
+            tags::STUDY_INSTANCE_UID,
+            VR::UI,
+            study_uid.to_string(),
+        );
+        put(
+            &mut obj,
+            tags::SERIES_INSTANCE_UID,
+            VR::UI,
+            series_uid.to_string(),
+        );
+        put(
+            &mut obj,
+            tags::FRAME_OF_REFERENCE_UID,
+            VR::UI,
+            for_uid.to_string(),
+        );
+        put(&mut obj, tags::MODALITY, VR::CS, "MR".to_string());
+        put(&mut obj, tags::PATIENT_ID, VR::LO, "R12_QIBA".to_string());
+        put(
+            &mut obj,
+            tags::PATIENT_NAME,
+            VR::PN,
+            "R12^LEGACY".to_string(),
+        );
+        put(&mut obj, tags::IMAGE_LATERALITY, VR::CS, "R".to_string());
+        put(
+            &mut obj,
+            tags::IMAGE_TYPE,
+            VR::CS,
+            "ORIGINAL\\PRIMARY\\M_FFE\\M\\FFE".to_string(),
+        );
+        put(
+            &mut obj,
+            tags::SERIES_DESCRIPTION,
+            VR::LO,
+            series_desc.to_string(),
+        );
+        put(
+            &mut obj,
+            tags::PROTOCOL_NAME,
+            VR::LO,
+            proto_name.to_string(),
+        );
+        put(&mut obj, tags::SCANNING_SEQUENCE, VR::CS, "GR".to_string());
+        put(&mut obj, tags::SEQUENCE_VARIANT, VR::CS, "SS".to_string());
+        put(&mut obj, tags::SCAN_OPTIONS, VR::CS, String::new());
+        put(
+            &mut obj,
+            tags::MR_ACQUISITION_TYPE,
+            VR::CS,
+            "3D".to_string(),
+        );
+        put(&mut obj, tags::REPETITION_TIME, VR::DS, "20".to_string());
+        put(&mut obj, tags::ECHO_TRAIN_LENGTH, VR::IS, "1".to_string());
+        put(&mut obj, tags::INSTANCE_NUMBER, VR::IS, "1".to_string());
+        put(
+            &mut obj,
+            tags::IMAGE_POSITION_PATIENT,
+            VR::DS,
+            format!("0\\0\\{slice_z}"),
+        );
+        put(
+            &mut obj,
+            tags::IMAGE_ORIENTATION_PATIENT,
+            VR::DS,
+            "1\\0\\0\\0\\1\\0".to_string(),
+        );
+        put(
+            &mut obj,
+            tags::PIXEL_SPACING,
+            VR::DS,
+            format!("{pixel_mm}\\{pixel_mm}"),
+        );
+        put(
+            &mut obj,
+            tags::SLICE_THICKNESS,
+            VR::DS,
+            format!("{thickness_mm}"),
+        );
+        put(&mut obj, tags::ECHO_TIME, VR::DS, format!("{te_ms}"));
+        if let Some(tsl) = tsl_ms {
+            put(&mut obj, tags::TRIGGER_TIME, VR::DS, format!("{tsl}"));
+        }
+        put(&mut obj, tags::RESCALE_INTERCEPT, VR::DS, "0".to_string());
+        put(&mut obj, tags::RESCALE_SLOPE, VR::DS, "1".to_string());
+        put(
+            &mut obj,
+            Tag(0x2005, 0x0010),
+            VR::LO,
+            "Philips MR Imaging DD 001".to_string(),
+        );
+        put(&mut obj, Tag(0x2005, 0x100D), VR::DS, "0".to_string());
+        put(
+            &mut obj,
+            Tag(0x2005, 0x100E),
+            VR::DS,
+            format!("{scale_slope}"),
+        );
+        put(
+            &mut obj,
+            tags::PHOTOMETRIC_INTERPRETATION,
+            VR::CS,
+            "MONOCHROME2".to_string(),
+        );
+        for (tag, val) in [
+            (tags::ROWS, rows),
+            (tags::COLUMNS, cols),
+            (tags::SAMPLES_PER_PIXEL, 1_u16),
+            (tags::BITS_ALLOCATED, 16_u16),
+            (tags::BITS_STORED, 16_u16),
+            (tags::HIGH_BIT, 15_u16),
+            (tags::PIXEL_REPRESENTATION, 0_u16),
+        ] {
+            obj.put_element(DataElement::new(tag, VR::US, PrimitiveValue::from(val)));
+        }
+        obj.put_element(DataElement::new(
+            tags::PIXEL_DATA,
+            VR::OW,
+            PrimitiveValue::U16(pixels.into()),
+        ));
+        obj.with_meta(
+            FileMetaTableBuilder::new()
+                .transfer_syntax(uids::EXPLICIT_VR_LITTLE_ENDIAN)
+                .media_storage_sop_class_uid(CLASSIC_MR_IMAGE_STORAGE)
+                .media_storage_sop_instance_uid(sop_uid),
+        )
+        .unwrap()
+        .write_to_file(path)
+        .unwrap();
+    }
+
+    let study_uid = "1.3.46.670589.54.2.9800";
+    let for_uid = "2.25.9801";
+    let dess_uid = "1.3.46.670589.11.23033.5.0.9810";
+    let mapss_uid = "1.3.46.670589.11.23033.5.0.9820";
+    let roid_dess = format!("{dess_uid}:{study_uid}");
+    let roid_mapss = format!("{mapss_uid}:{study_uid}");
+
+    for (ei, (te, ss, fp)) in [(5.0, 2.0, 300.0_f64), (25.0, 1.5, 400.0_f64)]
+        .iter()
+        .enumerate()
+    {
+        for k in 0..6 {
+            let sv = (fp * ss).round() as u16;
+            let mut px = vec![sv; 64];
+            if k < 3 {
+                for r in 1..4 {
+                    for c in 1..4 {
+                        px[r * 8 + c] = sv.saturating_mul(6);
+                    }
+                }
+            }
+            write_qiba_slice(
+                &dess_src_dir.join(format!("dess_e{ei}_s{k}.dcm")),
+                study_uid,
+                dess_uid,
+                "3D_qDESS_sag",
+                "WIP_ORIG_DESS_PROTO",
+                for_uid,
+                &format!("2.25.9810.{ei}.{k}"),
+                8,
+                8,
+                0.5,
+                k as f64,
+                1.0,
+                None,
+                *te,
+                *ss,
+                px,
+            );
+        }
+    }
+
+    for (ti, &(tsl, ss)) in [(0.0_f64, 2.0_f64), (10.0, 4.5), (40.0, 1.25), (80.0, 3.0)]
+        .iter()
+        .enumerate()
+    {
+        for (k, &z) in [1.0_f64, 4.0].iter().enumerate() {
+            let mut px = vec![(50.0 * ss).round() as u16; 16];
+            if k == 0 {
+                let s = 900.0 * (-tsl / 42.5_f64).exp();
+                for r in 0..3 {
+                    for c in 0..3 {
+                        px[r * 4 + c] = (s * ss).round() as u16;
+                    }
+                }
+            }
+            write_qiba_slice(
+                &mapss_src_dir.join(format!("t1rho_c{ti}_s{k}.dcm")),
+                study_uid,
+                mapss_uid,
+                "MAPSS_T1rho_sag",
+                "WIP_ORIG_MAPSS_PROTO",
+                for_uid,
+                &format!("2.25.9820.{ti}.{k}"),
+                4,
+                4,
+                1.0,
+                z,
+                3.0,
+                Some(tsl),
+                6.0,
+                ss,
+                px,
+            );
+        }
+    }
+
+    // Cross-platform stub PrideImportExport supporting `-t DICOM` (2 DICOM_<id> dirs) and `-t IMPDicom`.
+    #[cfg(unix)]
+    let exporter = {
+        use std::os::unix::fs::PermissionsExt;
+        let p = temp.path().join("r12-pride-import-export.sh");
+        fs::write(
+            &p,
+            format!(
+                "#!/bin/sh\nset -eu\nprintf '%s\\n' \"$*\" >> \"{}\"\nDIR=\"$2\"\nMODE=\"$4\"\nif [ \"$MODE\" = \"DICOM\" ]; then\n  mkdir -p \"$DIR/DICOM_4201\" \"$DIR/DICOM_4202\"\n  cp \"{}\"/*.dcm \"$DIR/DICOM_4201/\"\n  cp \"{}\"/*.dcm \"$DIR/DICOM_4202/\"\n  exit 0\nfi\nif [ \"$MODE\" = \"IMPDicom\" ]; then\n  if [ -f \"{}\" ]; then\n    echo 'Simulated silent ImportDicom=false (files left in output_dir)'\n    exit 0\n  fi\n  cp \"$DIR\"/*.dcm \"{}/\"\n  rm -f \"$DIR\"/*.dcm\n  echo 'Pride Import-Store Completed'\n  exit 0\nfi\necho \"unexpected mode $MODE\" >&2\nexit 2\n",
+                calls_log.display(),
+                dess_src_dir.display(),
+                mapss_src_dir.display(),
+                silent_fail_sentinel.display(),
+                captured_import_dir.display(),
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(&p, fs::Permissions::from_mode(0o755)).unwrap();
+        p
+    };
+    #[cfg(windows)]
+    let exporter = {
+        let p = temp.path().join("r12-pride-import-export.cmd");
+        fs::write(
+            &p,
+            format!(
+                "@echo off\r\necho %*>>\"{}\"\r\nif /I \"%~4\"==\"DICOM\" (\r\n  mkdir \"%~2\\DICOM_4201\"\r\n  mkdir \"%~2\\DICOM_4202\"\r\n  copy /Y \"{}\\*.dcm\" \"%~2\\DICOM_4201\\\" > NUL\r\n  copy /Y \"{}\\*.dcm\" \"%~2\\DICOM_4202\\\" > NUL\r\n  exit /b 0\r\n)\r\nif /I \"%~4\"==\"IMPDicom\" (\r\n  if exist \"{}\" (\r\n    echo Simulated silent ImportDicom=false\r\n    exit /b 0\r\n  )\r\n  copy /Y \"%~2\\*.dcm\" \"{}\" > NUL\r\n  del /Q \"%~2\\*.dcm\" > NUL\r\n  echo Pride Import-Store Completed\r\n  exit /b 0\r\n)\r\necho unexpected mode %~4 1>&2\r\nexit /b 2\r\n",
+                calls_log.display(),
+                dess_src_dir.display(),
+                mapss_src_dir.display(),
+                silent_fail_sentinel.display(),
+                captured_import_dir.display(),
+            ),
+        )
+        .unwrap();
+        p
+    };
+
+    let runner = env!("CARGO_BIN_EXE_pride-runner");
+    let ok = Command::new(runner)
+        .env("PRIDE_EXPORTER", &exporter)
+        .args([
+            "run",
+            "--manifest",
+            bundle_toml.to_str().unwrap(),
+            "--input-root",
+            input_root.to_str().unwrap(),
+            "--output-root",
+            output_root.to_str().unwrap(),
+            "--",
+            &roid_dess,
+            &roid_mapss,
+            " ",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        ok.status.success(),
+        "expected legacy R12 qiba-msk run with IMPDicom to succeed:\nstdout={}\nstderr={}",
+        String::from_utf8_lossy(&ok.stdout),
+        String::from_utf8_lossy(&ok.stderr)
+    );
+
+    let calls_raw = fs::read_to_string(&calls_log).unwrap();
+    let calls: Vec<&str> = calls_raw.lines().collect();
+    assert_eq!(
+        calls.len(),
+        2,
+        "expected DICOM export + IMPDicom import, got: {calls:?}"
+    );
+    assert!(calls[0].contains("-t DICOM") && calls[0].contains(&roid_dess));
+    assert!(calls[1].contains("-t IMPDicom") && calls[1].contains(&roid_dess));
+
+    // Verify stamped ProtocolName on imported S01 and S02 matches each series' SeriesDescription.
+    for fname in ["S01_IM_0001.dcm", "S02_IM_0001.dcm", "S04_IM_0001.dcm"] {
+        let imported_dcm = open_file(captured_import_dir.join(fname)).unwrap();
+        let imported_proto = imported_dcm
+            .element(tags::PROTOCOL_NAME)
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .trim()
+            .to_string();
+        let imported_desc = imported_dcm
+            .element(tags::SERIES_DESCRIPTION)
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .trim()
+            .to_string();
+        assert_eq!(imported_proto, imported_desc, "mismatch on {fname}");
+        assert_ne!(imported_proto, "WIP_ORIG_MAPSS_PROTO");
+        assert_ne!(imported_proto, "WIP_ORIG_DESS_PROTO");
+    }
+
+    // Retained derived-dicom copy under work_dir remains intact with original ProtocolName,
+    // and the empty synthetic output_dir was removed after verified import.
+    let guid_dirs: Vec<_> = fs::read_dir(&input_root)
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .filter(|p| p.is_dir())
+        .collect();
+    assert_eq!(guid_dirs.len(), 1);
+    let guid_name = guid_dirs[0].file_name().unwrap().to_string_lossy();
+    assert!(!output_root.join(guid_name.as_ref()).exists());
+    let work_dir = guid_dirs[0].join("qiba-msk-work");
+    assert!(work_dir.join("pride-import.log").is_file());
+    let retained_dcm = open_file(work_dir.join("derived-dicom").join("S01_IM_0001.dcm")).unwrap();
+    assert_eq!(
+        retained_dcm
+            .element(tags::PROTOCOL_NAME)
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .trim(),
+        "WIP_ORIG_MAPSS_PROTO"
+    );
+    let summary: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(work_dir.join("job-summary.json")).unwrap())
+            .unwrap();
+    assert_eq!(summary["status"], "succeeded");
+    assert_eq!(summary["invocation_mode"], "legacy_roid");
+    assert!(summary["stage_timings_ms"].get("import").is_some());
+
+    // Negative control: silent exit-0 IMPDicom failure that leaves files in output_dir must fail closed.
+    fs::write(&silent_fail_sentinel, b"1").unwrap();
+    let bad = Command::new(runner)
+        .env("PRIDE_EXPORTER", &exporter)
+        .args([
+            "run",
+            "--manifest",
+            bundle_toml.to_str().unwrap(),
+            "--input-root",
+            input_root.to_str().unwrap(),
+            "--output-root",
+            output_root.to_str().unwrap(),
+            "--",
+            &roid_dess,
+            &roid_mapss,
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        !bad.status.success(),
+        "expected silent exit-0 IMPDicom leaving files unimported to fail closed"
+    );
+    assert!(
+        String::from_utf8_lossy(&bad.stderr).contains("unimported"),
+        "unexpected stderr: {}",
+        String::from_utf8_lossy(&bad.stderr)
+    );
+}

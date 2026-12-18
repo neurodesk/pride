@@ -8301,6 +8301,141 @@ pub(crate) fn read_raw_part10_meta(path: &Path) -> Result<Option<FileMetaTable>>
     Ok(Some(meta))
 }
 
+/// Maximum characters preserved in `ProtocolName (0018,1030)` before Philips R12.2.0
+/// `PrideImportExport_win_cs.exe -t IMPDicom` prepends `"PRIDE-"` (6 chars + 58 = 64 LO limit).
+const PRIDE_IMPORT_PROTOCOL_MAX_CHARS: usize = 58;
+
+/// Update `ProtocolName (0018,1030)` on each private staged derived `.dcm` file in `paths` to
+/// match its `SeriesDescription (0008,103E)` (truncated to 58 characters).
+///
+/// Philips R12.2.0 `PrideImportExport_win_cs.exe -t IMPDicom` (`ImportDicom::SetUpImages`)
+/// overwrites both `ProtocolName` and `SeriesDescription` with `"PRIDE-" + ProtocolName`.
+/// Stamping `ProtocolName` on the private staging copies **before** pre-publish Classic MR
+/// validation ensures every byte atomically exposed in `PrideInternalOutputseries` is the exact
+/// stamped, flushed (`sync_all`), validated DICOM while leaving `<work_dir>\derived-dicom`
+/// untouched.
+///
+/// # Errors
+/// Returns [`DicomError::Io`], [`DicomError::InvalidAttribute`], [`DicomError::DicomRead`], or
+/// [`DicomError::DicomWrite`].
+pub fn stamp_protocol_name_on_files(paths: &[PathBuf]) -> Result<usize> {
+    let mut updated = 0usize;
+    for path in paths {
+        if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+            let parent_meta = fs::symlink_metadata(parent).map_err(|source| DicomError::Io {
+                action: "inspecting staged DICOM directory before ProtocolName stamping",
+                path: parent.to_path_buf(),
+                source,
+            })?;
+            if parent_meta.file_type().is_symlink() {
+                return Err(DicomError::Io {
+                    action: "refusing symbolic link for staged DICOM directory",
+                    path: parent.to_path_buf(),
+                    source: io::Error::new(io::ErrorKind::InvalidInput, "symbolic link refused"),
+                });
+            }
+        }
+        let file_meta = fs::symlink_metadata(path).map_err(|source| DicomError::Io {
+            action: "inspecting staged DICOM file before ProtocolName stamping",
+            path: path.clone(),
+            source,
+        })?;
+        if file_meta.file_type().is_symlink() {
+            return Err(DicomError::Io {
+                action: "refusing symbolic link for staged DICOM file",
+                path: path.clone(),
+                source: io::Error::new(io::ErrorKind::InvalidInput, "symbolic link refused"),
+            });
+        }
+        if !file_meta.file_type().is_file() {
+            return Err(DicomError::Io {
+                action: "staged DICOM path is not a regular file",
+                path: path.clone(),
+                source: io::Error::new(io::ErrorKind::InvalidInput, "not a regular file"),
+            });
+        }
+
+        let mut obj = open_dicom_file(path)?;
+        let Some(desc) = read_trimmed_str(&obj, tags::SERIES_DESCRIPTION) else {
+            return Err(DicomError::InvalidAttribute {
+                path: path.clone(),
+                attribute: "SeriesDescription",
+                detail: "derived DICOM is missing SeriesDescription required for legacy ProtocolName stamping"
+                    .to_string(),
+            });
+        };
+        let proto: String = desc
+            .chars()
+            .take(PRIDE_IMPORT_PROTOCOL_MAX_CHARS)
+            .collect::<String>()
+            .trim_end()
+            .to_string();
+        if proto.is_empty() {
+            return Err(DicomError::InvalidAttribute {
+                path: path.clone(),
+                attribute: "SeriesDescription",
+                detail: "derived DICOM has empty SeriesDescription required for legacy ProtocolName stamping"
+                    .to_string(),
+            });
+        }
+        obj.put_element(DataElement::new(
+            tags::PROTOCOL_NAME,
+            VR::LO,
+            PrimitiveValue::from(proto),
+        ));
+
+        let tmp_path = path.with_extension("dcm.tmp");
+        let write_result = (|| -> Result<()> {
+            let tmp_file = OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&tmp_path)
+                .map_err(|source| DicomError::Io {
+                    action: "creating temporary staged DICOM during ProtocolName update",
+                    path: tmp_path.clone(),
+                    source,
+                })?;
+            let mut writer = BufWriter::new(tmp_file);
+            obj.write_all(&mut writer)
+                .map_err(|err| DicomError::DicomWrite {
+                    path: tmp_path.clone(),
+                    detail: err.to_string(),
+                })?;
+            writer.flush().map_err(|source| DicomError::Io {
+                action: "flushing temporary staged DICOM",
+                path: tmp_path.clone(),
+                source,
+            })?;
+            let inner = writer.into_inner().map_err(|err| DicomError::Io {
+                action: "finishing buffered temporary staged DICOM",
+                path: tmp_path.clone(),
+                source: err.into_error(),
+            })?;
+            inner.sync_all().map_err(|source| DicomError::Io {
+                action: "syncing temporary staged DICOM",
+                path: tmp_path.clone(),
+                source,
+            })?;
+            Ok(())
+        })();
+        if let Err(err) = write_result {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(err);
+        }
+        if let Err(source) = fs::rename(&tmp_path, path) {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(DicomError::Io {
+                action: "replacing staged DICOM after ProtocolName update",
+                path: path.clone(),
+                source,
+            });
+        }
+        updated += 1;
+    }
+
+    Ok(updated)
+}
+
 fn new_uid() -> String {
     format!("{DICOM_UID_ROOT}.{}", uuid::Uuid::new_v4().as_u128())
 }
@@ -13045,5 +13180,93 @@ mod tests {
             "unexpected 4D DWI error: {err}"
         );
         assert!(!bad_out.exists());
+    }
+
+    #[test]
+    fn stamps_protocol_name_from_series_description_with_58_char_limit() {
+        let dir = tempfile::tempdir().unwrap();
+        let dcm_path = dir.path().join("S01_IM_0001.dcm");
+        let long_desc = "Neurodesk SynthSeg 2.0 Brain Parcellation Label Map Extended Name";
+        let mut obj = InMemDicomObject::new_empty();
+        put_str(
+            &mut obj,
+            tags::SOP_CLASS_UID,
+            VR::UI,
+            CLASSIC_MR_IMAGE_STORAGE,
+        );
+        put_str(&mut obj, tags::SOP_INSTANCE_UID, VR::UI, "2.25.5001");
+        put_str(&mut obj, tags::SERIES_INSTANCE_UID, VR::UI, "2.25.5000");
+        put_str(&mut obj, tags::SERIES_DESCRIPTION, VR::LO, long_desc);
+        put_str(&mut obj, tags::PROTOCOL_NAME, VR::LO, "OLD_SOURCE_PROTO");
+        obj.with_meta(
+            FileMetaTableBuilder::new()
+                .transfer_syntax(uids::EXPLICIT_VR_LITTLE_ENDIAN)
+                .media_storage_sop_class_uid(CLASSIC_MR_IMAGE_STORAGE)
+                .media_storage_sop_instance_uid("2.25.5001"),
+        )
+        .unwrap()
+        .write_to_file(&dcm_path)
+        .unwrap();
+
+        let count = stamp_protocol_name_on_files(std::slice::from_ref(&dcm_path)).unwrap();
+        assert_eq!(count, 1);
+
+        let reloaded = open_dicom_file(&dcm_path).unwrap();
+        let stamped = read_trimmed_str(&reloaded, tags::PROTOCOL_NAME).unwrap();
+        assert!(stamped.chars().count() <= PRIDE_IMPORT_PROTOCOL_MAX_CHARS);
+        assert_eq!(
+            stamped,
+            long_desc
+                .chars()
+                .take(PRIDE_IMPORT_PROTOCOL_MAX_CHARS)
+                .collect::<String>()
+                .trim_end()
+        );
+        assert_eq!(
+            read_trimmed_str(&reloaded, tags::SERIES_DESCRIPTION).as_deref(),
+            Some(long_desc)
+        );
+        assert!(!dir.path().join("S01_IM_0001.dcm.tmp").exists());
+
+        // Missing SeriesDescription must fail closed rather than silently skipping.
+        let missing_desc_path = dir.path().join("S02_IM_0001.dcm");
+        let mut obj2 = InMemDicomObject::new_empty();
+        put_str(
+            &mut obj2,
+            tags::SOP_CLASS_UID,
+            VR::UI,
+            CLASSIC_MR_IMAGE_STORAGE,
+        );
+        put_str(&mut obj2, tags::SOP_INSTANCE_UID, VR::UI, "2.25.5002");
+        put_str(&mut obj2, tags::SERIES_INSTANCE_UID, VR::UI, "2.25.5000");
+        obj2.with_meta(
+            FileMetaTableBuilder::new()
+                .transfer_syntax(uids::EXPLICIT_VR_LITTLE_ENDIAN)
+                .media_storage_sop_class_uid(CLASSIC_MR_IMAGE_STORAGE)
+                .media_storage_sop_instance_uid("2.25.5002"),
+        )
+        .unwrap()
+        .write_to_file(&missing_desc_path)
+        .unwrap();
+        assert!(matches!(
+            stamp_protocol_name_on_files(std::slice::from_ref(&missing_desc_path)),
+            Err(DicomError::InvalidAttribute {
+                attribute: "SeriesDescription",
+                ..
+            })
+        ));
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+
+            let link_file = dir.path().join("link.dcm");
+            symlink(&dcm_path, &link_file).unwrap();
+            assert!(stamp_protocol_name_on_files(&[link_file]).is_err());
+
+            let link_dir = dir.path().join("link_dir");
+            symlink(dir.path(), &link_dir).unwrap();
+            assert!(stamp_protocol_name_on_files(&[link_dir.join("S01_IM_0001.dcm")]).is_err());
+        }
     }
 }
