@@ -697,14 +697,25 @@ fn build_app_compatibility_matrix(
         status: single_3d_status.0,
         reason: single_3d_status.1.to_string(),
     });
+    let multi_contrast_status = if single_3d_status.0 == CommissioningStatus::Ready {
+        if report.series.len() >= 2 {
+            (
+                CommissioningStatus::Ready,
+                "At least two 3D series with valid FoR present for multi-contrast webapps.",
+            )
+        } else {
+            (
+                CommissioningStatus::Caution,
+                "Only one 3D series observed; export at least two contrasts for multi-contrast webapps.",
+            )
+        }
+    } else {
+        single_3d_status
+    };
     entries.push(AppCompatibilityEntry {
         app_id: "webapp-multi-contrast-3d".to_string(),
-        status: single_3d_status.0,
-        reason: if single_3d_status.0 == CommissioningStatus::Ready && report.series.len() >= 2 {
-            "At least two 3D series with valid FoR present for multi-contrast webapps.".to_string()
-        } else {
-            single_3d_status.1.to_string()
-        },
+        status: multi_contrast_status.0,
+        reason: multi_contrast_status.1.to_string(),
     });
 
     // 4D DWI webapps require >=2 diffusion-weighted volumes, complete slice positions,

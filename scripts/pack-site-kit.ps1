@@ -57,6 +57,12 @@ New-Item -ItemType Directory -Path (Join-Path $StageDir 'adapter'), (Join-Path $
 try {
     Copy-Item -LiteralPath $RunnerExe -Destination (Join-Path $StageDir 'adapter\pride-runner.exe') -Force
     Copy-Item -LiteralPath $Trampoline -Destination (Join-Path $StageDir 'adapter\pride-launch.pl') -Force
+    foreach ($NoticeFile in @('LICENSE', 'NOTICE', 'THIRD_PARTY_NOTICES.txt')) {
+        $NoticePath = Join-Path $RepoRoot $NoticeFile
+        if (Test-Path -LiteralPath $NoticePath -PathType Leaf) {
+            Copy-Item -LiteralPath $NoticePath -Destination (Join-Path $StageDir $NoticeFile) -Force
+        }
+    }
     if (-not [string]::IsNullOrWhiteSpace($Dcm2niixExe)) {
         if (-not (Test-Path -LiteralPath $Dcm2niixExe -PathType Leaf)) { throw "dcm2niix.exe not found: $Dcm2niixExe" }
         Copy-Item -LiteralPath $Dcm2niixExe -Destination (Join-Path $StageDir 'adapter\dcm2niix.exe') -Force
@@ -91,7 +97,6 @@ try {
     $KitManifest = [PSCustomObject]@{
         schemaVersion = 1
         kind = 'pride-site-kit'
-        allowUnverified = [bool]$AllowUnverified
         archives = $ArchiveRecords
     }
     $KitManifest | ConvertTo-Json -Depth 4 | Set-Content -LiteralPath (Join-Path $StageDir 'SITE-KIT-MANIFEST.json') -Encoding UTF8
@@ -99,6 +104,8 @@ try {
     $InstallScript = @'
 param(
     [string]$PrideRoot = 'E:\Research\PRIDE',
+    [string]$TrustedPubKey = '',
+    [switch]$AllowUnverified,
     [switch]$SkipRamCheck,
     [switch]$SkipSelfCheck,
     [switch]$Force
@@ -111,18 +118,25 @@ $Dcm2niix = Join-Path $KitDir 'adapter\dcm2niix.exe'
 $SiteCfg = Join-Path $KitDir 'adapter\site-config.json'
 $Catalog = Join-Path $KitDir 'trust\scanner-catalog.json'
 $CatalogSig = Join-Path $KitDir 'trust\scanner-catalog.json.sig'
-$PubKey = Join-Path $KitDir 'trust\neurodesk-scanner.pub.pem'
+$PubKey = if (-not [string]::IsNullOrWhiteSpace($TrustedPubKey)) { $TrustedPubKey } else { Join-Path $KitDir 'trust\neurodesk-scanner.pub.pem' }
 $XmlDir = Join-Path $PrideRoot 'packageconfiguration'
 $Manifest = Get-Content -LiteralPath (Join-Path $KitDir 'SITE-KIT-MANIFEST.json') -Raw | ConvertFrom-Json
 
 foreach ($entry in $Manifest.archives) {
     $arcPath = Join-Path $KitDir ($entry.file -replace '/', '\')
+    $actualSha = (Get-FileHash -LiteralPath $arcPath -Algorithm SHA256).Hash.ToLowerInvariant()
+    if ($entry.sha256 -and ($actualSha -ne $entry.sha256.ToLowerInvariant())) {
+        throw "Site kit archive digest mismatch for $($entry.file): expected $($entry.sha256), got $actualSha"
+    }
     $args = @('install', $arcPath, '--install-root', $PrideRoot, '--xml-dir', $XmlDir, '--trampoline', $Trampoline)
     if (Test-Path -LiteralPath $Dcm2niix -PathType Leaf) { $args += @('--dcm2niix', $Dcm2niix) }
     if (Test-Path -LiteralPath $SiteCfg -PathType Leaf) { $args += @('--site-config', $SiteCfg) }
-    if ($Manifest.allowUnverified) {
+    if ($AllowUnverified) {
         $args += '--allow-unverified'
     } else {
+        if (-not (Test-Path -LiteralPath $PubKey -PathType Leaf)) {
+            throw "Missing trusted Ed25519 public key ($PubKey). Pass -TrustedPubKey <path> or -AllowUnverified for dev."
+        }
         $args += @('--catalog', $Catalog, '--catalog-sig', $CatalogSig, '--pubkey', $PubKey)
     }
     if ($SkipRamCheck) { $args += '--skip-ram-check' }

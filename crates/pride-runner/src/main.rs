@@ -350,6 +350,21 @@ fn main() -> Result<()> {
             })
             .with_context(|| format!("installing webapp archive {}", archive.display()))?;
 
+            // Copy the running pride-runner executable beside the trampoline so PRIDE launches cleanly.
+            let self_exe = std::env::current_exe()
+                .context("resolving current pride-runner executable path")?;
+            let runner_name = self_exe
+                .file_name()
+                .unwrap_or_else(|| std::ffi::OsStr::new("pride-runner.exe"));
+            let runner_dst = installed.app_dir.join(runner_name);
+            fs::copy(&self_exe, &runner_dst).with_context(|| {
+                format!(
+                    "copying pride-runner '{}' -> '{}'",
+                    self_exe.display(),
+                    runner_dst.display()
+                )
+            })?;
+
             if let Some(ref dcm_src) = dcm2niix {
                 let dst = installed.app_dir.join("dcm2niix.exe");
                 fs::copy(dcm_src, &dst).with_context(|| {
@@ -381,6 +396,14 @@ fn main() -> Result<()> {
                 })?;
             }
 
+            // Run self-check BEFORE registering PRIDE XML into packageconfiguration so a failed
+            // check never leaves a broken entry in the PRIDE console menu.
+            if !skip_self_check {
+                let desc_path = installed.app_dir.join("upstream").join("scanner.json");
+                let loaded = load_manifest_for_cli(&desc_path, site_config.as_deref())?;
+                run_self_check(&loaded, &installed.app_dir, None, skip_ram_check, false)?;
+            }
+
             let xml_content = installed.manifest.render_pride_xml();
             let xml_name = format!("{}.xml", installed.manifest.pride.install_dir);
             let local_xml = installed.app_dir.join(&xml_name);
@@ -396,12 +419,6 @@ fn main() -> Result<()> {
                 let reg_xml = target_xml_dir.join(&xml_name);
                 fs::write(&reg_xml, &xml_content)
                     .with_context(|| format!("writing PRIDE XML {}", reg_xml.display()))?;
-            }
-
-            if !skip_self_check {
-                let desc_path = installed.app_dir.join("upstream").join("scanner.json");
-                let loaded = load_manifest_for_cli(&desc_path, site_config.as_deref())?;
-                run_self_check(&loaded, &installed.app_dir, None, skip_ram_check, false)?;
             }
 
             println!(

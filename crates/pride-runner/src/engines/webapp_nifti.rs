@@ -1163,6 +1163,29 @@ fn expand_webapp_args(
         }
     }
 
+    // Append boolean option CLI flag branches deterministically in BTreeMap key order.
+    for (opt_name, branches) in &webapp.option_bool_args {
+        if let Some(val) = resolved_options.get(opt_name) {
+            let selected = if val == "true" {
+                &branches.true_args
+            } else if val == "false" {
+                &branches.false_args
+            } else {
+                continue;
+            };
+            for token in selected {
+                if let Some(ref_opt) = token
+                    .strip_prefix("{opt:")
+                    .and_then(|s| s.strip_suffix('}'))
+                {
+                    out.push(expand_opt(ref_opt)?);
+                } else {
+                    out.push(OsString::from(token));
+                }
+            }
+        }
+    }
+
     Ok(out)
 }
 

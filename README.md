@@ -59,7 +59,7 @@ prove tests/perl_trampoline.t
 python3 -m unittest discover -s tests -p 'test_*.py'
 ```
 
-Check all app manifests and PRIDE XML synchronization (all upstream release URLs, archive SHA-256s, executable SHA-256s, and archive layouts live solely in `apps/<app>/app.toml`, consumed by `scripts/build-bundle.ps1` via `pride-runner validate-manifest --json` and checked/updated via `scripts/sync_webapps.py`):
+Check the built-in app manifests (`probe`, `qiba-msk`, `qsmxt`) and PRIDE XML synchronization:
 
 ```bash
 for dir in apps/*; do
@@ -68,7 +68,6 @@ for dir in apps/*; do
   cargo run -p pride-runner -- validate-manifest --manifest "$manifest"
   cargo run -p pride-runner -- check-xml --manifest "$manifest" --xml "$xml"
 done
-python3 scripts/sync_webapps.py --check
 ```
 
 Run the Phase 0 DICOM probe and offline scanner commissioning analyzer against any exported Philips `DICOM_<id>` directory or saved `dicom-probe.json` (strictly de-identified by default; pass `--include-free-text` only when safe):

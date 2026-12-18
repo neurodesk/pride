@@ -139,6 +139,18 @@ pub struct WebappExtraOutputSpec {
     pub require_nonzero_voxels: bool,
 }
 
+/// Boolean option CLI argument branches (`{ "true": [...], "false": [...] }`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BoolOptionArgs {
+    /// Arguments appended when the boolean option resolves to `"true"`.
+    #[serde(default)]
+    pub true_args: Vec<String>,
+    /// Arguments appended when the boolean option resolves to `"false"`.
+    #[serde(default)]
+    pub false_args: Vec<String>,
+}
+
 /// Declarative `dcm2niix` -> NIfTI CLI -> Classic MR DICOM pipeline (`[webapp]`).
 ///
 /// Supports single-series 3D inputs, multi-series/multi-contrast 3D inputs via `[[inputs.roles]]`
@@ -160,6 +172,9 @@ pub struct WebappPipelineSpec {
     /// (e.g., `flair = ["--flair", "{input:flair}"]`).
     #[serde(default)]
     pub optional_role_args: BTreeMap<String, Vec<String>>,
+    /// Boolean option CLI flag branches appended when a boolean option resolves to `"true"` or `"false"`.
+    #[serde(default)]
+    pub option_bool_args: BTreeMap<String, BoolOptionArgs>,
     /// Deterministic primary output target and filename selector (mapped to `[[outputs]][0]` / `S01`).
     pub output: WebappOutputSpec,
     /// Optional additional outputs produced in `{output_dir}` by the same CLI invocation

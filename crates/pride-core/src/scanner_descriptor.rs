@@ -18,10 +18,10 @@ use zip::ZipArchive;
 
 use crate::manifest::{
     is_bundle_confined_relative_path, is_valid_option_token, is_valid_sha256_hex, sha256_reader,
-    AppManifest, InputRoleSpec, InputSpec, OptionSpec, OutputEncodingKind, OutputSeriesSpec,
-    PackagingSpec, PinnedAsset, PridePackageSpec, RuntimeTier, SelfCheckSpec, TimingSource,
-    WebappArchiveLayout, WebappExtraOutputSpec, WebappGridCheck, WebappGridMode, WebappOutputSpec,
-    WebappPipelineSpec,
+    AppManifest, BoolOptionArgs, InputRoleSpec, InputSpec, OptionSpec, OutputEncodingKind,
+    OutputSeriesSpec, PackagingSpec, PinnedAsset, PridePackageSpec, RuntimeTier, SelfCheckSpec,
+    TimingSource, WebappArchiveLayout, WebappExtraOutputSpec, WebappGridCheck, WebappGridMode,
+    WebappOutputSpec, WebappPipelineSpec,
 };
 use crate::{PrideError, Result};
 
@@ -48,6 +48,9 @@ const ED25519_SPKI_PREFIX: [u8; 12] = [
 pub struct ScannerInput {
     /// Logical role identifier (e.g. `image`, `t1w`, `flair`, `bval`).
     pub role: String,
+    /// Input kind (`volume` for selectable DICOM series, `sidecar` for dcm2niix-derived files).
+    #[serde(default)]
+    pub kind: Option<String>,
     /// Whether this input role is required.
     pub required: bool,
     /// Input type (`file` or `files`).
@@ -82,9 +85,9 @@ pub struct ScannerOption {
     /// Short human-readable explanation.
     #[serde(default)]
     pub description: String,
-    /// Allowed enum values.
+    /// Allowed enum values (strings, numbers, or booleans from JSON).
     #[serde(rename = "enum", default)]
-    pub enum_values: Vec<String>,
+    pub enum_values: Vec<serde_json::Value>,
     /// Optional numeric minimum.
     #[serde(default)]
     pub minimum: Option<f64>,
@@ -216,6 +219,7 @@ pub struct ScannerDescriptor {
 
 /// Site-specific role hint entry in `site-config.json`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct SiteRoleHints {
     /// Substrings matched against `SeriesDescription` / `ProtocolName`.
     #[serde(default)]
@@ -230,6 +234,7 @@ pub struct SiteRoleHints {
 
 /// Optional per-hospital site configuration carrying vendor/protocol series naming hints.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ScannerSiteConfig {
     /// Per-app (`app_id -> role_id -> hints`) overrides.
     #[serde(default)]
@@ -239,12 +244,30 @@ pub struct ScannerSiteConfig {
     pub roles: BTreeMap<String, SiteRoleHints>,
 }
 
+/// JSON signature envelope written by `neurodesk/webapps` `scripts/scanner-catalog.mjs sign`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ScannerSignatureEnvelope {
+    /// Envelope schema version (`1`).
+    pub schema_version: u32,
+    /// Signature algorithm (`"ed25519"`).
+    pub algorithm: String,
+    /// Signing key identifier (must match `ScannerCatalog.key_id` when present).
+    #[serde(default)]
+    pub key_id: Option<String>,
+    /// Base64-encoded 64-byte Ed25519 signature over the canonical `scanner-catalog.json` bytes.
+    pub signature: String,
+}
+
 /// One platform archive entry in the signed external `scanner-catalog.json`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ScannerCatalogArchive {
     /// Platform target (`windows-x64`, `linux-x64`, `macos-arm64`).
     pub target: String,
+    /// App version string for this archive.
+    #[serde(default)]
+    pub version: Option<String>,
     /// Archive download URL.
     #[serde(default)]
     pub url: Option<String>,
@@ -262,8 +285,9 @@ pub struct ScannerCatalogArchive {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ScannerCatalogApp {
-    /// App version string.
-    pub version: String,
+    /// Optional top-level app version string (legacy; `webapps` puts `version` on each archive).
+    #[serde(default)]
+    pub version: Option<String>,
     /// Expected SHA-256 of the canonical `scanner.json` descriptor.
     #[serde(default)]
     pub descriptor_sha256: Option<String>,
@@ -278,6 +302,9 @@ pub struct ScannerCatalogApp {
 pub struct ScannerCatalog {
     /// Catalog schema version (`1`).
     pub schema_version: u32,
+    /// Signing key identifier matching the `.sig` envelope.
+    #[serde(default)]
+    pub key_id: Option<String>,
     /// UTC generation timestamp.
     #[serde(default)]
     pub generated_at: Option<String>,
@@ -585,7 +612,8 @@ impl ScannerDescriptor {
                     opt.opt_type, opt.name
                 )));
             }
-            for val in &opt.enum_values {
+            for raw_val in &opt.enum_values {
+                let val = json_scalar_to_string(raw_val);
                 if val.is_empty()
                     || val.starts_with('-')
                     || val
@@ -800,11 +828,25 @@ impl ScannerDescriptor {
             .iter()
             .any(|c| c == "input.4d-dwi");
 
-        // Filter out non-series sidecar roles like `bval` (handled via `{input_bval}` for 4D DWI).
+        // Filter out non-series sidecar roles (`kind == "sidecar"`, or non-volume types like
+        // `neuro:gradients` / `neuro:metadata`, or legacy `bval`/`bvec`/`sidecar` names).
+        let is_sidecar_input = |inp: &ScannerInput| -> bool {
+            if inp.kind.as_deref() == Some("sidecar") {
+                return true;
+            }
+            if !inp.input_type.is_empty()
+                && inp.input_type != "neuro:volume"
+                && inp.input_type != "file"
+                && inp.input_type != "files"
+            {
+                return true;
+            }
+            matches!(inp.role.as_str(), "bval" | "bvec" | "sidecar" | "json")
+        };
         let series_inputs: Vec<&ScannerInput> = self
             .inputs
             .iter()
-            .filter(|i| !(allow_4d_dwi && i.role == "bval"))
+            .filter(|i| !is_sidecar_input(i))
             .collect();
         let required_count = series_inputs.iter().filter(|i| i.required).count();
         let total_inputs = series_inputs.len();
@@ -813,22 +855,30 @@ impl ScannerDescriptor {
         let roles: Vec<InputRoleSpec> = series_inputs
             .iter()
             .map(|inp| {
-                let hints = site_config.and_then(|cfg| cfg.hints_for(&self.app, &inp.role));
+                let site_hints = site_config.and_then(|cfg| cfg.hints_for(&self.app, &inp.role));
+                let (default_desc, default_excl) =
+                    default_modality_hints(inp.modality_hint.as_deref());
+                let description_hints = match site_hints {
+                    Some(h) if !h.description_hints.is_empty() => h.description_hints.clone(),
+                    _ => default_desc,
+                };
+                let exclude_hints = match site_hints {
+                    Some(h) if !h.exclude_hints.is_empty() => h.exclude_hints.clone(),
+                    _ => default_excl,
+                };
                 InputRoleSpec {
                     id: inp.role.clone(),
                     required: inp.required,
-                    description_hints: hints
-                        .map(|h| h.description_hints.clone())
-                        .unwrap_or_default(),
-                    exclude_hints: hints.map(|h| h.exclude_hints.clone()).unwrap_or_default(),
+                    description_hints,
+                    exclude_hints,
                     min_contrasts: inp.min_contrasts.max(1),
-                    timing_source: hints.and_then(|h| h.timing_source),
+                    timing_source: site_hints.and_then(|h| h.timing_source),
                 }
             })
             .collect();
 
         // Build `webapp.args` by starting from `invocation.args` (mapping `{input:bval}` -> `{input_bval}`)
-        // and appending any array-form `optionArgs` whose option has an enum whitelist.
+        // and wiring both array-form and boolean-branch `{ "true": [...], "false": [...] }` `optionArgs`.
         let mut args: Vec<String> = self
             .invocation
             .args
@@ -847,15 +897,18 @@ impl ScannerDescriptor {
         }
 
         let mut options: Vec<OptionSpec> = Vec::new();
+        let mut option_bool_args: BTreeMap<String, BoolOptionArgs> = BTreeMap::new();
         for opt in &self.options {
-            let default_str = opt
-                .default
-                .as_ref()
-                .map(json_scalar_to_string)
-                .or_else(|| opt.enum_values.first().cloned())
-                .unwrap_or_else(|| "default".to_string());
-            let allowed = if !opt.enum_values.is_empty() {
-                opt.enum_values.clone()
+            // Omit options with no declared default (e.g. degibbs sliceAxes, synthseg ct) so we
+            // never invent a default that overrides the CLI's own sidecar-driven behavior.
+            let Some(ref default_val) = opt.default else {
+                continue;
+            };
+            let default_str = json_scalar_to_string(default_val);
+            let enum_strings: Vec<String> =
+                opt.enum_values.iter().map(json_scalar_to_string).collect();
+            let allowed = if !enum_strings.is_empty() {
+                enum_strings
             } else if opt.opt_type == "boolean" {
                 vec!["false".to_string(), "true".to_string()]
             } else {
@@ -870,23 +923,52 @@ impl ScannerDescriptor {
             });
             if let Some(spec) = self.invocation.option_args.get(&opt.name) {
                 if let Some(arr) = spec.as_array() {
+                    let placeholder = format!("{{opt:{}}}", opt.name);
                     let has_placeholder = arr
                         .iter()
                         .filter_map(|v| v.as_str())
-                        .any(|s| s == format!("{{opt:{}}}", opt.name));
-                    if has_placeholder
-                        && !args.iter().any(|a| a == &format!("{{opt:{}}}", opt.name))
-                    {
+                        .any(|s| s == placeholder);
+                    if has_placeholder && !args.iter().any(|a| a == &placeholder) {
                         for item in arr {
                             if let Some(tok) = item.as_str() {
                                 args.push(tok.to_string());
                             }
                         }
                     }
+                } else if let Some(obj) = spec.as_object() {
+                    let true_args: Vec<String> = obj
+                        .get("true")
+                        .and_then(|v| v.as_array())
+                        .map(|a| {
+                            a.iter()
+                                .filter_map(|v| v.as_str().map(str::to_string))
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    let false_args: Vec<String> = obj
+                        .get("false")
+                        .and_then(|v| v.as_array())
+                        .map(|a| {
+                            a.iter()
+                                .filter_map(|v| v.as_str().map(str::to_string))
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    if !true_args.is_empty() || !false_args.is_empty() {
+                        option_bool_args.insert(
+                            opt.name.clone(),
+                            BoolOptionArgs {
+                                true_args,
+                                false_args,
+                            },
+                        );
+                    }
                 }
             }
         }
 
+        let series_role_ids: BTreeSet<&str> =
+            series_inputs.iter().map(|i| i.role.as_str()).collect();
         let mut optional_role_args: BTreeMap<String, Vec<String>> = BTreeMap::new();
         for (role, toks) in &self.invocation.optional_args {
             if allow_4d_dwi && role == "bval" {
@@ -897,7 +979,7 @@ impl ScannerDescriptor {
                         tok.clone()
                     });
                 }
-            } else {
+            } else if series_role_ids.contains(role.as_str()) {
                 optional_role_args.insert(role.clone(), toks.clone());
             }
         }
@@ -1032,6 +1114,7 @@ impl ScannerDescriptor {
                 dcm2niix_asset_id: "dcm2niix".to_string(),
                 args,
                 optional_role_args,
+                option_bool_args,
                 output: WebappOutputSpec::ReportRole {
                     role: first_out.role.clone(),
                     output_filename: primary_output_filename,
@@ -1120,7 +1203,9 @@ pub fn parse_ed25519_public_key(pubkey_text: &str, path: &Path) -> Result<Verify
     VerifyingKey::from_bytes(&raw_bytes).map_err(|_| fail("invalid Ed25519 public key point"))
 }
 
-/// Verify an Ed25519 signature (base64 or hex encoded 64-byte signature) over `payload`.
+/// Verify an Ed25519 signature over `payload`, accepting `neurodesk/webapps` JSON signature
+/// envelopes (`{ schemaVersion, algorithm: "ed25519", keyId, signature }`) as well as raw
+/// base64/hex 64-byte signatures. Returns the envelope's `keyId` when present.
 ///
 /// # Errors
 /// Returns [`PrideError::InvalidManifest`] if the signature is malformed or verification fails.
@@ -1129,19 +1214,35 @@ pub fn verify_ed25519_signature(
     signature_text: &str,
     pubkey_text: &str,
     path: &Path,
-) -> Result<()> {
+) -> Result<Option<String>> {
     let fail = |msg: &str| PrideError::InvalidManifest {
         path: path.to_path_buf(),
         reason: msg.to_string(),
     };
     let key = parse_ed25519_public_key(pubkey_text, path)?;
     let sig_trimmed = signature_text.trim();
+    let (raw_sig_str, sig_key_id) = if sig_trimmed.starts_with('{') {
+        let env: ScannerSignatureEnvelope = serde_json::from_str(sig_trimmed)
+            .map_err(|err| fail(&format!("invalid Ed25519 signature JSON envelope: {err}")))?;
+        if env.schema_version != 1 {
+            return Err(fail("unsupported Ed25519 signature envelope schemaVersion"));
+        }
+        if !env.algorithm.eq_ignore_ascii_case("ed25519") {
+            return Err(fail(&format!(
+                "unsupported signature algorithm '{}'",
+                env.algorithm
+            )));
+        }
+        (env.signature.trim().to_string(), env.key_id)
+    } else {
+        (sig_trimmed.to_string(), None)
+    };
     let sig_bytes =
-        if sig_trimmed.len() == 128 && sig_trimmed.bytes().all(|b| b.is_ascii_hexdigit()) {
-            decode_hex_64(sig_trimmed).ok_or_else(|| fail("invalid hex Ed25519 signature"))?
+        if raw_sig_str.len() == 128 && raw_sig_str.bytes().all(|b| b.is_ascii_hexdigit()) {
+            decode_hex_64(&raw_sig_str).ok_or_else(|| fail("invalid hex Ed25519 signature"))?
         } else {
             let decoded = BASE64_STANDARD
-                .decode(sig_trimmed)
+                .decode(&raw_sig_str)
                 .map_err(|_| fail("invalid base64 Ed25519 signature"))?;
             if decoded.len() != 64 {
                 return Err(fail("Ed25519 signature must be exactly 64 bytes"));
@@ -1152,7 +1253,8 @@ pub fn verify_ed25519_signature(
         };
     let sig = Signature::from_bytes(&sig_bytes);
     key.verify(payload, &sig)
-        .map_err(|_| fail("Ed25519 signature verification failed"))
+        .map_err(|_| fail("Ed25519 signature verification failed"))?;
+    Ok(sig_key_id)
 }
 
 /// Verify an upstream `neurodesk/webapps` `manifest.json` per-file SHA-256 inventory without
@@ -1256,6 +1358,52 @@ pub fn verify_upstream_manifest(archive_root: &Path) -> Result<usize> {
                     "SHA-256 mismatch for upstream file '{rel}': expected {expected_sha}, got {actual}"
                 ),
             });
+        }
+    }
+    // Reject any unlisted extra files or symlinks inside archive_root (prevents rogue DLL planting).
+    let expected_paths: BTreeSet<String> = entries
+        .iter()
+        .map(|(rel, _)| rel.replace('\\', "/"))
+        .collect();
+    let mut stack = vec![archive_root.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        for entry in fs::read_dir(&dir).map_err(|source| PrideError::Io {
+            action: "auditing extracted upstream tree",
+            path: dir.clone(),
+            source,
+        })? {
+            let entry = entry.map_err(|source| PrideError::Io {
+                action: "reading directory entry in upstream tree",
+                path: dir.clone(),
+                source,
+            })?;
+            let path = entry.path();
+            let meta = fs::symlink_metadata(&path).map_err(|source| PrideError::Io {
+                action: "inspecting extracted upstream entry",
+                path: path.clone(),
+                source,
+            })?;
+            if meta.file_type().is_symlink() {
+                return Err(PrideError::SymlinkRefused { path });
+            }
+            if meta.is_dir() {
+                stack.push(path);
+                continue;
+            }
+            let rel = path
+                .strip_prefix(archive_root)
+                .map_err(|_| PrideError::InvalidManifest {
+                    path: manifest_path.clone(),
+                    reason: format!("file '{}' escaped archive root", path.display()),
+                })?
+                .to_string_lossy()
+                .replace('\\', "/");
+            if rel != "manifest.json" && !expected_paths.contains(&rel) {
+                return Err(PrideError::InvalidManifest {
+                    path: manifest_path.clone(),
+                    reason: format!("unlisted file '{rel}' present in upstream archive tree"),
+                });
+            }
         }
     }
     Ok(entries.len())
@@ -1452,7 +1600,8 @@ pub fn install_webapp_archive(opts: &InstallArchiveOptions<'_>) -> Result<Instal
             path: pubkey_path.to_path_buf(),
             source,
         })?;
-        verify_ed25519_signature(&catalog_bytes, &sig_text, &pubkey_text, catalog_path)?;
+        let sig_key_id =
+            verify_ed25519_signature(&catalog_bytes, &sig_text, &pubkey_text, catalog_path)?;
         let catalog: ScannerCatalog =
             serde_json::from_slice(&catalog_bytes).map_err(|err| PrideError::InvalidManifest {
                 path: catalog_path.to_path_buf(),
@@ -1464,6 +1613,36 @@ pub fn install_webapp_archive(opts: &InstallArchiveOptions<'_>) -> Result<Instal
                 reason: format!(
                     "unsupported scanner-catalog.json schemaVersion {}",
                     catalog.schema_version
+                ),
+            });
+        }
+        if let (Some(cat_kid), Some(env_kid)) = (catalog.key_id.as_deref(), sig_key_id.as_deref()) {
+            if cat_kid != env_kid {
+                return Err(PrideError::InvalidManifest {
+                    path: catalog_path.to_path_buf(),
+                    reason: format!(
+                        "signature keyId '{env_kid}' does not match catalog keyId '{cat_kid}'"
+                    ),
+                });
+            }
+        }
+        // Authenticate the archive SHA-256 against the signed catalog BEFORE extracting any bytes.
+        let mut pre_matched = false;
+        for entry in catalog.apps.values() {
+            if entry
+                .archives
+                .iter()
+                .any(|a| a.sha256.eq_ignore_ascii_case(&archive_sha256))
+            {
+                pre_matched = true;
+                break;
+            }
+        }
+        if !pre_matched {
+            return Err(PrideError::InvalidManifest {
+                path: catalog_path.to_path_buf(),
+                reason: format!(
+                    "archive SHA-256 '{archive_sha256}' is not listed in signed scanner-catalog.json"
                 ),
             });
         }
@@ -1527,6 +1706,17 @@ pub fn install_webapp_archive(opts: &InstallArchiveOptions<'_>) -> Result<Instal
                         ),
                     });
                 }
+                if let Some(expected_ver) = plat.version.as_deref().or(entry.version.as_deref()) {
+                    if expected_ver != descriptor.version {
+                        return Err(PrideError::InvalidManifest {
+                            path: cat_path.clone(),
+                            reason: format!(
+                                "version mismatch for '{}' ({}): catalog expects {}, got {}",
+                                descriptor.app, descriptor.target, expected_ver, descriptor.version
+                            ),
+                        });
+                    }
+                }
                 if let Some(expected_desc_sha) = plat
                     .descriptor_sha256
                     .as_deref()
@@ -1551,30 +1741,50 @@ pub fn install_webapp_archive(opts: &InstallArchiveOptions<'_>) -> Result<Instal
                 opts.site_config,
             )?;
             let target_app_dir = opts.install_root.join(&manifest.pride.install_dir);
-            if target_app_dir.exists() {
+            let backup_dir = opts
+                .install_root
+                .join(format!(".backup-{}", manifest.pride.install_dir));
+            let had_existing = target_app_dir.exists();
+            if had_existing {
                 if !opts.force {
                     return Err(PrideError::DirectoryNotClean {
                         kind: "installed app directory",
                         path: target_app_dir,
                     });
                 }
-                fs::remove_dir_all(&target_app_dir).map_err(|source| PrideError::Io {
-                    action: "removing existing app directory before reinstall",
+                if backup_dir.exists() {
+                    let _ = fs::remove_dir_all(&backup_dir);
+                }
+                fs::rename(&target_app_dir, &backup_dir).map_err(|source| PrideError::Io {
+                    action: "backing up existing app directory before reinstall",
                     path: target_app_dir.clone(),
                     source,
                 })?;
             }
-            fs::create_dir_all(&target_app_dir).map_err(|source| PrideError::Io {
-                action: "creating target app directory",
-                path: target_app_dir.clone(),
-                source,
-            })?;
-            let upstream_dest = target_app_dir.join("upstream");
-            fs::rename(&archive_root, &upstream_dest).map_err(|source| PrideError::Io {
-                action: "moving verified upstream archive into place",
-                path: upstream_dest.clone(),
-                source,
-            })?;
+            let swap_res = (|| -> Result<()> {
+                fs::create_dir_all(&target_app_dir).map_err(|source| PrideError::Io {
+                    action: "creating target app directory",
+                    path: target_app_dir.clone(),
+                    source,
+                })?;
+                let upstream_dest = target_app_dir.join("upstream");
+                fs::rename(&archive_root, &upstream_dest).map_err(|source| PrideError::Io {
+                    action: "moving verified upstream archive into place",
+                    path: upstream_dest.clone(),
+                    source,
+                })?;
+                Ok(())
+            })();
+            if let Err(err) = swap_res {
+                let _ = fs::remove_dir_all(&target_app_dir);
+                if had_existing && backup_dir.exists() {
+                    let _ = fs::rename(&backup_dir, &target_app_dir);
+                }
+                return Err(err);
+            }
+            if backup_dir.exists() {
+                let _ = fs::remove_dir_all(&backup_dir);
+            }
 
             Ok(InstalledWebapp {
                 descriptor,
@@ -1742,6 +1952,42 @@ fn to_pascal_case(id: &str) -> String {
     out
 }
 
+fn default_modality_hints(modality: Option<&str>) -> (Vec<String>, Vec<String>) {
+    match modality.map(|s| s.to_ascii_lowercase()).as_deref() {
+        Some("flair") => (
+            vec![
+                "flair".to_string(),
+                "dark_fluid".to_string(),
+                "dark-fluid".to_string(),
+            ],
+            vec![
+                "stir".to_string(),
+                "t1_flair".to_string(),
+                "t1-flair".to_string(),
+            ],
+        ),
+        Some("t1") | Some("t1w") => (
+            vec![
+                "t1".to_string(),
+                "mprage".to_string(),
+                "tfe".to_string(),
+                "bravo".to_string(),
+                "spgr".to_string(),
+            ],
+            vec!["flair".to_string(), "t2".to_string(), "dwi".to_string()],
+        ),
+        Some("t2") | Some("t2w") => (
+            vec!["t2".to_string(), "tse".to_string(), "fse".to_string()],
+            vec!["flair".to_string(), "t1".to_string(), "t2*".to_string()],
+        ),
+        Some("dwi") => (
+            vec!["dwi".to_string(), "dti".to_string(), "diff".to_string()],
+            vec!["adc".to_string(), "trace".to_string(), "fa".to_string()],
+        ),
+        _ => (Vec::new(), Vec::new()),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1865,26 +2111,36 @@ mod tests {
         let pub_pem = build_spki_pem(&signing_key.verifying_key());
         let catalog_json = serde_json::json!({
             "schemaVersion": 1,
-            "generatedAt": "2026-12-18T00:00:00Z",
+            "keyId": "neurodesk-scanner-2026",
             "apps": {
                 "n4": {
-                    "version": "0.1.20261218",
-                    "descriptorSha256": desc_sha,
+                    "app": "n4",
+                    "displayName": "N4 Bias Correction",
+                    "description": "N4ITK bias field correction",
                     "archives": [{
                         "target": "windows-x64",
-                        "sha256": archive_sha
+                        "version": "0.1.20261218",
+                        "sha256": archive_sha,
+                        "descriptorSha256": desc_sha
                     }]
                 }
             }
         })
         .to_string();
         let sig = signing_key.sign(catalog_json.as_bytes());
+        let sig_envelope = serde_json::json!({
+            "schemaVersion": 1,
+            "algorithm": "ed25519",
+            "keyId": "neurodesk-scanner-2026",
+            "signature": BASE64_STANDARD.encode(sig.to_bytes())
+        })
+        .to_string();
 
         let catalog_path = tmp.path().join("scanner-catalog.json");
         let sig_path = tmp.path().join("scanner-catalog.json.sig");
         let pub_path = tmp.path().join("pub.pem");
         fs::write(&catalog_path, &catalog_json).unwrap();
-        fs::write(&sig_path, BASE64_STANDARD.encode(sig.to_bytes())).unwrap();
+        fs::write(&sig_path, &sig_envelope).unwrap();
         fs::write(&pub_path, &pub_pem).unwrap();
 
         let install_root = tmp.path().join("pride-root");
@@ -1911,6 +2167,13 @@ mod tests {
         let discovered = discover_installed_webapps(&install_root).unwrap();
         assert_eq!(discovered.len(), 1);
         assert_eq!(discovered[0].1.app, "n4");
+
+        // Planting an unlisted rogue DLL inside upstream/ must fail verify_upstream_manifest.
+        let upstream_dir = installed.app_dir.join("upstream");
+        fs::write(upstream_dir.join("version.dll"), b"rogue").unwrap();
+        let rogue_err = verify_upstream_manifest(&upstream_dir).unwrap_err();
+        assert!(rogue_err.to_string().contains("unlisted file"));
+        fs::remove_file(upstream_dir.join("version.dll")).unwrap();
 
         // Tampered catalog must be rejected.
         fs::write(&catalog_path, catalog_json.replace("0.1.20261218", "9.9.9")).unwrap();
