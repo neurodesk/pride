@@ -15,7 +15,7 @@ Philips PRIDE scanner hosts are offline Windows systems with a fixed folder cont
 | `E:\Research\PRIDE` (mapped to `G:\Patch` / `G:\Pride`) | Root deployment directory for PRIDE packages and `packageconfiguration\` XML files. |
 | `G:\Pride\<install_dir>\` | Per-app installation folder (`inlineNeurodeskProbe`, `inlineSynthSegPride`, `inlineSynthSRPride`, `inlineFLAMeSPride`, `inlineN4Pride`, `inlineBrainchopPride`, `inlineDegibbsPride`, `inlineDwiDenoisePride`, `inlineBrainExtractionPride`, `inlineMuscleMapPride`, `inlineTotalSegmentatorPride`, `inlineTumourReportPride`, `inlineBisonPride`, `inlineQSMxTPride`, `inlineQibaMskPride`). |
 | `G:\Pride\packageconfiguration\<App>.xml` | PRIDE XML package registration file (generated from `app.toml`). |
-| `C:\Program Files (x86)\PMS\Mipnet91x64\PrideImportExport_win_cs.exe` | Philips PRIDE DICOM import/export utility (installed by Philips PRIDE). |
+| `C:\Program Files (x86)\PMS\Mipnet91x64\PrideImportExport_win_cs.exe` (or `G:\Pride\Tools\PrideImportExport\PrideImportExport_win_cs.exe` / `E:\Research\Pride\Tools\PrideImportExport\PrideImportExport_win_cs.exe` on R12.2.0; overridable via `PRIDE_EXPORTER`) | Philips PRIDE DICOM import/export utility (auto-discovered by `pride-runner.exe`). |
 | `G:\Pride\PrideInternalInputseries\<guid>\` | Per-job input workspace: contains `pride-launch.log`, `DICOM_<id>\`, and `<app>-work\`. |
 | `G:\Pride\PrideInternalOutputseries\<guid>\` | Per-job output directory: receives **only** completed, size-verified derived DICOM (`S01_IM_0001.dcm`, ...). |
 
@@ -225,9 +225,10 @@ Every job keeps full diagnostics under `G:\Pride\PrideInternalInputseries\<guid>
 
 | File / Folder | What to check |
 | :--- | :--- |
-| `pride-launch.log` | Early Perl trampoline handoff and `pride-runner.exe` exit status. |
+| `pride-launch.log` (or `G:\Pride\PrideInternalInputseries\pride-launch-legacy-<timestamp>-<pid>.log` on R12.2.0) | Early Perl trampoline handoff, synthesized legacy workspace GUID, and `pride-runner.exe` exit status. |
 | `<app>-work\self-check.log` | Preflight RAM, asset SHA-256, and external runtime checks (e.g., `synthseg.exe self-check`). |
-| `<app>-work\pride-export.log` | Exact output of `PrideImportExport_win_cs.exe`. |
+| `<app>-work\pride-export.log` | Exact output of `PrideImportExport_win_cs.exe` (`-t DICOM`). |
+| `<app>-work\pride-import.log` | Exact output of `PrideImportExport_win_cs.exe -t IMPDicom` (emitted on R12.2.0 legacy ROID consoles that require explicit DICOM re-import). |
 | `<app>-work\dcm2niix.log` / `dicom-convert.log` | NIfTI / BIDS conversion output. |
 | `<app>-work\synthseg.log` / `qsmxt-run.log` | Processing runtime, peak memory, and step logs. |
 | `<app>-work\job-summary.json` | Shareable, PHI-free JSON summary (stage timings, `PACKAGE-MANIFEST.txt` SHA-256, coverage/valid-fit metrics, published UIDs, and stable failure code). |
@@ -254,5 +255,9 @@ To reclaim disk space from aged completed workspaces on `G:` without touching ac
   - `pride-runner` never silently substitutes default spin-lock (`TSL`) or `TE` values. Run `apps/probe` and `pride-runner commission dicom-probe.json` on that exam to see which DICOM tag stores preparation timing on your Philips release.
 - **`FrameOfReferenceUID mismatch between DESS ... and MAPSS ...; cannot use for-identity alignment` (`qiba-msk`)**
   - The patient moved or was repositioned between DESS and MAPSS acquisitions. Re-run with `registration=rigid` in PRIDE command arguments (bounded 6-DOF NCC registration) and inspect the `S04` QC report + `qiba-msk-metrics.json` (`rigid_registration.ncc_after`) to confirm alignment quality.
+- **Philips R12.2.0 consoles (no `Mipnet91x64\PrideImportExport_win_cs.exe`, ROID-only launch)**
+  - `pride-launch.pl` and `pride-runner.exe` automatically detect legacy R12.2.0 invocations (`<SeriesInstanceUID>:<StudyUID>` with no `<job-guid>`), synthesize a unique `legacy-<uuid>` workspace under `G:\Pride\PrideInternalInputseries\` (printed to the per-launch `pride-launch-legacy-<timestamp>-<pid>.log`), auto-discover `G:\Pride\Tools\PrideImportExport\PrideImportExport_win_cs.exe` (or `E:\Research\Pride\Tools\PrideImportExport\PrideImportExport_win_cs.exe`), export Classic MR DICOM via `-t DICOM`, stamp `ProtocolName` from `SeriesDescription` (≤ 58 chars) on private staged copies **before** pre-publish Classic MR validation so Philips's `PRIDE-<ProtocolName>` naming stays distinct across series, explicitly import results back into the scanner database via `-t IMPDicom` (logged to `<app>-work\pride-import.log`), and remove the empty synthetic output folder after verified import.
+  - If `-t IMPDicom` fails (or reports an ambiguous status), inspect `<app>-work\pride-import.log`, verify whether the series appeared in the Philips database before rerunning, and manually remove any leftover `G:\Pride\PrideInternalOutputseries\legacy-<uuid>\` folder once resolved (permanent copies remain in `<app>-work\derived-dicom\`).
+  - If a site installs `PrideImportExport_win_cs.exe` in a non-standard directory, set the `PRIDE_EXPORTER` system/user environment variable to an **absolute path** rather than editing `pride-launch.pl` (which would invalidate `PACKAGE-MANIFEST.txt`).
 - **Derived series does not appear in the Philips database even though `pride-launch.log` succeeded**
   - Inspect the retained files in `<app>-work\derived-dicom\` alongside the Philips PRIDE framework's own import logs. `pride-runner` guarantees completed, size-verified files were copied into `PrideInternalOutputseries\<guid>`, but database import rules depend on the host PRIDE configuration.

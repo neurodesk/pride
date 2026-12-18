@@ -39,7 +39,7 @@ use pride_dicom::writer::{
     write_nifti_grid_classic_series_aligned_opts, DerivedOutputMode, DwiVolumeMatchSpec,
 };
 
-use super::{resolve_bundled_asset, EngineContext, EngineOutcome};
+use super::{prepare_staged_dicoms, resolve_bundled_asset, EngineContext, EngineOutcome};
 
 /// Execute a declarative `[webapp]` NIfTI pipeline:
 /// 1. Collect the single validated Classic MR slice stack.
@@ -911,6 +911,7 @@ pub fn run(ctx: &EngineContext<'_>) -> Result<EngineOutcome> {
         &ctx.workspace.output_dir,
         &ctx.workspace.work_dir,
         |staged| {
+            prepare_staged_dicoms(staged, ctx.invocation.mode)?;
             let mut grouped: BTreeMap<String, Vec<PathBuf>> = BTreeMap::new();
             for path in staged {
                 let name = path

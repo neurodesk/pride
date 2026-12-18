@@ -19,7 +19,7 @@ use pride_dicom::writer::{
     validate_derived_classic_mr_files, write_nifti_grid_classic_series, DerivedOutputMode,
 };
 
-use super::{resolve_bundled_asset, EngineContext, EngineOutcome};
+use super::{prepare_staged_dicoms, resolve_bundled_asset, EngineContext, EngineOutcome};
 
 const QSM_IMAGE_TYPE: &str = "DERIVED\\PRIMARY\\OTHER\\QUANTITATIVE";
 const QSM_DERIVATION_DESCRIPTION: &str =
@@ -221,6 +221,7 @@ pub fn run(ctx: &EngineContext<'_>) -> Result<EngineOutcome> {
         &ctx.workspace.output_dir,
         &ctx.workspace.work_dir,
         |staged| {
+            prepare_staged_dicoms(staged, ctx.invocation.mode)?;
             validate_derived_classic_mr_files(staged, &expected_study_uid)
                 .map_err(|err| err.to_string())
         },

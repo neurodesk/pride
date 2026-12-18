@@ -13,6 +13,9 @@ use crate::{PrideError, Result};
 pub const DEFAULT_SELF_CHECK_TIMEOUT: Duration = Duration::from_secs(120);
 /// Default wall-clock timeout for `PrideImportExport_win_cs.exe` DICOM export (10 minutes).
 pub const DEFAULT_EXPORT_TIMEOUT: Duration = Duration::from_secs(600);
+/// Default wall-clock timeout for legacy R12.2.0 `PrideImportExport_win_cs.exe -t IMPDicom`
+/// database import (20 minutes, longer than export to avoid interrupting scanner DB commits).
+pub const DEFAULT_IMPORT_TIMEOUT: Duration = Duration::from_secs(1200);
 /// Default wall-clock timeout for per-tool inference/conversion steps (`dcm2niix`, `qsmxt`, `synthseg`: 30 minutes).
 pub const DEFAULT_ENGINE_TIMEOUT: Duration = Duration::from_secs(1800);
 /// Environment variables stripped from untrusted/host inheritance before launching bundled webapps

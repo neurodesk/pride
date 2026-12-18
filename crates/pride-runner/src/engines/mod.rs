@@ -10,11 +10,12 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
 
 use anyhow::{bail, Context, Result};
-use pride_core::args::JobInvocation;
+use pride_core::args::{InvocationMode, JobInvocation};
 use pride_core::manifest::{AppManifest, PinnedAsset};
 use pride_core::paths::JobWorkspace;
 use pride_dicom::catalog::DicomCatalog;
 use pride_dicom::probe::ProbeReport;
+use pride_dicom::writer::stamp_protocol_name_on_files;
 
 /// Built-in specialized app IDs (declarative `[webapp]` manifests are supported automatically via
 /// [`webapp_nifti`]).
@@ -51,6 +52,23 @@ pub struct EngineOutcome {
 /// NIfTI engine.
 pub fn is_supported_engine(manifest: &AppManifest) -> bool {
     manifest.webapp.is_some() || SUPPORTED_ENGINE_IDS.contains(&manifest.id.as_str())
+}
+
+/// Prepare private staged derived DICOM files **before** pre-publish Classic MR validation.
+///
+/// In [`InvocationMode::LegacyRoid`], stamps `ProtocolName (0018,1030)` from
+/// `SeriesDescription (0008,103E)` (truncated to 58 chars) on the private staged copies so Philips
+/// R12.2.0 `PrideImportExport_win_cs.exe -t IMPDicom` displays distinct `PRIDE-<SeriesDescription>`
+/// labels while guaranteeing that every byte exposed in `output_dir` was validated after stamping
+/// and that `<work_dir>/derived-dicom` remains unmodified.
+pub fn prepare_staged_dicoms(
+    staged: &[PathBuf],
+    mode: InvocationMode,
+) -> std::result::Result<(), String> {
+    if mode == InvocationMode::LegacyRoid {
+        stamp_protocol_name_on_files(staged).map_err(|err| err.to_string())?;
+    }
+    Ok(())
 }
 
 /// Dispatch the app declared in `ctx.manifest` and return an [`EngineOutcome`] containing
