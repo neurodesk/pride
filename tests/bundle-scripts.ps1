@@ -379,12 +379,12 @@ required_notices = ["NOTICE\U0000002C2026.txt"]
         $CliUrl = "https://github.com/neurodesk/webapps/releases/download/$AppName-v0.1.20261119/$AppName-0.1.20261119-windows-x64.zip"
         $Raw = [regex]::Replace(
             $Raw,
-            '(?m)(id\s*=\s*"[^"]+-cli"\r?\n)',
+            '(?m)(^id\s*=\s*"[^"]+-cli"\r?\n)',
             "`$1source_url = `"$CliUrl`"`narchive_sha256 = `"$CliSha`"`n"
         )
         $Raw = [regex]::Replace(
             $Raw,
-            '(?m)(id\s*=\s*"dcm2niix"\r?\n)',
+            '(?m)(^id\s*=\s*"dcm2niix"\r?\n)',
             "`$1source_url = `"$Dcm2niixUrl`"`narchive_sha256 = `"$Dcm2niixSha`"`n"
         )
         $OutPath = Join-Path $Work "pinned-$AppName-app.toml"
