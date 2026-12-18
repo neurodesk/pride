@@ -1439,7 +1439,9 @@ fn run_e2e_legacy_r12_roid_mode_supports_env_exporter_and_multi_dir_export() {
     )
     .unwrap();
 
-    // Stub standalone PrideImportExport creating one DICOM_<id> folder per exported series.
+    // Stub standalone PrideImportExport creating one DICOM_<id> folder per exported series and
+    // recording exact argv tokens (one per line, separated by ---CALL---) to verify argument vector
+    // splitting.
     #[cfg(unix)]
     let exporter_path = {
         use std::os::unix::fs::PermissionsExt;
@@ -1447,7 +1449,8 @@ fn run_e2e_legacy_r12_roid_mode_supports_env_exporter_and_multi_dir_export() {
         fs::write(
             &p,
             format!(
-                "#!/bin/sh\nset -eu\nprintf '%s\\n' \"$*\" >> \"{}\"\nmkdir -p \"$2/DICOM_1001/DICOM/00001\" \"$2/DICOM_1002/DICOM/00001\"\ncp \"{}\" \"$2/DICOM_1001/DICOM/00001/IM_0001.dcm\"\ncp \"{}\" \"$2/DICOM_1002/DICOM/00001/IM_0001.dcm\"\n",
+                "#!/bin/sh\nset -eu\nprintf '%s\\n' '---CALL---' >> \"{}\"\nfor a in \"$@\"; do printf '%s\\n' \"$a\" >> \"{}\"; done\nmkdir -p \"$2/DICOM_1001/DICOM/00001\" \"$2/DICOM_1002/DICOM/00001\"\ncp \"{}\" \"$2/DICOM_1001/DICOM/00001/IM_0001.dcm\"\ncp \"{}\" \"$2/DICOM_1002/DICOM/00001/IM_0001.dcm\"\n",
+                calls_log.display(),
                 calls_log.display(),
                 fixture1.display(),
                 fixture2.display()
@@ -1463,7 +1466,8 @@ fn run_e2e_legacy_r12_roid_mode_supports_env_exporter_and_multi_dir_export() {
         fs::write(
             &p,
             format!(
-                "@echo off\r\necho %*>>\"{}\"\r\nmkdir \"%~2\\DICOM_1001\\DICOM\\00001\"\r\nmkdir \"%~2\\DICOM_1002\\DICOM\\00001\"\r\ncopy /Y \"{}\" \"%~2\\DICOM_1001\\DICOM\\00001\\IM_0001.dcm\" > NUL\r\ncopy /Y \"{}\" \"%~2\\DICOM_1002\\DICOM\\00001\\IM_0001.dcm\" > NUL\r\n",
+                "@echo off\r\necho ---CALL--->>\"{}\"\r\nfor %%A in (%*) do echo %%~A>>\"{}\"\r\nmkdir \"%~2\\DICOM_1001\\DICOM\\00001\"\r\nmkdir \"%~2\\DICOM_1002\\DICOM\\00001\"\r\ncopy /Y \"{}\" \"%~2\\DICOM_1001\\DICOM\\00001\\IM_0001.dcm\" > NUL\r\ncopy /Y \"{}\" \"%~2\\DICOM_1002\\DICOM\\00001\\IM_0001.dcm\" > NUL\r\n",
+                calls_log.display(),
                 calls_log.display(),
                 fixture1.display(),
                 fixture2.display()
@@ -1498,13 +1502,35 @@ fn run_e2e_legacy_r12_roid_mode_supports_env_exporter_and_multi_dir_export() {
         String::from_utf8_lossy(&out.stderr)
     );
 
-    // Exporter must be called exactly once (-t DICOM with both ROIDs; NO -t IMPDicom for probe).
+    // Exporter must be called exactly once (-t DICOM with two distinct ROID argv tokens; NO -t IMPDicom for probe).
     let calls_raw = fs::read_to_string(&calls_log).unwrap();
-    let calls: Vec<&str> = calls_raw.lines().collect();
-    assert_eq!(calls.len(), 1, "expected only export call, got: {calls:?}");
-    assert!(calls[0].contains("-t DICOM"));
-    assert!(calls[0].contains(&roid1));
-    assert!(calls[0].contains(&roid2));
+    let call_argvs: Vec<Vec<&str>> = calls_raw
+        .split("---CALL---")
+        .filter(|chunk| !chunk.trim().is_empty())
+        .map(|chunk| {
+            chunk
+                .lines()
+                .map(str::trim)
+                .filter(|l| !l.is_empty())
+                .collect()
+        })
+        .collect();
+    assert_eq!(
+        call_argvs.len(),
+        1,
+        "expected only export call, got: {call_argvs:?}"
+    );
+    assert_eq!(
+        call_argvs[0].len(),
+        6,
+        "unexpected export argv: {:?}",
+        call_argvs[0]
+    );
+    assert_eq!(call_argvs[0][0], "-p");
+    assert_eq!(call_argvs[0][2], "-t");
+    assert_eq!(call_argvs[0][3], "DICOM");
+    assert_eq!(call_argvs[0][4], roid1);
+    assert_eq!(call_argvs[0][5], roid2);
 
     // Discover the synthesized legacy-* GUID workspace under input_root.
     let guid_dirs: Vec<_> = fs::read_dir(&input_root)
@@ -1528,9 +1554,14 @@ fn run_e2e_legacy_r12_roid_mode_supports_env_exporter_and_multi_dir_export() {
             .unwrap();
     assert_eq!(summary["status"], "succeeded");
     assert_eq!(summary["invocation_mode"], "legacy_roid");
+    assert_eq!(summary["exporter_source"], "env");
     assert_eq!(summary["input_series_count"], 2);
-    // Stdout must trace the synthesized legacy-* GUID and work directory.
+    // Stdout must trace the resolved exporter and synthesized legacy-* GUID and work directory.
     let stdout_text = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        stdout_text.contains("source=env"),
+        "expected stdout to report exporter source, got: {stdout_text}"
+    );
     assert!(
         stdout_text.contains(&format!("guid={guid_name}")),
         "expected stdout to report legacy workspace guid, got: {stdout_text}"
@@ -1864,7 +1895,8 @@ fn run_e2e_legacy_r12_roid_mode_stamps_protocol_name_and_invokes_impdicom() {
         }
     }
 
-    // Cross-platform stub PrideImportExport supporting `-t DICOM` (2 DICOM_<id> dirs) and `-t IMPDicom`.
+    // Cross-platform stub PrideImportExport supporting `-t DICOM` (2 DICOM_<id> dirs) and `-t IMPDicom`,
+    // recording exact argv vectors per invocation.
     #[cfg(unix)]
     let exporter = {
         use std::os::unix::fs::PermissionsExt;
@@ -1872,7 +1904,8 @@ fn run_e2e_legacy_r12_roid_mode_stamps_protocol_name_and_invokes_impdicom() {
         fs::write(
             &p,
             format!(
-                "#!/bin/sh\nset -eu\nprintf '%s\\n' \"$*\" >> \"{}\"\nDIR=\"$2\"\nMODE=\"$4\"\nif [ \"$MODE\" = \"DICOM\" ]; then\n  mkdir -p \"$DIR/DICOM_4201\" \"$DIR/DICOM_4202\"\n  cp \"{}\"/*.dcm \"$DIR/DICOM_4201/\"\n  cp \"{}\"/*.dcm \"$DIR/DICOM_4202/\"\n  exit 0\nfi\nif [ \"$MODE\" = \"IMPDicom\" ]; then\n  if [ -f \"{}\" ]; then\n    echo 'Simulated silent ImportDicom=false (files left in output_dir)'\n    exit 0\n  fi\n  cp \"$DIR\"/*.dcm \"{}/\"\n  rm -f \"$DIR\"/*.dcm\n  echo 'Pride Import-Store Completed'\n  exit 0\nfi\necho \"unexpected mode $MODE\" >&2\nexit 2\n",
+                "#!/bin/sh\nset -eu\nprintf '%s\\n' '---CALL---' >> \"{}\"\nfor a in \"$@\"; do printf '%s\\n' \"$a\" >> \"{}\"; done\nDIR=\"$2\"\nMODE=\"$4\"\nif [ \"$MODE\" = \"DICOM\" ]; then\n  mkdir -p \"$DIR/DICOM_4201\" \"$DIR/DICOM_4202\"\n  cp \"{}\"/*.dcm \"$DIR/DICOM_4201/\"\n  cp \"{}\"/*.dcm \"$DIR/DICOM_4202/\"\n  exit 0\nfi\nif [ \"$MODE\" = \"IMPDicom\" ]; then\n  if [ -f \"{}\" ]; then\n    echo 'Simulated silent ImportDicom=false (files left in output_dir)'\n    exit 0\n  fi\n  cp \"$DIR\"/*.dcm \"{}/\"\n  rm -f \"$DIR\"/*.dcm\n  echo 'Pride Import-Store Completed'\n  exit 0\nfi\necho \"unexpected mode $MODE\" >&2\nexit 2\n",
+                calls_log.display(),
                 calls_log.display(),
                 dess_src_dir.display(),
                 mapss_src_dir.display(),
@@ -1890,7 +1923,8 @@ fn run_e2e_legacy_r12_roid_mode_stamps_protocol_name_and_invokes_impdicom() {
         fs::write(
             &p,
             format!(
-                "@echo off\r\necho %*>>\"{}\"\r\nif /I \"%~4\"==\"DICOM\" (\r\n  mkdir \"%~2\\DICOM_4201\"\r\n  mkdir \"%~2\\DICOM_4202\"\r\n  copy /Y \"{}\\*.dcm\" \"%~2\\DICOM_4201\\\" > NUL\r\n  copy /Y \"{}\\*.dcm\" \"%~2\\DICOM_4202\\\" > NUL\r\n  exit /b 0\r\n)\r\nif /I \"%~4\"==\"IMPDicom\" (\r\n  if exist \"{}\" (\r\n    echo Simulated silent ImportDicom=false\r\n    exit /b 0\r\n  )\r\n  copy /Y \"%~2\\*.dcm\" \"{}\" > NUL\r\n  del /Q \"%~2\\*.dcm\" > NUL\r\n  echo Pride Import-Store Completed\r\n  exit /b 0\r\n)\r\necho unexpected mode %~4 1>&2\r\nexit /b 2\r\n",
+                "@echo off\r\necho ---CALL--->>\"{}\"\r\nfor %%A in (%*) do echo %%~A>>\"{}\"\r\nif /I \"%~4\"==\"DICOM\" (\r\n  mkdir \"%~2\\DICOM_4201\"\r\n  mkdir \"%~2\\DICOM_4202\"\r\n  copy /Y \"{}\\*.dcm\" \"%~2\\DICOM_4201\\\" > NUL\r\n  copy /Y \"{}\\*.dcm\" \"%~2\\DICOM_4202\\\" > NUL\r\n  exit /b 0\r\n)\r\nif /I \"%~4\"==\"IMPDicom\" (\r\n  if exist \"{}\" (\r\n    echo Simulated silent ImportDicom=false\r\n    exit /b 0\r\n  )\r\n  copy /Y \"%~2\\*.dcm\" \"{}\" > NUL\r\n  del /Q \"%~2\\*.dcm\" > NUL\r\n  echo Pride Import-Store Completed\r\n  exit /b 0\r\n)\r\necho unexpected mode %~4 1>&2\r\nexit /b 2\r\n",
+                calls_log.display(),
                 calls_log.display(),
                 dess_src_dir.display(),
                 mapss_src_dir.display(),
@@ -1928,14 +1962,34 @@ fn run_e2e_legacy_r12_roid_mode_stamps_protocol_name_and_invokes_impdicom() {
     );
 
     let calls_raw = fs::read_to_string(&calls_log).unwrap();
-    let calls: Vec<&str> = calls_raw.lines().collect();
+    let call_argvs: Vec<Vec<&str>> = calls_raw
+        .split("---CALL---")
+        .filter(|chunk| !chunk.trim().is_empty())
+        .map(|chunk| {
+            chunk
+                .lines()
+                .map(str::trim)
+                .filter(|l| !l.is_empty())
+                .collect()
+        })
+        .collect();
     assert_eq!(
-        calls.len(),
+        call_argvs.len(),
         2,
-        "expected DICOM export + IMPDicom import, got: {calls:?}"
+        "expected DICOM export + IMPDicom import, got: {call_argvs:?}"
     );
-    assert!(calls[0].contains("-t DICOM") && calls[0].contains(&roid_dess));
-    assert!(calls[1].contains("-t IMPDicom") && calls[1].contains(&roid_dess));
+    assert_eq!(call_argvs[0].len(), 6);
+    assert_eq!(call_argvs[0][0], "-p");
+    assert_eq!(call_argvs[0][2], "-t");
+    assert_eq!(call_argvs[0][3], "DICOM");
+    assert_eq!(call_argvs[0][4], roid_dess);
+    assert_eq!(call_argvs[0][5], roid_mapss);
+    assert_eq!(call_argvs[1].len(), 6);
+    assert_eq!(call_argvs[1][0], "-p");
+    assert_eq!(call_argvs[1][2], "-t");
+    assert_eq!(call_argvs[1][3], "IMPDicom");
+    assert_eq!(call_argvs[1][4], roid_dess);
+    assert_eq!(call_argvs[1][5], roid_mapss);
 
     // Verify stamped ProtocolName on imported S01 and S02 matches each series' SeriesDescription.
     for fname in ["S01_IM_0001.dcm", "S02_IM_0001.dcm", "S04_IM_0001.dcm"] {
@@ -2015,4 +2069,36 @@ fn run_e2e_legacy_r12_roid_mode_stamps_protocol_name_and_invokes_impdicom() {
         "unexpected stderr: {}",
         String::from_utf8_lossy(&bad.stderr)
     );
+    // Verify failed-import recovery evidence: output files preserved, and job-summary.json retains
+    // published_file_count, published_series_uids, import_status="failed", failure_code="import_failed",
+    // and stage_timings_ms["import"].
+    let bad_guid_dir = fs::read_dir(&input_root)
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .find(|p| p.is_dir() && p.file_name().unwrap().to_string_lossy() != guid_name)
+        .expect("expected second legacy workspace for failed import");
+    let bad_guid_name = bad_guid_dir.file_name().unwrap().to_string_lossy();
+    let bad_out_dir = output_root.join(bad_guid_name.as_ref());
+    assert!(
+        bad_out_dir.join("S01_IM_0001.dcm").is_file(),
+        "expected unimported files to be preserved in {}",
+        bad_out_dir.display()
+    );
+    let bad_summary: serde_json::Value = serde_json::from_str(
+        &fs::read_to_string(bad_guid_dir.join("qiba-msk-work").join("job-summary.json")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(bad_summary["status"], "failed");
+    assert_eq!(bad_summary["failure_code"], "import_failed");
+    assert_eq!(bad_summary["import_status"], "failed");
+    assert_eq!(
+        bad_summary["published_file_count"],
+        summary["published_file_count"]
+    );
+    assert!(bad_summary["published_file_count"].as_u64().unwrap() > 0);
+    assert_eq!(
+        bad_summary["metrics"]["seg_model"],
+        summary["metrics"]["seg_model"]
+    );
+    assert!(bad_summary["stage_timings_ms"].get("import").is_some());
 }

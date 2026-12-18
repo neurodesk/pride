@@ -783,6 +783,93 @@ fn open_dir_nofollow(dir: &Path) -> Result<File> {
     Ok(handle)
 }
 
+/// Open an existing regular file for reading without following symlinks or Windows reparse points.
+///
+/// Verifies on Unix that the opened file descriptor's `(dev, ino)` matches the pre-open `lstat`
+/// metadata, and on Windows that `FILE_FLAG_OPEN_REPARSE_POINT` opened a non-reparse regular file.
+///
+/// # Errors
+/// Returns [`DicomError::SymlinkRefused`] or [`DicomError::Io`].
+pub fn open_regular_file_nofollow(path: &Path) -> Result<File> {
+    let pre_meta = fs::symlink_metadata(path).map_err(|source| DicomError::Io {
+        action: "inspecting file before no-follow open",
+        path: path.to_path_buf(),
+        source,
+    })?;
+    if pre_meta.file_type().is_symlink() {
+        return Err(DicomError::SymlinkRefused {
+            path: path.to_path_buf(),
+        });
+    }
+    if !pre_meta.is_file() {
+        return Err(DicomError::Io {
+            action: "refusing non-regular file during no-follow open",
+            path: path.to_path_buf(),
+            source: std::io::Error::new(std::io::ErrorKind::InvalidInput, "not a regular file"),
+        });
+    }
+
+    let mut opts = fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(libc::O_NOFOLLOW);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        const FILE_SHARE_READ: u32 = 0x0000_0001;
+        const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+        opts.share_mode(FILE_SHARE_READ)
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+    }
+
+    let file = opts.open(path).map_err(|source| {
+        #[cfg(unix)]
+        if source.raw_os_error() == Some(libc::ELOOP) {
+            return DicomError::SymlinkRefused {
+                path: path.to_path_buf(),
+            };
+        }
+        DicomError::Io {
+            action: "opening file without following symlinks",
+            path: path.to_path_buf(),
+            source,
+        }
+    })?;
+    let fmeta = file.metadata().map_err(|source| DicomError::Io {
+        action: "inspecting opened file handle",
+        path: path.to_path_buf(),
+        source,
+    })?;
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+        if (fmeta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+            return Err(DicomError::SymlinkRefused {
+                path: path.to_path_buf(),
+            });
+        }
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if fmeta.dev() != pre_meta.dev() || fmeta.ino() != pre_meta.ino() {
+            return Err(DicomError::SymlinkRefused {
+                path: path.to_path_buf(),
+            });
+        }
+    }
+    if !fmeta.is_file() {
+        return Err(DicomError::SymlinkRefused {
+            path: path.to_path_buf(),
+        });
+    }
+    Ok(file)
+}
+
 fn open_regular_nofollow(path: &Path) -> Result<File> {
     let pre_meta = fs::symlink_metadata(path).map_err(|source| DicomError::Io {
         action: "inspecting NIfTI file",

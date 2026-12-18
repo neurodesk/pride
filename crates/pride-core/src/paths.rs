@@ -564,14 +564,102 @@ pub fn discover_export_dirs(input_dir: &Path, max_expected: usize) -> Result<Vec
     Ok(matches)
 }
 
-/// Resolve the Philips PRIDE exporter executable path using strict precedence:
-/// 1. Explicit `--exporter` CLI override (must be an absolute path to a regular non-symlink file).
-/// 2. Explicit `PRIDE_EXPORTER` environment variable (must be an absolute path to a regular non-symlink file).
+/// How the Philips PRIDE exporter executable path was selected.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ExporterSource {
+    /// Explicit `--exporter` CLI flag.
+    Cli,
+    /// Explicit `PRIDE_EXPORTER` environment variable.
+    Env,
+    /// Auto-discovered from built-in candidate locations for the detected invocation mode.
+    Auto,
+}
+
+impl ExporterSource {
+    /// Stable lowercase identifier serialized into logs and `job-summary.json`.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Cli => "cli",
+            Self::Env => "env",
+            Self::Auto => "auto",
+        }
+    }
+}
+
+/// Resolved Philips PRIDE exporter path together with its selection source.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResolvedExporter {
+    /// Validated path to the exporter executable.
+    pub path: PathBuf,
+    /// Precedence source that selected [`Self::path`].
+    pub source: ExporterSource,
+}
+
+/// Return the ordered built-in exporter auto-discovery candidates for `mode`.
+pub fn exporter_candidates_for_mode(mode: InvocationMode) -> Vec<&'static str> {
+    let mut candidates = Vec::with_capacity(1 + FALLBACK_PRIDE_EXPORTERS.len());
+    candidates.push(DEFAULT_PRIDE_EXPORTER);
+    if mode == InvocationMode::LegacyRoid {
+        candidates.extend_from_slice(FALLBACK_PRIDE_EXPORTERS);
+    }
+    candidates
+}
+
+/// Resolve the Philips PRIDE exporter executable path and its selection source using strict
+/// precedence:
+/// 1. Explicit `--exporter` CLI override (must be an absolute path to a regular non-symlink file
+///    with no symlink ancestors).
+/// 2. Explicit `PRIDE_EXPORTER` environment variable (same validation rules).
 /// 3. Ordered `candidates` list (default `Mipnet91x64`, plus standalone R12.2.0 fallback paths in
 ///    [`InvocationMode::LegacyRoid`]).
 ///
 /// Explicit overrides fail closed without falling back if missing or invalid. Symbolic links are
-/// refused at every step.
+/// refused at every ancestor and leaf component.
+///
+/// # Errors
+/// Returns [`PrideError::InvalidExporterOverride`], [`PrideError::ExporterNotFound`],
+/// [`PrideError::SymlinkRefused`], or [`PrideError::Io`].
+pub fn resolve_exporter_with_source(
+    cli_override: Option<&Path>,
+    env_override: Option<&OsStr>,
+    candidates: &[&str],
+) -> Result<ResolvedExporter> {
+    if let Some(path) = cli_override {
+        return Ok(ResolvedExporter {
+            path: validate_explicit_exporter(path)?,
+            source: ExporterSource::Cli,
+        });
+    }
+    if let Some(raw) = env_override {
+        if !raw.is_empty() {
+            return Ok(ResolvedExporter {
+                path: validate_explicit_exporter(Path::new(raw))?,
+                source: ExporterSource::Env,
+            });
+        }
+    }
+
+    let mut searched = Vec::with_capacity(candidates.len());
+    for candidate in candidates {
+        let path = Path::new(candidate);
+        searched.push(path.to_path_buf());
+        match inspect_candidate_exporter(path)? {
+            Some(found) => {
+                return Ok(ResolvedExporter {
+                    path: found,
+                    source: ExporterSource::Auto,
+                });
+            }
+            None => continue,
+        }
+    }
+
+    Err(PrideError::ExporterNotFound { searched })
+}
+
+/// Resolve the Philips PRIDE exporter executable path using strict precedence.
+///
+/// Convenience wrapper around [`resolve_exporter_with_source`].
 ///
 /// # Errors
 /// Returns [`PrideError::InvalidExporterOverride`], [`PrideError::ExporterNotFound`],
@@ -581,45 +669,10 @@ pub fn resolve_exporter_path(
     env_override: Option<&OsStr>,
     candidates: &[&str],
 ) -> Result<PathBuf> {
-    if let Some(path) = cli_override {
-        return validate_explicit_exporter(path);
-    }
-    if let Some(raw) = env_override {
-        if !raw.is_empty() {
-            return validate_explicit_exporter(Path::new(raw));
-        }
-    }
-
-    let mut searched = Vec::with_capacity(candidates.len());
-    for candidate in candidates {
-        let path = Path::new(candidate);
-        searched.push(path.to_path_buf());
-        match fs::symlink_metadata(path) {
-            Ok(meta) => {
-                if meta.file_type().is_symlink() {
-                    return Err(PrideError::SymlinkRefused {
-                        path: path.to_path_buf(),
-                    });
-                }
-                if meta.file_type().is_file() {
-                    return Ok(path.to_path_buf());
-                }
-            }
-            Err(err) if is_exporter_candidate_absent(&err) => {}
-            Err(source) => {
-                return Err(PrideError::Io {
-                    action: "inspecting PRIDE exporter candidate",
-                    path: path.to_path_buf(),
-                    source,
-                });
-            }
-        }
-    }
-
-    Err(PrideError::ExporterNotFound { searched })
+    resolve_exporter_with_source(cli_override, env_override, candidates).map(|r| r.path)
 }
 
-/// Resolve the Philips PRIDE exporter path for the given [`InvocationMode`].
+/// Resolve the Philips PRIDE exporter path and source for the given [`InvocationMode`].
 ///
 /// In [`InvocationMode::Guid`], auto-discovery searches only [`DEFAULT_PRIDE_EXPORTER`]
 /// (`Mipnet91x64`) so multi-series comma-separated GUID jobs never silently bind to the standalone
@@ -630,17 +683,81 @@ pub fn resolve_exporter_path(
 /// # Errors
 /// Returns [`PrideError::InvalidExporterOverride`], [`PrideError::ExporterNotFound`],
 /// [`PrideError::SymlinkRefused`], or [`PrideError::Io`].
+pub fn resolve_default_exporter_with_source(
+    cli_override: Option<&Path>,
+    mode: InvocationMode,
+) -> Result<ResolvedExporter> {
+    let env_val = std::env::var_os(PRIDE_EXPORTER_ENV_VAR);
+    let candidates = exporter_candidates_for_mode(mode);
+    resolve_exporter_with_source(cli_override, env_val.as_deref(), &candidates)
+}
+
+/// Resolve the Philips PRIDE exporter path for the given [`InvocationMode`].
+///
+/// Convenience wrapper around [`resolve_default_exporter_with_source`].
+///
+/// # Errors
+/// Returns [`PrideError::InvalidExporterOverride`], [`PrideError::ExporterNotFound`],
+/// [`PrideError::SymlinkRefused`], or [`PrideError::Io`].
 pub fn resolve_default_exporter(
     cli_override: Option<&Path>,
     mode: InvocationMode,
 ) -> Result<PathBuf> {
-    let env_val = std::env::var_os(PRIDE_EXPORTER_ENV_VAR);
-    let mut candidates = Vec::with_capacity(1 + FALLBACK_PRIDE_EXPORTERS.len());
-    candidates.push(DEFAULT_PRIDE_EXPORTER);
-    if mode == InvocationMode::LegacyRoid {
-        candidates.extend_from_slice(FALLBACK_PRIDE_EXPORTERS);
+    resolve_default_exporter_with_source(cli_override, mode).map(|r| r.path)
+}
+
+fn inspect_candidate_exporter(path: &Path) -> Result<Option<PathBuf>> {
+    let mut prefix = PathBuf::new();
+    for component in path.components() {
+        prefix.push(component.as_os_str());
+        match component {
+            std::path::Component::Prefix(_) | std::path::Component::RootDir => continue,
+            std::path::Component::CurDir | std::path::Component::ParentDir => {
+                return Err(PrideError::InvalidExporterOverride {
+                    value: path.to_string_lossy().into_owned(),
+                    reason: "exporter path must not contain '.' or '..' traversal components"
+                        .to_string(),
+                });
+            }
+            std::path::Component::Normal(_) => {}
+        }
+        match fs::symlink_metadata(&prefix) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() {
+                    return Err(PrideError::SymlinkRefused { path: prefix });
+                }
+            }
+            Err(err) if is_exporter_candidate_absent(&err) => return Ok(None),
+            Err(source) => {
+                return Err(PrideError::Io {
+                    action: "inspecting PRIDE exporter candidate",
+                    path: prefix,
+                    source,
+                });
+            }
+        }
     }
-    resolve_exporter_path(cli_override, env_val.as_deref(), &candidates)
+
+    match fs::symlink_metadata(path) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() {
+                return Err(PrideError::SymlinkRefused {
+                    path: path.to_path_buf(),
+                });
+            }
+            if meta.file_type().is_file() {
+                Ok(Some(path.to_path_buf()))
+            } else {
+                Ok(None)
+            }
+        }
+        Err(err) if is_exporter_candidate_absent(&err) => Ok(None),
+        Err(source) => Err(PrideError::Io {
+            action: "inspecting PRIDE exporter candidate",
+            path: path.to_path_buf(),
+            source,
+        }),
+    }
 }
 
 fn is_exporter_candidate_absent(err: &std::io::Error) -> bool {
@@ -650,8 +767,10 @@ fn is_exporter_candidate_absent(err: &std::io::Error) -> bool {
     #[cfg(windows)]
     if let Some(code) = err.raw_os_error() {
         // ERROR_NOT_READY (21, e.g. unmounted optical/removable G: drive),
-        // ERROR_BAD_NETPATH (53), ERROR_DEV_NOT_EXIST (55).
-        if matches!(code, 21 | 53 | 55) {
+        // ERROR_BAD_NETPATH (53), ERROR_DEV_NOT_EXIST (55),
+        // ERROR_NETNAME_DELETED (64), ERROR_BAD_NET_NAME (67),
+        // ERROR_NETWORK_UNREACHABLE (1231).
+        if matches!(code, 21 | 53 | 55 | 64 | 67 | 1231) {
             return true;
         }
     }
@@ -678,6 +797,42 @@ fn validate_explicit_exporter(path: &Path) -> Result<PathBuf> {
             reason: "exporter path must be an absolute path".to_string(),
         });
     }
+    // Check every ancestor component (and reject `.` / `..`) so an ancestor symlink or junction
+    // cannot redirect execution to a different binary than inspected.
+    let mut prefix = PathBuf::new();
+    for component in path.components() {
+        prefix.push(component.as_os_str());
+        match component {
+            std::path::Component::Prefix(_) | std::path::Component::RootDir => continue,
+            std::path::Component::CurDir | std::path::Component::ParentDir => {
+                return Err(PrideError::InvalidExporterOverride {
+                    value: display.into_owned(),
+                    reason: "exporter path must not contain '.' or '..' traversal components"
+                        .to_string(),
+                });
+            }
+            std::path::Component::Normal(_) => {}
+        }
+        match fs::symlink_metadata(&prefix) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() {
+                    return Err(PrideError::SymlinkRefused { path: prefix });
+                }
+            }
+            Err(err) if is_exporter_candidate_absent(&err) => {
+                return Err(PrideError::ExporterNotFound {
+                    searched: vec![path.to_path_buf()],
+                });
+            }
+            Err(source) => {
+                return Err(PrideError::Io {
+                    action: "inspecting explicit PRIDE exporter override",
+                    path: prefix,
+                    source,
+                });
+            }
+        }
+    }
     match fs::symlink_metadata(path) {
         Ok(meta) => {
             if meta.file_type().is_symlink() {
@@ -685,16 +840,38 @@ fn validate_explicit_exporter(path: &Path) -> Result<PathBuf> {
                     path: path.to_path_buf(),
                 });
             }
-            if meta.file_type().is_file() {
-                Ok(path.to_path_buf())
-            } else {
-                Err(PrideError::ExporterNotFound {
+            if !meta.file_type().is_file() {
+                return Err(PrideError::ExporterNotFound {
                     searched: vec![path.to_path_buf()],
-                })
+                });
             }
+            #[cfg(windows)]
+            {
+                let is_exe = path
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .is_some_and(|e| e.eq_ignore_ascii_case("exe"));
+                if !is_exe {
+                    let mut shadowed = path.as_os_str().to_os_string();
+                    shadowed.push(".exe");
+                    if fs::symlink_metadata(Path::new(&shadowed)).is_ok() {
+                        return Err(PrideError::InvalidExporterOverride {
+                            value: display.into_owned(),
+                            reason: "non-.exe exporter override is shadowed by a sibling .exe"
+                                .to_string(),
+                        });
+                    }
+                }
+            }
+            Ok(path.to_path_buf())
         }
-        Err(_) => Err(PrideError::ExporterNotFound {
+        Err(err) if is_exporter_candidate_absent(&err) => Err(PrideError::ExporterNotFound {
             searched: vec![path.to_path_buf()],
+        }),
+        Err(source) => Err(PrideError::Io {
+            action: "inspecting explicit PRIDE exporter override",
+            path: path.to_path_buf(),
+            source,
         }),
     }
 }
@@ -960,7 +1137,7 @@ mod tests {
         let missing_only = [missing_primary.to_str().unwrap()];
         assert!(matches!(
             resolve_exporter_path(None, None, &missing_only),
-            Err(PrideError::ExporterNotFound { searched }) if searched == vec![missing_primary]
+            Err(PrideError::ExporterNotFound { searched }) if searched == vec![missing_primary.clone()]
         ));
         // 8. discover_export_dirs returns UnexpectedExportSet when zero directories exist.
         let empty_in = temp.path().join("empty_in");
@@ -973,6 +1150,62 @@ mod tests {
                 ..
             })
         ));
+        // 9. Mode-scoped auto-discovery candidates isolate Guid from LegacyRoid fallbacks.
+        assert_eq!(
+            exporter_candidates_for_mode(InvocationMode::Guid),
+            vec![DEFAULT_PRIDE_EXPORTER]
+        );
+        let legacy_cands = exporter_candidates_for_mode(InvocationMode::LegacyRoid);
+        assert_eq!(legacy_cands[0], DEFAULT_PRIDE_EXPORTER);
+        assert_eq!(&legacy_cands[1..], FALLBACK_PRIDE_EXPORTERS);
+
+        // 10. Source reporting distinguishes cli, env, and auto.
+        let resolved_cli =
+            resolve_exporter_with_source(Some(&cli_exp), Some(env_exp.as_os_str()), &candidates)
+                .unwrap();
+        assert_eq!(resolved_cli.source, ExporterSource::Cli);
+        let resolved_env =
+            resolve_exporter_with_source(None, Some(env_exp.as_os_str()), &candidates).unwrap();
+        assert_eq!(resolved_env.source, ExporterSource::Env);
+        let resolved_auto = resolve_exporter_with_source(None, None, &candidates).unwrap();
+        assert_eq!(resolved_auto.source, ExporterSource::Auto);
+
+        // 11. Ancestor symlinks and `..` traversal components are refused.
+        let traversal = temp.path().join("..").join("cli_exporter.exe");
+        assert!(matches!(
+            resolve_exporter_path(Some(&traversal), None, &candidates),
+            Err(PrideError::InvalidExporterOverride { .. })
+        ));
+        assert!(is_exporter_candidate_absent(&std::io::Error::new(
+            ErrorKind::NotFound,
+            "missing"
+        )));
+        assert!(!is_exporter_candidate_absent(&std::io::Error::new(
+            ErrorKind::PermissionDenied,
+            "denied"
+        )));
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+
+            let real_dir = temp.path().join("real_bin");
+            fs::create_dir_all(&real_dir).unwrap();
+            let real_exe = real_dir.join("exporter.exe");
+            fs::write(&real_exe, b"exe").unwrap();
+            let link_dir = temp.path().join("link_bin");
+            symlink(&real_dir, &link_dir).unwrap();
+            let via_link = link_dir.join("exporter.exe");
+            assert!(matches!(
+                resolve_exporter_path(Some(&via_link), None, &candidates),
+                Err(PrideError::SymlinkRefused { .. })
+            ));
+            let via_link_str = via_link.to_str().unwrap();
+            assert!(matches!(
+                resolve_exporter_path(None, None, &[via_link_str]),
+                Err(PrideError::SymlinkRefused { .. })
+            ));
+        }
     }
 
     #[test]

@@ -8320,6 +8320,7 @@ const PRIDE_IMPORT_PROTOCOL_MAX_CHARS: usize = 58;
 /// [`DicomError::DicomWrite`].
 pub fn stamp_protocol_name_on_files(paths: &[PathBuf]) -> Result<usize> {
     let mut updated = 0usize;
+    let mut stamped_by_proto: BTreeMap<String, String> = BTreeMap::new();
     for path in paths {
         if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
             let parent_meta = fs::symlink_metadata(parent).map_err(|source| DicomError::Io {
@@ -8364,6 +8365,14 @@ pub fn stamp_protocol_name_on_files(paths: &[PathBuf]) -> Result<usize> {
                     .to_string(),
             });
         };
+        if desc.contains('\\') || desc.chars().any(char::is_control) {
+            return Err(DicomError::InvalidAttribute {
+                path: path.clone(),
+                attribute: "SeriesDescription",
+                detail: "derived DICOM SeriesDescription contains backslash or control characters invalid for DICOM LO ProtocolName"
+                    .to_string(),
+            });
+        }
         let proto: String = desc
             .chars()
             .take(PRIDE_IMPORT_PROTOCOL_MAX_CHARS)
@@ -8378,6 +8387,21 @@ pub fn stamp_protocol_name_on_files(paths: &[PathBuf]) -> Result<usize> {
                     .to_string(),
             });
         }
+        if let Some(series_uid) = read_trimmed_str(&obj, tags::SERIES_INSTANCE_UID) {
+            if let Some(existing_uid) = stamped_by_proto.get(&proto) {
+                if existing_uid != &series_uid {
+                    return Err(DicomError::InvalidAttribute {
+                        path: path.clone(),
+                        attribute: "ProtocolName",
+                        detail: format!(
+                            "truncated legacy ProtocolName '{proto}' collides between distinct derived series '{existing_uid}' and '{series_uid}'"
+                        ),
+                    });
+                }
+            } else {
+                stamped_by_proto.insert(proto.clone(), series_uid);
+            }
+        }
         obj.put_element(DataElement::new(
             tags::PROTOCOL_NAME,
             VR::LO,
@@ -8385,16 +8409,18 @@ pub fn stamp_protocol_name_on_files(paths: &[PathBuf]) -> Result<usize> {
         ));
 
         let tmp_path = path.with_extension("dcm.tmp");
+        let tmp_file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp_path)
+            .map_err(|source| DicomError::Io {
+                action: "creating temporary staged DICOM during ProtocolName update",
+                path: tmp_path.clone(),
+                source,
+            })?;
+        // Only remove `tmp_path` on failure once this call actually created it (never clobber a
+        // pre-existing file if `create_new` failed with `AlreadyExists`).
         let write_result = (|| -> Result<()> {
-            let tmp_file = OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(&tmp_path)
-                .map_err(|source| DicomError::Io {
-                    action: "creating temporary staged DICOM during ProtocolName update",
-                    path: tmp_path.clone(),
-                    source,
-                })?;
             let mut writer = BufWriter::new(tmp_file);
             obj.write_all(&mut writer)
                 .map_err(|err| DicomError::DicomWrite {
@@ -8422,7 +8448,7 @@ pub fn stamp_protocol_name_on_files(paths: &[PathBuf]) -> Result<usize> {
             let _ = fs::remove_file(&tmp_path);
             return Err(err);
         }
-        if let Err(source) = fs::rename(&tmp_path, path) {
+        if let Err(source) = rename_replacing_with_retry(&tmp_path, path) {
             let _ = fs::remove_file(&tmp_path);
             return Err(DicomError::Io {
                 action: "replacing staged DICOM after ProtocolName update",
@@ -8434,6 +8460,27 @@ pub fn stamp_protocol_name_on_files(paths: &[PathBuf]) -> Result<usize> {
     }
 
     Ok(updated)
+}
+
+fn rename_replacing_with_retry(from: &Path, to: &Path) -> io::Result<()> {
+    let mut attempt = 0u32;
+    loop {
+        match fs::rename(from, to) {
+            Ok(()) => return Ok(()),
+            Err(err) => {
+                #[cfg(windows)]
+                let transient = matches!(err.raw_os_error(), Some(5 | 32));
+                #[cfg(not(windows))]
+                let transient = false;
+                if transient && attempt < 5 {
+                    attempt += 1;
+                    std::thread::sleep(std::time::Duration::from_millis(25 * u64::from(attempt)));
+                    continue;
+                }
+                return Err(err);
+            }
+        }
+    }
 }
 
 fn new_uid() -> String {
@@ -13252,6 +13299,92 @@ mod tests {
             stamp_protocol_name_on_files(std::slice::from_ref(&missing_desc_path)),
             Err(DicomError::InvalidAttribute {
                 attribute: "SeriesDescription",
+                ..
+            })
+        ));
+
+        // Pre-existing `.dcm.tmp` must fail closed without deleting the pre-existing file.
+        let existing_tmp = dcm_path.with_extension("dcm.tmp");
+        fs::write(&existing_tmp, b"keep-me").unwrap();
+        assert!(stamp_protocol_name_on_files(std::slice::from_ref(&dcm_path)).is_err());
+        assert_eq!(fs::read(&existing_tmp).unwrap(), b"keep-me");
+        fs::remove_file(&existing_tmp).unwrap();
+
+        // Backslash and control characters invalid for DICOM LO must be rejected.
+        for (idx, bad_desc) in ["Bad\\Series", "Bad\nSeries"].iter().enumerate() {
+            let bad_path = dir.path().join(format!("S03_IM_{idx:04}.dcm"));
+            let mut bad_obj = InMemDicomObject::new_empty();
+            put_str(
+                &mut bad_obj,
+                tags::SOP_CLASS_UID,
+                VR::UI,
+                CLASSIC_MR_IMAGE_STORAGE,
+            );
+            put_str(
+                &mut bad_obj,
+                tags::SOP_INSTANCE_UID,
+                VR::UI,
+                format!("2.25.501{idx}"),
+            );
+            put_str(&mut bad_obj, tags::SERIES_INSTANCE_UID, VR::UI, "2.25.5010");
+            put_str(&mut bad_obj, tags::SERIES_DESCRIPTION, VR::LO, *bad_desc);
+            bad_obj
+                .with_meta(
+                    FileMetaTableBuilder::new()
+                        .transfer_syntax(uids::EXPLICIT_VR_LITTLE_ENDIAN)
+                        .media_storage_sop_class_uid(CLASSIC_MR_IMAGE_STORAGE)
+                        .media_storage_sop_instance_uid(format!("2.25.501{idx}")),
+                )
+                .unwrap()
+                .write_to_file(&bad_path)
+                .unwrap();
+            assert!(matches!(
+                stamp_protocol_name_on_files(std::slice::from_ref(&bad_path)),
+                Err(DicomError::InvalidAttribute {
+                    attribute: "SeriesDescription",
+                    ..
+                })
+            ));
+        }
+
+        // Two distinct series whose SeriesDescriptions collide after 58-char truncation must fail closed.
+        let prefix58 = "Neurodesk Quantitative Cartilage Mapping Shared Prefix 123";
+        assert_eq!(prefix58.chars().count(), PRIDE_IMPORT_PROTOCOL_MAX_CHARS);
+        let col_a = dir.path().join("S04_IM_0001.dcm");
+        let col_b = dir.path().join("S05_IM_0001.dcm");
+        for (p, sop, ser, suffix) in [
+            (&col_a, "2.25.5021", "2.25.5020", "_T1RHO"),
+            (&col_b, "2.25.5031", "2.25.5030", "_T2MAP"),
+        ] {
+            let mut o = InMemDicomObject::new_empty();
+            put_str(
+                &mut o,
+                tags::SOP_CLASS_UID,
+                VR::UI,
+                CLASSIC_MR_IMAGE_STORAGE,
+            );
+            put_str(&mut o, tags::SOP_INSTANCE_UID, VR::UI, sop);
+            put_str(&mut o, tags::SERIES_INSTANCE_UID, VR::UI, ser);
+            put_str(
+                &mut o,
+                tags::SERIES_DESCRIPTION,
+                VR::LO,
+                format!("{prefix58}{suffix}"),
+            );
+            o.with_meta(
+                FileMetaTableBuilder::new()
+                    .transfer_syntax(uids::EXPLICIT_VR_LITTLE_ENDIAN)
+                    .media_storage_sop_class_uid(CLASSIC_MR_IMAGE_STORAGE)
+                    .media_storage_sop_instance_uid(sop),
+            )
+            .unwrap()
+            .write_to_file(p)
+            .unwrap();
+        }
+        assert!(matches!(
+            stamp_protocol_name_on_files(&[col_a, col_b]),
+            Err(DicomError::InvalidAttribute {
+                attribute: "ProtocolName",
                 ..
             })
         ));
