@@ -82,15 +82,9 @@ required_notices = [
 [[assets]]
 id = "brain-extraction-cli"
 relative_path = "brain-extraction/brain-extraction.exe"
-file_sha256 = "71a4ef4b361d8896ee60d8254b70c2c1f5a344d37a765c51062579fa8ca749be"
-archive_sha256 = "d972dcb95cec071803aaec74ae863d7779e2fe0acd8d5c7ba8fd402c715115be"
-source_url = "https://github.com/neurodesk/webapps/releases/download/brain-extraction-v0.5.20261119/brain-extraction-0.5.20261119-windows-x64.zip"
 license = "Apache-2.0 (SynthStrip & wrapper) AND MIT (QSM.rs BET & MindGrab; see brain-extraction/LICENSE, brain-extraction/NOTICE, brain-extraction/app/wasm/LICENSE, brain-extraction/licenses/node/LICENSE, brain-extraction/licenses/onnxruntime/LICENSE, and brain-extraction/licenses/npm/THIRD_PARTY.txt)"
 
 [[assets]]
 id = "dcm2niix"
 relative_path = "dcm2niix.exe"
-file_sha256 = "583b3066cdc961f33662562be15fbd925411b3ff6126aa822a8050550449cb0a"
-archive_sha256 = "71ab03724075c2bf95841588a12efa64c89aff5cc52a36b04d40ac378e9c31fd"
-source_url = "https://github.com/rordenlab/dcm2niix/releases/download/v1.0.20261029/dcm2niix_win.zip"
 license = "BSD-2-Clause (see dcm2niix.LICENSE)"

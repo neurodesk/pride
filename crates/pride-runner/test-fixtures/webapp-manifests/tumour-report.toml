@@ -83,15 +83,9 @@ required_notices = [
 [[assets]]
 id = "tumour-report-cli"
 relative_path = "tumour-report/tumour-report.exe"
-file_sha256 = "a5f3e9e681edf3f2b7bebd41b16b7a2ac4594678d5bf61183e0ac8593c888f50"
-archive_sha256 = "955103f4795e98660074750706950f68b1ccd0c127abeb70d0fe8c0c2a1cb8ad"
-source_url = "https://github.com/neurodesk/webapps/releases/download/tumour-report-v0.1.20261124/tumour-report-0.1.20261124-windows-x64.zip"
 license = "Apache-2.0 (wrapper) AND BSD-2-Clause (Raidionics v1.3 models) AND MIT (Schaefer atlas) AND BSD-3-Clause (BCB tracts; see tumour-report/LICENSE, tumour-report/NOTICE, tumour-report/licenses/node/LICENSE, tumour-report/licenses/onnxruntime/LICENSE, and tumour-report/licenses/npm/THIRD_PARTY.txt)"
 
 [[assets]]
 id = "dcm2niix"
 relative_path = "dcm2niix.exe"
-file_sha256 = "583b3066cdc961f33662562be15fbd925411b3ff6126aa822a8050550449cb0a"
-archive_sha256 = "71ab03724075c2bf95841588a12efa64c89aff5cc52a36b04d40ac378e9c31fd"
-source_url = "https://github.com/rordenlab/dcm2niix/releases/download/v1.0.20261029/dcm2niix_win.zip"
 license = "BSD-2-Clause (see dcm2niix.LICENSE)"

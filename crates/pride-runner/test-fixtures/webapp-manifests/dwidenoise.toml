@@ -55,15 +55,9 @@ required_notices = [
 [[assets]]
 id = "dwidenoise-cli"
 relative_path = "dwidenoise/dwidenoise.exe"
-file_sha256 = "f1ab4f4b803cc64bd11a2634cd884b481153a83e631fd5c32ee00962489eb26a"
-archive_sha256 = "062842d5486d73587e45b1001d24b07abebbadadcfb4896b9dbecd5e2be8ef4a"
-source_url = "https://github.com/neurodesk/webapps/releases/download/dwidenoise-v0.4.20261119/dwidenoise-0.4.20261119-windows-x64.zip"
 license = "BSD-3-Clause (DIPY Patch2Self WASM port; see dwidenoise/LICENSE, dwidenoise/NOTICE, dwidenoise/licenses/node/LICENSE, and dwidenoise/licenses/npm/THIRD_PARTY.txt)"
 
 [[assets]]
 id = "dcm2niix"
 relative_path = "dcm2niix.exe"
-file_sha256 = "583b3066cdc961f33662562be15fbd925411b3ff6126aa822a8050550449cb0a"
-archive_sha256 = "71ab03724075c2bf95841588a12efa64c89aff5cc52a36b04d40ac378e9c31fd"
-source_url = "https://github.com/rordenlab/dcm2niix/releases/download/v1.0.20261029/dcm2niix_win.zip"
 license = "BSD-2-Clause (see dcm2niix.LICENSE)"

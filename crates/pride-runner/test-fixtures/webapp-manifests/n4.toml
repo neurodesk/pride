@@ -52,15 +52,9 @@ required_notices = ["dcm2niix.LICENSE", "n4/LICENSE", "n4/NOTICE"]
 [[assets]]
 id = "n4-cli"
 relative_path = "n4/n4.exe"
-file_sha256 = "a25505d7a41d63d147d289e126c0e5e984cef1efc71d97556cdf02206490f176"
-archive_sha256 = "b694286d4c8aabbd593426dc7e415eb82ecf1a35d81270220fbacb8b9463a4ba"
-source_url = "https://github.com/neurodesk/webapps/releases/download/n4-v0.6.20261119/n4-0.6.20261119-windows-x64.zip"
 license = "Apache-2.0 AND MPL-2.0 / MIT MindGrab (see n4/LICENSE and n4/NOTICE)"
 
 [[assets]]
 id = "dcm2niix"
 relative_path = "dcm2niix.exe"
-file_sha256 = "583b3066cdc961f33662562be15fbd925411b3ff6126aa822a8050550449cb0a"
-archive_sha256 = "71ab03724075c2bf95841588a12efa64c89aff5cc52a36b04d40ac378e9c31fd"
-source_url = "https://github.com/rordenlab/dcm2niix/releases/download/v1.0.20261029/dcm2niix_win.zip"
 license = "BSD-2-Clause (see dcm2niix.LICENSE)"

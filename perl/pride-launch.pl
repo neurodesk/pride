@@ -146,6 +146,15 @@ sub run_trampoline {
     my ($bin_dir, @args) = @_;
     my $runner   = File::Spec->catfile($bin_dir, $^O eq 'MSWin32' ? 'pride-runner.exe' : 'pride-runner');
     my $manifest = File::Spec->catfile($bin_dir, 'app.toml');
+    if (!-f $manifest) {
+        my $upstream_desc = File::Spec->catfile($bin_dir, 'upstream', 'scanner.json');
+        my $root_desc     = File::Spec->catfile($bin_dir, 'scanner.json');
+        if (-f $upstream_desc) {
+            $manifest = $upstream_desc;
+        } elsif (-f $root_desc) {
+            $manifest = $root_desc;
+        }
+    }
 
     die "Usage: $0 <job-guid> <comma-separated-SeriesInstanceUIDs> [key=value ...]\n"
         . "       or (R12.2.0 legacy): $0 <SeriesInstanceUID[:StudyUID]> [key=value ...]\n"
@@ -156,6 +165,10 @@ sub run_trampoline {
     # Use explicit indirect-object program form so Windows never falls back to a shell,
     # and terminate runner flags with '--' before PRIDE positional arguments.
     my @exec_args = ('run', '--manifest', $manifest);
+    my $site_cfg  = File::Spec->catfile($bin_dir, 'site-config.json');
+    if (-f $site_cfg) {
+        push @exec_args, ('--site-config', $site_cfg);
+    }
     if (defined $ENV{PRIDE_INPUT_ROOT} && length $ENV{PRIDE_INPUT_ROOT}) {
         push @exec_args, ('--input-root', resolve_pride_input_root());
     }

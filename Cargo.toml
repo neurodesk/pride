@@ -15,8 +15,10 @@ repository = "https://github.com/neurodesk/neurodesk-pride"
 
 [workspace.dependencies]
 anyhow = "1"
+base64 = "0.22"
 clap = { version = "4", features = ["derive"] }
 dicom = "0.9"
+ed25519-dalek = { version = "2", default-features = false }
 ndarray = "0.16"
 nifti = { version = "0.17", features = ["nalgebra_affine"] }
 serde = { version = "1", features = ["derive"] }
@@ -29,3 +31,4 @@ toml = "0.8"
 toml_edit = "0.22"
 tract-onnx = { version = "0.23", default-features = false }
 uuid = { version = "1", features = ["v4"] }
+zip = { version = "9.0.5", default-features = false, features = ["deflate"] }

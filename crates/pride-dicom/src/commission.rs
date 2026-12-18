@@ -691,41 +691,37 @@ fn build_app_compatibility_matrix(
             "Only multi-contrast or 4D series observed; split contrasts before running single-volume 3D apps.",
         )
     };
-    for app_id in [
-        "synthseg",
-        "synthsr",
-        "flames",
-        "n4",
-        "brainchop",
-        "totalsegmentator",
-        "degibbs",
-        "brain-extraction",
-        "musclemap",
-        "tumour-report",
-    ] {
-        entries.push(AppCompatibilityEntry {
-            app_id: app_id.to_string(),
-            status: single_3d_status.0,
-            reason: single_3d_status.1.to_string(),
-        });
-    }
-
-    // BISON supports 1-series (T1w) or 2-series (T1w + FLAIR).
+    // Capability-based readiness for any drop-in neurodesk/webapps CLI archive (zero hardcoded app IDs).
     entries.push(AppCompatibilityEntry {
-        app_id: "bison".to_string(),
+        app_id: "webapp-single-3d".to_string(),
         status: single_3d_status.0,
-        reason: if single_3d_status.0 == CommissioningStatus::Ready && report.series.len() >= 2 {
-            "Supports 1-series T1w (8 classes) or 2-series T1w+FLAIR (9 classes with WMH)."
-                .to_string()
+        reason: single_3d_status.1.to_string(),
+    });
+    let multi_contrast_status = if single_3d_status.0 == CommissioningStatus::Ready {
+        if report.series.len() >= 2 {
+            (
+                CommissioningStatus::Ready,
+                "At least two 3D series with valid FoR present for multi-contrast webapps.",
+            )
         } else {
-            single_3d_status.1.to_string()
-        },
+            (
+                CommissioningStatus::Caution,
+                "Only one 3D series observed; export at least two contrasts for multi-contrast webapps.",
+            )
+        }
+    } else {
+        single_3d_status
+    };
+    entries.push(AppCompatibilityEntry {
+        app_id: "webapp-multi-contrast-3d".to_string(),
+        status: multi_contrast_status.0,
+        reason: multi_contrast_status.1.to_string(),
     });
 
-    // dwidenoise requires 4D DWI with >=2 diffusion-weighted volumes, complete slice positions,
+    // 4D DWI webapps require >=2 diffusion-weighted volumes, complete slice positions,
     // and one consistent FrameOfReferenceUID across every frame.
     entries.push(AppCompatibilityEntry {
-        app_id: "dwidenoise".to_string(),
+        app_id: "webapp-4d-dwi".to_string(),
         status: if has_fatal_export_errors || any_missing_for {
             CommissioningStatus::Blocked
         } else if has_dwi_candidate {
@@ -747,7 +743,7 @@ fn build_app_compatibility_matrix(
             "Diffusion series has mixed FrameOfReferenceUIDs or missing ImagePositionPatient; 4D DWI validator will reject it."
                 .to_string()
         } else if any_unknown_completeness {
-            "Legacy probe report omits per-frame FoR/position completeness counters; re-run `pride-runner probe` before confirming dwidenoise readiness."
+            "Legacy probe report omits per-frame FoR/position completeness counters; re-run `pride-runner probe` before confirming 4D DWI readiness."
                 .to_string()
         } else {
             "No multi-volume 4D diffusion series (>=2 volumes, >=2 b>=50 volumes) observed in this export."
@@ -924,7 +920,7 @@ mod tests {
         let dwi_entry = comm
             .app_compatibility
             .iter()
-            .find(|e| e.app_id == "dwidenoise")
+            .find(|e| e.app_id == "webapp-4d-dwi")
             .unwrap();
         assert_eq!(dwi_entry.status, CommissioningStatus::Ready);
 
@@ -944,7 +940,7 @@ mod tests {
 
         let summary = render_commissioning_summary(&comm);
         assert!(summary.contains("Recommended qiba-msk registration: rigid"));
-        assert!(summary.contains("dwidenoise"));
+        assert!(summary.contains("webapp-4d-dwi"));
         assert!(summary.contains("[BLOCKED] qsmxt"));
     }
 
@@ -983,7 +979,7 @@ mod tests {
         let dwi_status = comm1
             .app_compatibility
             .iter()
-            .find(|e| e.app_id == "dwidenoise")
+            .find(|e| e.app_id == "webapp-4d-dwi")
             .unwrap()
             .status;
         assert_ne!(dwi_status, CommissioningStatus::Ready);
@@ -1094,7 +1090,7 @@ mod tests {
             comm3a
                 .app_compatibility
                 .iter()
-                .find(|e| e.app_id == "dwidenoise")
+                .find(|e| e.app_id == "webapp-4d-dwi")
                 .unwrap()
                 .status,
             CommissioningStatus::Blocked
@@ -1135,7 +1131,7 @@ mod tests {
             comm3b
                 .app_compatibility
                 .iter()
-                .find(|e| e.app_id == "dwidenoise")
+                .find(|e| e.app_id == "webapp-4d-dwi")
                 .unwrap()
                 .status,
             CommissioningStatus::Blocked
@@ -1206,7 +1202,7 @@ mod tests {
             comm3c
                 .app_compatibility
                 .iter()
-                .find(|e| e.app_id == "dwidenoise")
+                .find(|e| e.app_id == "webapp-4d-dwi")
                 .unwrap()
                 .status,
             CommissioningStatus::Blocked
@@ -1262,7 +1258,7 @@ mod tests {
             comm4
                 .app_compatibility
                 .iter()
-                .find(|e| e.app_id == "dwidenoise")
+                .find(|e| e.app_id == "webapp-4d-dwi")
                 .unwrap()
                 .status,
             CommissioningStatus::Caution

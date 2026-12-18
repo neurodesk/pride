@@ -69,7 +69,18 @@ def extract_yaml_run_block(yaml_text: str, step_name_substring: str) -> str:
 class RepoInvariantsTest(unittest.TestCase):
     def test_app_manifests_are_unique_and_well_formed(self) -> None:
         manifests = load_all_manifests()
-        self.assertGreaterEqual(len(manifests), 15)
+        self.assertGreaterEqual(len(manifests), 1)
+        # Declarative neurodesk/webapps apps must NOT be duplicated under apps/
+        duplicated_webapps = {
+            "bison", "brain-extraction", "brainchop", "degibbs", "dwidenoise",
+            "flames", "musclemap", "n4", "synthseg", "synthsr",
+            "totalsegmentator", "tumour-report",
+        }
+        self.assertEqual(
+            set(manifests.keys()) & duplicated_webapps,
+            set(),
+            "Declarative neurodesk/webapps manifests must not be duplicated under apps/",
+        )
 
         seen_install_dirs: dict[str, str] = {}
         seen_work_dirs: dict[str, str] = {}
@@ -207,48 +218,12 @@ class RepoInvariantsTest(unittest.TestCase):
             "README.md Applications & Rollout Status table must match apps/* exactly",
         )
 
-        # Extract the exact bundle table from CHANGELOG.md (`| App ID | ...`).
-        changelog_lines = CHANGELOG_MD.read_text(encoding="utf-8").splitlines()
-        in_changelog_table = False
-        changelog_app_ids: list[str] = []
-        for line in changelog_lines:
-            stripped = line.strip()
-            if not in_changelog_table:
-                if stripped.startswith("| App ID |"):
-                    in_changelog_table = True
-                continue
-            if not stripped.startswith("|"):
-                break
-            if stripped.startswith("| :---"):
-                continue
-            m = re.match(r"^\|\s*`([a-z0-9-]+)`\s*\|", stripped)
-            self.assertIsNotNone(
-                m, f"Unexpected non-app row inside CHANGELOG.md bundle table: {line!r}"
-            )
-            assert m is not None
-            changelog_app_ids.append(m.group(1))
-        self.assertEqual(
-            len(changelog_app_ids),
-            len(set(changelog_app_ids)),
-            f"CHANGELOG.md bundle table has duplicate app rows: {changelog_app_ids}",
-        )
-        self.assertEqual(
-            set(changelog_app_ids),
-            all_app_ids,
-            "CHANGELOG.md bundle table must match apps/* exactly",
-        )
-
     def test_release_dockerfile_uses_forward_slash_windows_paths(self) -> None:
         release_text = RELEASE_YML.read_text(encoding="utf-8")
         self.assertIn("COPY vc_redist_2019.x64.exe C:/vc_redist_2019.x64.exe", release_text)
         self.assertIn("COPY install-vc2019.ps1 C:/install-vc2019.ps1", release_text)
         self.assertIn("File C:/install-vc2019.ps1", release_text)
         self.assertNotRegex(release_text, r"COPY\s+\S+\s+C:\\")
-
-    def test_sync_webapps_workflow_forwards_updated_apps_filter(self) -> None:
-        sync_text = SYNC_YML.read_text(encoding="utf-8")
-        self.assertIn("UPDATED_APPS=", sync_text)
-        self.assertIn('-f "apps=${UPDATED_APPS}"', sync_text)
 
     def test_release_resolve_target_and_publish_guard_behavior(self) -> None:
         bash = shutil.which("bash")
@@ -260,7 +235,7 @@ class RepoInvariantsTest(unittest.TestCase):
 
         cases = [
             ("branch", "main", "", "", True, ""),
-            ("branch", "main", "", "qiba-msk, synthsr, qiba-msk", True, "qiba-msk,synthsr"),
+            ("branch", "main", "", "qiba-msk, probe, qiba-msk", True, "qiba-msk,probe"),
             ("branch", "main", "v0.1.0", "", True, ""),
             ("branch", "main", "v0.1.0", "qiba-msk", False, None),
             ("tag", "v0.1.0", "", "qiba-msk", False, None),

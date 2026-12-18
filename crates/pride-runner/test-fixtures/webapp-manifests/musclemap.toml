@@ -71,15 +71,9 @@ required_notices = [
 [[assets]]
 id = "musclemap-cli"
 relative_path = "musclemap/musclemap.exe"
-file_sha256 = "e1869757f147cecfcb56515e4194871965b9ab0dd7fe3120301132a142f22cbf"
-archive_sha256 = "224faa795f297c9aba7cd96fcb0aa96816b73741a4278a47984825b278df5f11"
-source_url = "https://github.com/neurodesk/webapps/releases/download/musclemap-v1.5.20261119/musclemap-1.5.20261119-windows-x64.zip"
 license = "MIT (MuscleMap pipeline & Zenodo 21929873 wholebody-v1.4 checkpoint; see musclemap/LICENSE, musclemap/NOTICE, musclemap/licenses/node/LICENSE, musclemap/licenses/onnxruntime/LICENSE, and musclemap/licenses/npm/THIRD_PARTY.txt)"
 
 [[assets]]
 id = "dcm2niix"
 relative_path = "dcm2niix.exe"
-file_sha256 = "583b3066cdc961f33662562be15fbd925411b3ff6126aa822a8050550449cb0a"
-archive_sha256 = "71ab03724075c2bf95841588a12efa64c89aff5cc52a36b04d40ac378e9c31fd"
-source_url = "https://github.com/rordenlab/dcm2niix/releases/download/v1.0.20261029/dcm2niix_win.zip"
 license = "BSD-2-Clause (see dcm2niix.LICENSE)"

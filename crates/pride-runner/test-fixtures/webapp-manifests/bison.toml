@@ -102,15 +102,9 @@ required_notices = [
 [[assets]]
 id = "bison-cli"
 relative_path = "bison/bison.exe"
-file_sha256 = "04348050f19cc84c56c94a05c62e3c62466ebe06dea316a7220ee91a24133071"
-archive_sha256 = "2cb9679c663d90f5baf99bb78443978079b797526db6114021902131b0e11ac7"
-source_url = "https://github.com/neurodesk/webapps/releases/download/bison-v0.2.20261119/bison-0.2.20261119-windows-x64.zip"
 license = "Apache-2.0 (wrapper & Greedy/ANTs WASM) AND BSD-style (BISON models & MNI ICBM 2009c templates; see bison/LICENSE, bison/NOTICE, bison/models/models/LICENCE-BISON.txt, bison/models/templates/COPYING, bison/licenses/node/LICENSE, bison/licenses/onnxruntime/LICENSE, and bison/licenses/npm/THIRD_PARTY.txt)"
 
 [[assets]]
 id = "dcm2niix"
 relative_path = "dcm2niix.exe"
-file_sha256 = "583b3066cdc961f33662562be15fbd925411b3ff6126aa822a8050550449cb0a"
-archive_sha256 = "71ab03724075c2bf95841588a12efa64c89aff5cc52a36b04d40ac378e9c31fd"
-source_url = "https://github.com/rordenlab/dcm2niix/releases/download/v1.0.20261029/dcm2niix_win.zip"
 license = "BSD-2-Clause (see dcm2niix.LICENSE)"

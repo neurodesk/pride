@@ -818,7 +818,14 @@ foreach ($VcFile in $BundledVcFiles) {
     [void]$RequiredVcDirs.Add($VcFile.DirectoryName)
 }
 foreach ($VcDir in $RequiredVcDirs) {
-    foreach ($RequiredDll in $VcRuntimeDllNames) {
+    # An untouched upstream neurodesk/webapps portable subtree carries its own manifest.json,
+    # PE-imported VC++ runtime DLLs (at minimum msvcp140.dll and vcruntime140.dll), and
+    # licenses/microsoft-visual-cpp-runtime/README.txt.
+    $UpstreamSubtree = (-not [string]::IsNullOrEmpty($AllowedDllSubtree)) `
+        -and $VcDir.StartsWith($AllowedDllSubtree.TrimEnd([IO.Path]::DirectorySeparatorChar), [StringComparison]::OrdinalIgnoreCase) `
+        -and (Test-Path -LiteralPath (Join-Path ($AllowedDllSubtree.TrimEnd([IO.Path]::DirectorySeparatorChar)) 'manifest.json') -PathType Leaf)
+    $CheckedDlls = if ($UpstreamSubtree) { @('msvcp140.dll', 'vcruntime140.dll') } else { $VcRuntimeDllNames }
+    foreach ($RequiredDll in $CheckedDlls) {
         $MatchedDll = @($ActualFiles | Where-Object {
             [String]::Equals($_.DirectoryName, $VcDir, [StringComparison]::Ordinal) `
                 -and [String]::Equals($_.Name, $RequiredDll, [StringComparison]::OrdinalIgnoreCase) `
@@ -833,7 +840,13 @@ foreach ($VcDir in $RequiredVcDirs) {
             -and [String]::Equals($_.Name, 'VC_REDIST_NOTICE.txt', [StringComparison]::OrdinalIgnoreCase) `
             -and $_.Length -gt 0
     })
-    if ($VcNotice.Count -eq 0) {
+    $UpstreamNoticePath = if ($UpstreamSubtree) {
+        Join-Path ($AllowedDllSubtree.TrimEnd([IO.Path]::DirectorySeparatorChar)) (Join-Path 'licenses' (Join-Path 'microsoft-visual-cpp-runtime' 'README.txt'))
+    } else { $null }
+    $HasUpstreamNotice = (-not [string]::IsNullOrEmpty($UpstreamNoticePath)) -and (@($ActualFiles | Where-Object {
+        [String]::Equals($_.FullName, $UpstreamNoticePath, [StringComparison]::OrdinalIgnoreCase) -and $_.Length -gt 0
+    }).Count -gt 0)
+    if ($VcNotice.Count -eq 0 -and -not $HasUpstreamNotice) {
         throw "Bundled Visual C++ runtime DLLs require non-empty VC_REDIST_NOTICE.txt in $VcDir"
     }
 }

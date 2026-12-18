@@ -34,8 +34,8 @@ Philips PRIDE scanner host with no VC++ runtime or with Visual C++ 2015-2019 14.
   (`mean_r2 >= 0.99`), and `S01` physical LPS cartilage centroid preservation.
 #>
 param(
-    [ValidateSet('synthseg', 'qsmxt', 'synthsr', 'flames', 'n4', 'brainchop', 'totalsegmentator', 'degibbs', 'dwidenoise', 'brain-extraction', 'musclemap', 'tumour-report', 'bison', 'qiba-msk')]
-    [string]$App = 'synthseg',
+    [ValidateSet('qsmxt', 'qiba-msk')]
+    [string]$App = 'qiba-msk',
     [ValidateSet('none', 'vc2019')]
     [string]$SystemRuntime = 'none',
     [string]$Bundle = 'C:\e2e\bundle',
@@ -100,18 +100,6 @@ if ($OsInfo) {
 }
 
 $PackageDirMap = @{
-    'synthseg'         = 'inlineSynthSegPride'
-    'synthsr'          = 'inlineSynthSRPride'
-    'flames'           = 'inlineFLAMeSPride'
-    'n4'               = 'inlineN4Pride'
-    'brainchop'        = 'inlineBrainchopPride'
-    'totalsegmentator' = 'inlineTotalSegmentatorPride'
-    'degibbs'          = 'inlineDegibbsPride'
-    'dwidenoise'       = 'inlineDwiDenoisePride'
-    'brain-extraction' = 'inlineBrainExtractionPride'
-    'musclemap'        = 'inlineMuscleMapPride'
-    'tumour-report'    = 'inlineTumourReportPride'
-    'bison'            = 'inlineBisonPride'
     'qsmxt'            = 'inlineQSMxTPride'
     'qiba-msk'         = 'inlineQibaMskPride'
 }
