@@ -706,7 +706,19 @@ pub fn resolve_default_exporter(
     resolve_default_exporter_with_source(cli_override, mode).map(|r| r.path)
 }
 
+fn has_dot_or_dotdot_segment(path: &Path) -> bool {
+    path.to_string_lossy()
+        .split(['/', '\\'])
+        .any(|seg| seg == "." || seg == "..")
+}
+
 fn inspect_candidate_exporter(path: &Path) -> Result<Option<PathBuf>> {
+    if has_dot_or_dotdot_segment(path) {
+        return Err(PrideError::InvalidExporterOverride {
+            value: path.to_string_lossy().into_owned(),
+            reason: "exporter path must not contain '.' or '..' traversal components".to_string(),
+        });
+    }
     let mut prefix = PathBuf::new();
     for component in path.components() {
         prefix.push(component.as_os_str());
@@ -797,6 +809,12 @@ fn validate_explicit_exporter(path: &Path) -> Result<PathBuf> {
             reason: "exporter path must be an absolute path".to_string(),
         });
     }
+    if has_dot_or_dotdot_segment(path) {
+        return Err(PrideError::InvalidExporterOverride {
+            value: display.into_owned(),
+            reason: "exporter path must not contain '.' or '..' traversal components".to_string(),
+        });
+    }
     // Check every ancestor component (and reject `.` / `..`) so an ancestor symlink or junction
     // cannot redirect execution to a different binary than inspected.
     let mut prefix = PathBuf::new();
@@ -819,7 +837,7 @@ fn validate_explicit_exporter(path: &Path) -> Result<PathBuf> {
                     return Err(PrideError::SymlinkRefused { path: prefix });
                 }
             }
-            Err(err) if is_exporter_candidate_absent(&err) => {
+            Err(err) if err.kind() == ErrorKind::NotFound => {
                 return Err(PrideError::ExporterNotFound {
                     searched: vec![path.to_path_buf()],
                 });
@@ -865,7 +883,7 @@ fn validate_explicit_exporter(path: &Path) -> Result<PathBuf> {
             }
             Ok(path.to_path_buf())
         }
-        Err(err) if is_exporter_candidate_absent(&err) => Err(PrideError::ExporterNotFound {
+        Err(err) if err.kind() == ErrorKind::NotFound => Err(PrideError::ExporterNotFound {
             searched: vec![path.to_path_buf()],
         }),
         Err(source) => Err(PrideError::Io {
@@ -1170,10 +1188,15 @@ mod tests {
         let resolved_auto = resolve_exporter_with_source(None, None, &candidates).unwrap();
         assert_eq!(resolved_auto.source, ExporterSource::Auto);
 
-        // 11. Ancestor symlinks and `..` traversal components are refused.
+        // 11. Ancestor symlinks and `.` / `..` traversal components (including interior `.`) are refused.
         let traversal = temp.path().join("..").join("cli_exporter.exe");
         assert!(matches!(
             resolve_exporter_path(Some(&traversal), None, &candidates),
+            Err(PrideError::InvalidExporterOverride { .. })
+        ));
+        let interior_dot = PathBuf::from(format!("{}/./cli_exporter.exe", temp.path().display()));
+        assert!(matches!(
+            resolve_exporter_path(Some(&interior_dot), None, &candidates),
             Err(PrideError::InvalidExporterOverride { .. })
         ));
         assert!(is_exporter_candidate_absent(&std::io::Error::new(

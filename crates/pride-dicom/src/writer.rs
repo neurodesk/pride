@@ -8373,12 +8373,16 @@ pub fn stamp_protocol_name_on_files(paths: &[PathBuf]) -> Result<usize> {
                     .to_string(),
             });
         }
-        let proto: String = desc
-            .chars()
-            .take(PRIDE_IMPORT_PROTOCOL_MAX_CHARS)
-            .collect::<String>()
-            .trim_end()
-            .to_string();
+        let mut proto = String::new();
+        for ch in desc.chars() {
+            if proto.chars().count() >= PRIDE_IMPORT_PROTOCOL_MAX_CHARS
+                || proto.len() + ch.len_utf8() > PRIDE_IMPORT_PROTOCOL_MAX_CHARS
+            {
+                break;
+            }
+            proto.push(ch);
+        }
+        let proto = proto.trim_end().to_string();
         if proto.is_empty() {
             return Err(DicomError::InvalidAttribute {
                 path: path.clone(),
@@ -8394,7 +8398,7 @@ pub fn stamp_protocol_name_on_files(paths: &[PathBuf]) -> Result<usize> {
                         path: path.clone(),
                         attribute: "ProtocolName",
                         detail: format!(
-                            "truncated legacy ProtocolName '{proto}' collides between distinct derived series '{existing_uid}' and '{series_uid}'"
+                            "legacy ProtocolName '{proto}' collides between distinct derived series '{existing_uid}' and '{series_uid}'"
                         ),
                     });
                 }

@@ -717,7 +717,11 @@ pub(crate) fn invert_4x4(m: [[f64; 4]; 4]) -> Option<[[f64; 4]; 4]> {
     }))
 }
 
-fn open_dir_nofollow(dir: &Path) -> Result<File> {
+/// Open an existing directory without following symlinks or Windows reparse points.
+///
+/// # Errors
+/// Returns [`DicomError::SymlinkRefused`] or [`DicomError::Io`].
+pub fn open_dir_nofollow(dir: &Path) -> Result<File> {
     let pre_meta = fs::symlink_metadata(dir).map_err(|source| DicomError::Io {
         action: "inspecting NIfTI staging root",
         path: dir.to_path_buf(),
