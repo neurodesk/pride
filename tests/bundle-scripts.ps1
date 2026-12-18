@@ -365,15 +365,39 @@ required_notices = ["NOTICE\U0000002C2026.txt"]
         throw "scripts/build-bundle.ps1 must not hardcode GitHub releases/download URLs; read them from validate-manifest --json"
     }
 
-    # 7. -ShowPins must resolve single-source pins, layouts, and [packaging] flags dynamically from app.toml
-    #    for both existing and newly onboarded apps (degibbs, dwidenoise, brain-extraction, musclemap, tumour-report, bison).
+    # 7. -ShowPins must resolve single-source pins, layouts, and [packaging] flags dynamically from a
+    #    declarative webapp manifest passed via -ManifestPath (declarative webapp manifests are no longer
+    #    duplicated under apps/; synthetic fixtures live under crates/pride-runner/test-fixtures/webapp-manifests/).
     $Utf8NoBom = New-Object 'System.Text.UTF8Encoding' $false
+    $FixtureDir = Join-Path $RepoRoot (Join-Path 'crates' (Join-Path 'pride-runner' (Join-Path 'test-fixtures' 'webapp-manifests')))
+    $Dcm2niixUrl = 'https://github.com/rordenlab/dcm2niix/releases/download/v1.0.20261029/dcm2niix_win.zip'
+    $Dcm2niixSha = '11111111' * 8
+    function New-PinnedFixtureManifest {
+        param([string]$AppName, [string]$CliSha)
+        $BasePath = Join-Path $FixtureDir "$AppName.toml"
+        $Raw = Get-Content -LiteralPath $BasePath -Raw -Encoding UTF8
+        $CliUrl = "https://github.com/neurodesk/webapps/releases/download/$AppName-v0.1.20261119/$AppName-0.1.20261119-windows-x64.zip"
+        $Raw = [regex]::Replace(
+            $Raw,
+            '(?m)(id\s*=\s*"[^"]+-cli"\r?\n)',
+            "`$1source_url = `"$CliUrl`"`narchive_sha256 = `"$CliSha`"`n"
+        )
+        $Raw = [regex]::Replace(
+            $Raw,
+            '(?m)(id\s*=\s*"dcm2niix"\r?\n)',
+            "`$1source_url = `"$Dcm2niixUrl`"`narchive_sha256 = `"$Dcm2niixSha`"`n"
+        )
+        $OutPath = Join-Path $Work "pinned-$AppName-app.toml"
+        [IO.File]::WriteAllText($OutPath, $Raw, $Utf8NoBom)
+        return $OutPath
+    }
+
     foreach ($CheckApp in @('totalsegmentator', 'degibbs', 'dwidenoise', 'brain-extraction', 'musclemap', 'tumour-report', 'bison')) {
-        $AppManifestPath = Join-Path $RepoRoot (Join-Path 'apps' (Join-Path $CheckApp 'app.toml'))
+        $AppManifestPath = New-PinnedFixtureManifest -AppName $CheckApp -CliSha ('22222222' * 8)
         $AppManifest = (& $RunnerFull validate-manifest --manifest $AppManifestPath --json | Out-String) | ConvertFrom-Json
         $AppCli = @($AppManifest.assets | Where-Object { $_.id -eq $AppManifest.webapp.cli_asset_id })[0]
         $AppD2n = @($AppManifest.assets | Where-Object { $_.id -eq $AppManifest.webapp.dcm2niix_asset_id })[0]
-        $AppPins = (& $BuildScript -App $CheckApp -RunnerExe $RunnerFull -ShowPins | Out-String) | ConvertFrom-Json
+        $AppPins = (& $BuildScript -App $CheckApp -RunnerExe $RunnerFull -ManifestPath $AppManifestPath -ShowPins | Out-String) | ConvertFrom-Json
         if ($AppPins.install_dir -ne $AppManifest.pride.install_dir `
             -or $AppPins.layout -ne $AppManifest.webapp.archive_layout `
             -or $AppPins.app_zip_url -ne $AppCli.source_url `
@@ -385,7 +409,7 @@ required_notices = ["NOTICE\U0000002C2026.txt"]
             throw "Unexpected $CheckApp -ShowPins output: $($AppPins | ConvertTo-Json -Compress)"
         }
     }
-    $TsManifestPath = Join-Path $RepoRoot (Join-Path 'apps' (Join-Path 'totalsegmentator' 'app.toml'))
+    $TsManifestPath = New-PinnedFixtureManifest -AppName 'totalsegmentator' -CliSha ('33333333' * 8)
     $TsManifest = (& $RunnerFull validate-manifest --manifest $TsManifestPath --json | Out-String) | ConvertFrom-Json
     $TsCli = @($TsManifest.assets | Where-Object { $_.id -eq $TsManifest.webapp.cli_asset_id })[0]
     $TsD2n = @($TsManifest.assets | Where-Object { $_.id -eq $TsManifest.webapp.dcm2niix_asset_id })[0]
@@ -402,7 +426,8 @@ required_notices = ["NOTICE\U0000002C2026.txt"]
         throw "build-bundle.ps1 did not follow mutated manifest pins: $($MutatedPins | ConvertTo-Json -Compress)"
     }
 
-    $SynthSrPins = (& $BuildScript -App synthsr -RunnerExe $RunnerFull -ShowPins | Out-String) | ConvertFrom-Json
+    $SynthSrManifestPath = New-PinnedFixtureManifest -AppName 'synthsr' -CliSha ('44444444' * 8)
+    $SynthSrPins = (& $BuildScript -App synthsr -RunnerExe $RunnerFull -ManifestPath $SynthSrManifestPath -ShowPins | Out-String) | ConvertFrom-Json
     if ($SynthSrPins.layout -ne 'flat' -or $SynthSrPins.sub_dir -ne 'synthsr' -or $SynthSrPins.entry_exe -ne 'synthsr.exe') {
         throw "Unexpected synthsr -ShowPins output: $($SynthSrPins | ConvertTo-Json -Compress)"
     }
