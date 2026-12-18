@@ -4,6 +4,8 @@ Generalized Philips PRIDE framework and offline Windows deployment bundles for [
 
 This repository unifies the patterns proven in `jakobmeineke/qsmxtpride` and `stebo85/pride_synthseg` into one shared Rust workspace (`pride-core`, `pride-dicom`, `pride-qiba`, `pride-runner`), one universal thin Perl trampoline (`perl/pride-launch.pl`), declarative per-app manifests (`apps/<app>/app.toml`), and reproducible offline Windows bundles.
 
+> **Prerequisite & Research Use Only:** Philips PRIDE is extended functionality that requires the corresponding Philips **EFO (Extended Functionality Option)** key installed on the scanner host or PRIDE workstation. All Neurodesk PRIDE packages are intended for research workflows only.
+
 ## Why one shared framework?
 
 Philips PRIDE runs on restricted, offline Windows scanner hosts with older Visual C++ runtimes (e.g., VS 2019 / 14.29), no Docker/WSL/Python preinstalled, and tight memory budgets. Rather than copying ~170 lines of Perl and diverging DICOM converters into a new repository per app, `neurodesk-pride` centralizes:
