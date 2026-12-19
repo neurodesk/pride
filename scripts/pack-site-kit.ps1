@@ -44,7 +44,7 @@ $Trampoline = Join-Path $RepoRoot 'perl\pride-launch.pl'
 if (-not (Test-Path -LiteralPath $RunnerExe -PathType Leaf)) { throw "Runner not found: $RunnerExe" }
 if (-not (Test-Path -LiteralPath $Trampoline -PathType Leaf)) { throw "Trampoline not found: $Trampoline" }
 if (-not $AllowUnverified) {
-    foreach ($pair in @(@('Catalog', $Catalog), @('CatalogSig', $CatalogSig), @('PubKey', $PubKey))) {
+    foreach ($pair in @(@('Catalog', $Catalog), @('CatalogSig', $CatalogSig))) {
         if ([string]::IsNullOrWhiteSpace($pair[1]) -or -not (Test-Path -LiteralPath $pair[1] -PathType Leaf)) {
             throw "Missing required -$($pair[0]) file (or pass -AllowUnverified for dev)"
         }
@@ -118,7 +118,6 @@ $Dcm2niix = Join-Path $KitDir 'adapter\dcm2niix.exe'
 $SiteCfg = Join-Path $KitDir 'adapter\site-config.json'
 $Catalog = Join-Path $KitDir 'trust\scanner-catalog.json'
 $CatalogSig = Join-Path $KitDir 'trust\scanner-catalog.json.sig'
-$PubKey = if (-not [string]::IsNullOrWhiteSpace($TrustedPubKey)) { $TrustedPubKey } else { Join-Path $KitDir 'trust\neurodesk-scanner.pub.pem' }
 $XmlDir = Join-Path $PrideRoot 'packageconfiguration'
 $Manifest = Get-Content -LiteralPath (Join-Path $KitDir 'SITE-KIT-MANIFEST.json') -Raw | ConvertFrom-Json
 
@@ -134,10 +133,13 @@ foreach ($entry in $Manifest.archives) {
     if ($AllowUnverified) {
         $args += '--allow-unverified'
     } else {
-        if (-not (Test-Path -LiteralPath $PubKey -PathType Leaf)) {
-            throw "Missing trusted Ed25519 public key ($PubKey). Pass -TrustedPubKey <path> or -AllowUnverified for dev."
+        $args += @('--catalog', $Catalog, '--catalog-sig', $CatalogSig)
+        if (-not [string]::IsNullOrWhiteSpace($TrustedPubKey)) {
+            if (-not (Test-Path -LiteralPath $TrustedPubKey -PathType Leaf)) {
+                throw "Specified -TrustedPubKey not found: $TrustedPubKey"
+            }
+            $args += @('--pubkey', $TrustedPubKey)
         }
-        $args += @('--catalog', $Catalog, '--catalog-sig', $CatalogSig, '--pubkey', $PubKey)
     }
     if ($SkipRamCheck) { $args += '--skip-ram-check' }
     if ($SkipSelfCheck) { $args += '--skip-self-check' }

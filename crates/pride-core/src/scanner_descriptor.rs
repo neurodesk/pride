@@ -31,6 +31,16 @@ pub const SCANNER_DESCRIPTOR_SCHEMA_VERSION: u32 = 1;
 /// Supported `scanner-catalog.json` schema version.
 pub const SCANNER_CATALOG_SCHEMA_VERSION: u32 = 1;
 
+/// Default pinned production `neurodesk/webapps` Ed25519 signing key identifier.
+pub const PINNED_SCANNER_CATALOG_KEY_ID: &str = "neurodesk-scanner-2026";
+
+/// Default pinned production `neurodesk/webapps` Ed25519 SPKI PEM public key
+/// (`registry/scanner-catalog.pub.pem`, raw key `cae27bc40722e9214075cf54ae102fac53dda290b167517a564913f510f5edd4`).
+pub const PINNED_SCANNER_CATALOG_PUBKEY_PEM: &str = "\
+-----BEGIN PUBLIC KEY-----\n\
+MCowBQYDK2VwAyEAyuJ7xAci6SFAdc9UrhAvrFPdopCxZ1F6VkkT9RD17dQ=\n\
+-----END PUBLIC KEY-----\n";
+
 /// Maximum uncompressed bytes extracted from a single `webapps` CLI archive (4 GiB).
 pub const MAX_ARCHIVE_UNCOMPRESSED_BYTES: u64 = 4 * 1024 * 1024 * 1024;
 
@@ -1585,12 +1595,17 @@ pub fn install_webapp_archive(opts: &InstallArchiveOptions<'_>) -> Result<Instal
                 path: catalog_path.to_path_buf(),
                 reason: "missing --catalog-sig for scanner-catalog.json".to_string(),
             })?;
-        let pubkey_path = opts
-            .pubkey_path
-            .ok_or_else(|| PrideError::InvalidManifest {
-                path: catalog_path.to_path_buf(),
-                reason: "missing --pubkey for Ed25519 signature verification".to_string(),
-            })?;
+        let (pubkey_text, using_pinned_key) = match opts.pubkey_path {
+            Some(pubkey_path) => (
+                fs::read_to_string(pubkey_path).map_err(|source| PrideError::Io {
+                    action: "reading Ed25519 public key",
+                    path: pubkey_path.to_path_buf(),
+                    source,
+                })?,
+                false,
+            ),
+            None => (PINNED_SCANNER_CATALOG_PUBKEY_PEM.to_string(), true),
+        };
         let catalog_bytes = fs::read(catalog_path).map_err(|source| PrideError::Io {
             action: "reading scanner-catalog.json",
             path: catalog_path.to_path_buf(),
@@ -1599,11 +1614,6 @@ pub fn install_webapp_archive(opts: &InstallArchiveOptions<'_>) -> Result<Instal
         let sig_text = fs::read_to_string(sig_path).map_err(|source| PrideError::Io {
             action: "reading catalog signature",
             path: sig_path.to_path_buf(),
-            source,
-        })?;
-        let pubkey_text = fs::read_to_string(pubkey_path).map_err(|source| PrideError::Io {
-            action: "reading Ed25519 public key",
-            path: pubkey_path.to_path_buf(),
             source,
         })?;
         let sig_key_id =
@@ -1628,6 +1638,26 @@ pub fn install_webapp_archive(opts: &InstallArchiveOptions<'_>) -> Result<Instal
                     path: catalog_path.to_path_buf(),
                     reason: format!(
                         "signature keyId '{env_kid}' does not match catalog keyId '{cat_kid}'"
+                    ),
+                });
+            }
+        }
+        if using_pinned_key {
+            if catalog.key_id.as_deref() != Some(PINNED_SCANNER_CATALOG_KEY_ID) {
+                return Err(PrideError::InvalidManifest {
+                    path: catalog_path.to_path_buf(),
+                    reason: format!(
+                        "catalog keyId '{:?}' does not match pinned keyId '{}'",
+                        catalog.key_id, PINNED_SCANNER_CATALOG_KEY_ID
+                    ),
+                });
+            }
+            if sig_key_id.as_deref() != Some(PINNED_SCANNER_CATALOG_KEY_ID) {
+                return Err(PrideError::InvalidManifest {
+                    path: catalog_path.to_path_buf(),
+                    reason: format!(
+                        "signature keyId '{:?}' does not match pinned keyId '{}'",
+                        sig_key_id, PINNED_SCANNER_CATALOG_KEY_ID
                     ),
                 });
             }
@@ -2212,5 +2242,56 @@ mod tests {
             serde_json::json!(["{shell:whoami}", "{output_dir}", "{report}"]);
         fs::write(&p, bad2.to_string()).unwrap();
         assert!(ScannerDescriptor::load(&p).is_err());
+    }
+
+    #[test]
+    fn pinned_production_pubkey_decodes_and_rejects_untrusted_key() {
+        let key = parse_ed25519_public_key(
+            PINNED_SCANNER_CATALOG_PUBKEY_PEM,
+            Path::new("pinned.pub.pem"),
+        )
+        .unwrap();
+        let hex: String = key.as_bytes().iter().map(|b| format!("{b:02x}")).collect();
+        assert_eq!(
+            hex,
+            "cae27bc40722e9214075cf54ae102fac53dda290b167517a564913f510f5edd4"
+        );
+
+        let tmp = tempdir().unwrap();
+        let archive_path = tmp.path().join("n4.zip");
+        fs::write(&archive_path, b"stub").unwrap();
+        let signing_key = SigningKey::from_bytes(&[99u8; 32]);
+        let catalog_json = serde_json::json!({
+            "schemaVersion": 1,
+            "keyId": PINNED_SCANNER_CATALOG_KEY_ID,
+            "apps": {}
+        })
+        .to_string();
+        let sig = signing_key.sign(catalog_json.as_bytes());
+        let env = serde_json::json!({
+            "schemaVersion": 1,
+            "algorithm": "ed25519",
+            "keyId": PINNED_SCANNER_CATALOG_KEY_ID,
+            "signature": BASE64_STANDARD.encode(sig.to_bytes())
+        })
+        .to_string();
+        let catalog_path = tmp.path().join("scanner-catalog.json");
+        let sig_path = tmp.path().join("scanner-catalog.json.sig");
+        fs::write(&catalog_path, &catalog_json).unwrap();
+        fs::write(&sig_path, &env).unwrap();
+
+        let err = install_webapp_archive(&InstallArchiveOptions {
+            archive_path: &archive_path,
+            install_root: &tmp.path().join("install"),
+            catalog_path: Some(&catalog_path),
+            catalog_sig_path: Some(&sig_path),
+            pubkey_path: None,
+            allow_unverified: false,
+            dcm2niix_rel_path: "dcm2niix.exe",
+            site_config: None,
+            force: false,
+        })
+        .unwrap_err();
+        assert!(err.to_string().contains("signature verification failed"));
     }
 }
