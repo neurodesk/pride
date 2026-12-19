@@ -629,7 +629,7 @@ pub fn run(ctx: &EngineContext<'_>) -> Result<EngineOutcome> {
                 prev_id
             );
         }
-        resolved_outputs.push((job, output_nifti));
+        resolved_outputs.push((job, canonical));
     }
 
     let min_coverage = f64::from(webapp.min_in_bounds_percent) / 100.0;
@@ -1661,7 +1661,7 @@ fn load_webapp_report_artifacts(
                 canonical.display()
             );
         }
-        by_role.insert(role.to_string(), candidate);
+        by_role.insert(role.to_string(), canonical);
     }
     Ok(by_role)
 }

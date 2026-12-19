@@ -480,10 +480,24 @@ impl NiftiVolume4d {
     }
 }
 
+fn strip_verbatim_for_prefix(p: &Path) -> &Path {
+    #[cfg(windows)]
+    {
+        if let Some(s) = p.to_str() {
+            if let Some(rest) = s.strip_prefix(r"\\?\") {
+                return Path::new(rest);
+            }
+        }
+    }
+    p
+}
+
 fn read_confined_nifti_object(confined_root: &Path, path: &Path) -> Result<InMemNiftiObject> {
     let root_handle = open_dir_nofollow(confined_root)?;
-    let rel = path
-        .strip_prefix(confined_root)
+    let norm_root = strip_verbatim_for_prefix(confined_root);
+    let norm_path = strip_verbatim_for_prefix(path);
+    let rel = norm_path
+        .strip_prefix(norm_root)
         .map_err(|_| DicomError::Nifti {
             path: path.to_path_buf(),
             detail: format!("path escapes confined root '{}'", confined_root.display()),
