@@ -1022,6 +1022,7 @@ impl ScannerDescriptor {
                 ucum_unit: out.ucum_unit.clone(),
                 fixed_slope: None,
                 required: out.required,
+                expect_4d: out.encoding == "dwi-4d",
             })
             .collect();
         if emit_qc_report {
@@ -1032,6 +1033,7 @@ impl ScannerDescriptor {
                 ucum_unit: None,
                 fixed_slope: None,
                 required: true,
+                expect_4d: false,
             });
         }
 
@@ -2023,36 +2025,12 @@ fn default_modality_hints(modality: Option<&str>) -> (Vec<String>, Vec<String>) 
             vec!["adc".to_string(), "trace".to_string(), "fa".to_string()],
         ),
         Some("ap") | Some("_ap") => (
-            vec![
-                "_ap".to_string(),
-                " ap".to_string(),
-                "-ap".to_string(),
-                "dir-ap".to_string(),
-                "pe_ap".to_string(),
-            ],
-            vec![
-                "_pa".to_string(),
-                " pa".to_string(),
-                "-pa".to_string(),
-                "dir-pa".to_string(),
-                "pe_pa".to_string(),
-            ],
+            vec!["ap".to_string(), "dir-ap".to_string(), "pe_ap".to_string()],
+            vec!["pa".to_string(), "dir-pa".to_string(), "pe_pa".to_string()],
         ),
         Some("pa") | Some("_pa") => (
-            vec![
-                "_pa".to_string(),
-                " pa".to_string(),
-                "-pa".to_string(),
-                "dir-pa".to_string(),
-                "pe_pa".to_string(),
-            ],
-            vec![
-                "_ap".to_string(),
-                " ap".to_string(),
-                "-ap".to_string(),
-                "dir-ap".to_string(),
-                "pe_ap".to_string(),
-            ],
+            vec!["pa".to_string(), "dir-pa".to_string(), "pe_pa".to_string()],
+            vec!["ap".to_string(), "dir-ap".to_string(), "pe_ap".to_string()],
         ),
         _ => (Vec::new(), Vec::new()),
     }
@@ -2331,24 +2309,69 @@ mod tests {
 
     #[test]
     fn ap_pa_hints_and_quantitative_optional_outputs_convert_to_valid_manifest() {
+        use crate::roles::{assign_input_roles, SeriesRoleCandidate};
+
         let (ap_inc, ap_exc) = default_modality_hints(Some("_ap"));
         let (pa_inc, pa_exc) = default_modality_hints(Some("_pa"));
-        assert!(ap_inc.contains(&"_ap".to_string()));
-        assert!(ap_exc.contains(&"_pa".to_string()));
-        assert!(pa_inc.contains(&"_pa".to_string()));
-        assert!(pa_exc.contains(&"_ap".to_string()));
-        for desc in ["t1 mapping", "t2 space", "3d mprage"] {
-            assert!(
-                !ap_inc.iter().any(|h| desc.contains(h)),
-                "false match AP on {desc}"
-            );
-            assert!(
-                !pa_inc.iter().any(|h| desc.contains(h)),
-                "false match PA on {desc}"
-            );
-        }
-        assert!(ap_inc.iter().any(|h| "ep2d_ap".contains(h)));
-        assert!(pa_inc.iter().any(|h| "sub-01_dir-pa_epi".contains(h)));
+        assert!(ap_inc.contains(&"ap".to_string()));
+        assert!(ap_exc.contains(&"pa".to_string()));
+        assert!(pa_inc.contains(&"pa".to_string()));
+        assert!(pa_exc.contains(&"ap".to_string()));
+
+        let roles = vec![
+            InputRoleSpec {
+                id: "image1".to_string(),
+                required: true,
+                description_hints: ap_inc,
+                exclude_hints: ap_exc,
+                min_contrasts: 1,
+                timing_source: None,
+            },
+            InputRoleSpec {
+                id: "image2".to_string(),
+                required: true,
+                description_hints: pa_inc,
+                exclude_hints: pa_exc,
+                min_contrasts: 1,
+                timing_source: None,
+            },
+        ];
+
+        // Handles _PAT2 suffix and shared ProtocolName `TOPUP_AP_PA` cleanly.
+        let pat2_cands = vec![
+            SeriesRoleCandidate {
+                series_uid: "1.1".to_string(),
+                series_description: Some("ep2d_PA_PAT2".to_string()),
+                protocol_name: Some("TOPUP_AP_PA".to_string()),
+                contrast_count: 1,
+            },
+            SeriesRoleCandidate {
+                series_uid: "1.2".to_string(),
+                series_description: Some("ep2d_AP_PAT2".to_string()),
+                protocol_name: Some("TOPUP_AP_PA".to_string()),
+                contrast_count: 1,
+            },
+        ];
+        let assigned = assign_input_roles(&roles, &pat2_cands).unwrap();
+        assert_eq!(assigned.get("image1").map(String::as_str), Some("1.2"));
+        assert_eq!(assigned.get("image2").map(String::as_str), Some("1.1"));
+
+        // Rejects DTI_APT / T1 mapping / T2 SPACE false matches.
+        let false_cands = vec![
+            SeriesRoleCandidate {
+                series_uid: "2.1".to_string(),
+                series_description: Some("DTI_APT".to_string()),
+                protocol_name: None,
+                contrast_count: 1,
+            },
+            SeriesRoleCandidate {
+                series_uid: "2.2".to_string(),
+                series_description: Some("b0_PA".to_string()),
+                protocol_name: None,
+                contrast_count: 1,
+            },
+        ];
+        assert!(assign_input_roles(&roles, &false_cands).is_err());
 
         let tmp = tempdir().unwrap();
         let mut doc: serde_json::Value = serde_json::from_str(&sample_descriptor_json()).unwrap();

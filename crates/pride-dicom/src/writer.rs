@@ -881,15 +881,25 @@ fn write_derived_classic_series_from_slices(
                     for col in 0..slice.plane.columns {
                         total_voxels += 1;
                         let lps = slice.plane.pixel_position_lps(slice.position_lps, row, col);
-                        let val = volume.sample_trilinear_lps(lps);
-                        if let Some(v) = val {
+                        let in_grid = volume.sample_nearest_lps(lps);
+                        if let Some(raw) = in_grid {
                             in_bounds_voxels += 1;
+                            if raw.is_infinite() {
+                                invalid_in_bounds_voxels += 1;
+                                buf.push(None);
+                                continue;
+                            }
+                        }
+                        let val = volume.sample_trilinear_lps(lps);
+                        if let Some(v) = val.filter(|v| v.is_finite()) {
                             valid_voxels += 1;
                             if v != 0.0 {
                                 nonzero_voxels += 1;
                             }
+                            buf.push(Some(v));
+                        } else {
+                            buf.push(None);
                         }
-                        buf.push(val);
                     }
                 }
                 raw_slices.push(buf);
@@ -3820,31 +3830,50 @@ pub struct DwiVolumeMatchSpec<'a> {
     pub bvecs: Option<&'a [[f64; 3]]>,
 }
 
-/// Write a 4D diffusion MRI NIfTI volume `(nx, ny, nz, nt)` back onto its validated multi-volume
-/// Classic MR or Enhanced MR DWI reference stack as `nt * nz` derived Classic MR slices
-/// (`S{series_index:02}_IM_0001.dcm ..`), using one series-wide linear rescale and display window
-/// while preserving per-volume diffusion metadata (`DiffusionBValue`, `DiffusionDirectionality`,
-/// `DiffusionGradientOrientation`, `AcquisitionNumber`) and sequential `TemporalPositionIdentifier`.
-///
-/// Uses `match_spec` (the pre-processing 4D NIfTI plus `.bval` and optional `.bvec` sidecars) to:
-/// 1. Filter Philips derived `ISOTROPIC` trace volumes when `dcm2niix` stripped them.
-/// 2. Match each NIfTI volume to its unique source DICOM volume using b-value, `.bvec` direction
-///    (when present), and uncompressed pixel-content correlation — failing closed on missing
-///    b-values, mismatches, or ambiguous ties across distinct gradient directions.
-/// 3. Verify that the denoised `volume` preserves `match_spec.input_4d` volume ordering (catching
-///    swapped volumes at equal b-value).
-/// 4. Reject any volume containing in-bounds non-finite (`NaN`/`Inf`) voxels or `< 50%` spatial
-///    coverage.
-///
-/// # Errors
-/// Returns [`DicomError`] if `mode` is not [`DerivedOutputMode::IntensityImage`], the reference
-/// stack or 4D NIfTI geometry is invalid, volume-to-gradient matching fails, any volume contains
-/// non-finite in-bounds voxels, or output files already exist.
+/// Strip per-volume diffusion and temporal-position tags from a source DWI slice before writing a
+/// derived 3D scalar/parametric map (e.g. DTI FA/MD, NODDI ICVF/ODI) so the 3D map is not tagged
+/// as a b=0 diffusion volume.
+fn strip_stale_dwi_tags_for_3d_derived(object: &mut InMemDicomObject) {
+    for tag in [
+        tags::DIFFUSION_DIRECTIONALITY,
+        tags::DIFFUSION_GRADIENT_DIRECTION_SEQUENCE,
+        tags::DIFFUSION_B_VALUE,
+        tags::DIFFUSION_GRADIENT_ORIENTATION,
+        tags::DIFFUSION_B_MATRIX_SEQUENCE,
+        tags::TEMPORAL_POSITION_IDENTIFIER,
+        tags::NUMBER_OF_TEMPORAL_POSITIONS,
+        tags::IMAGES_IN_ACQUISITION,
+    ] {
+        object.remove_element(tag);
+    }
+    if let Some(block) =
+        find_private_creator_block(object, PHILIPS_IMAGING_GROUP, PHILIPS_IMAGING_DD_001)
+    {
+        object.remove_element(private_tag(
+            PHILIPS_IMAGING_GROUP,
+            block,
+            PHILIPS_IMAGING_DIFFUSION_B_FACTOR,
+        ));
+    }
+    if let Some(block) =
+        find_private_creator_block(object, PHILIPS_MR_GROUP, PHILIPS_MR_IMAGING_DD_001)
+    {
+        for offset in [
+            PHILIPS_MR_DIFFUSION_DIR_RL,
+            PHILIPS_MR_DIFFUSION_DIR_AP,
+            PHILIPS_MR_DIFFUSION_DIR_FH,
+        ] {
+            object.remove_element(private_tag(PHILIPS_MR_GROUP, block, offset));
+        }
+    }
+}
+
 /// Write a 3D derived volume (e.g. DTI FA/MD/AD or NODDI ICVF/ODI/ISOVF) produced from a 4D DWI
 /// acquisition onto the unique spatial slice stack of the first validated 4D DWI volume.
 ///
-/// Supports both Classic MR and Enhanced MR 4D DWI inputs and all 3D `DerivedOutputMode` variants
-/// (`IntensityImage`, `QuantitativeMap`, `LabelMap`).
+/// Strips per-volume diffusion and temporal-position tags so the derived 3D parametric map is not
+/// mislabeled as a b=0 DWI volume. Supports both Classic MR and Enhanced MR 4D DWI inputs and all
+/// 3D `DerivedOutputMode` variants (`IntensityImage`, `QuantitativeMap`, `LabelMap`).
 ///
 /// # Errors
 /// Returns [`DicomError`] if the reference 4D DWI stack is invalid, `mode` is `BurnedInReport`,
@@ -3867,10 +3896,37 @@ pub fn write_derived_3d_from_4d_dwi_classic_series_with_report(
         .ok_or_else(|| DicomError::InvalidGeometry {
             reason: "4D DWI reference stack contained no volumes".to_string(),
         })?;
-    let slices: Vec<ValidatedSourceSlice> = first_vol.slices.into_iter().map(|e| e.slice).collect();
+    let slices: Vec<ValidatedSourceSlice> = first_vol
+        .slices
+        .into_iter()
+        .map(|mut e| {
+            strip_stale_dwi_tags_for_3d_derived(&mut e.slice.object);
+            e.slice
+        })
+        .collect();
     write_derived_classic_series_from_slices(volume, slices, output_dir, series_index, mode, None)
 }
 
+/// Write a 4D diffusion MRI NIfTI volume `(nx, ny, nz, nt)` back onto its validated multi-volume
+/// Classic MR or Enhanced MR DWI reference stack as `nt * nz` derived Classic MR slices
+/// (`S{series_index:02}_IM_0001.dcm ..`), using one series-wide linear rescale and display window
+/// while preserving per-volume diffusion metadata (`DiffusionBValue`, `DiffusionDirectionality`,
+/// `DiffusionGradientOrientation`, `AcquisitionNumber`) and sequential `TemporalPositionIdentifier`.
+///
+/// Uses `match_spec` (the pre-processing 4D NIfTI plus `.bval` and optional `.bvec` sidecars) to:
+/// 1. Filter Philips derived `ISOTROPIC` trace volumes when `dcm2niix` stripped them.
+/// 2. Match each NIfTI volume to its unique source DICOM volume using b-value, `.bvec` direction
+///    (when present), and uncompressed pixel-content correlation — failing closed on missing
+///    b-values, mismatches, or ambiguous ties across distinct gradient directions.
+/// 3. Verify that the denoised `volume` preserves `match_spec.input_4d` volume ordering (catching
+///    swapped volumes at equal b-value).
+/// 4. Reject any volume containing in-bounds non-finite (`NaN`/`Inf`) voxels or `< 50%` spatial
+///    coverage.
+///
+/// # Errors
+/// Returns [`DicomError`] if `mode` is not [`DerivedOutputMode::IntensityImage`], the reference
+/// stack or 4D NIfTI geometry is invalid, volume-to-gradient matching fails, any volume contains
+/// non-finite in-bounds voxels, or output files already exist.
 #[allow(clippy::too_many_arguments)]
 pub fn write_derived_4d_dwi_classic_series_with_report(
     volume: &NiftiVolume4d,

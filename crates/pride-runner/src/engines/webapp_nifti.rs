@@ -730,6 +730,14 @@ pub fn run(ctx: &EngineContext<'_>) -> Result<EngineOutcome> {
                     )
                 })? {
                 NiftiVolumeAny::Vol4d(output_4d) => {
+                    if out_spec.encoding == OutputEncodingKind::QuantitativeMap {
+                        bail!(
+                            "app '{}' quantitative-map output '{}' returned a 4D volume ({:?}), expected 3D scalar map",
+                            ctx.manifest.id,
+                            out_spec.id,
+                            output_4d.shape()
+                        );
+                    }
                     verify_4d_output_grid_against_input(input_4d, &output_4d, &ctx.manifest.id)?;
                     let rep = write_derived_4d_dwi_classic_series_with_report(
                         &output_4d,
@@ -751,6 +759,14 @@ pub fn run(ctx: &EngineContext<'_>) -> Result<EngineOutcome> {
                     (rep, None)
                 }
                 NiftiVolumeAny::Vol3d(output_3d) => {
+                    if out_spec.expect_4d {
+                        bail!(
+                            "app '{}' output '{}' declared dwi-4d encoding (expect_4d=true) but CLI wrote a 3D volume ({:?}); refusing truncated DWI output",
+                            ctx.manifest.id,
+                            out_spec.id,
+                            output_3d.shape()
+                        );
+                    }
                     verify_3d_output_grid_against_4d_input(input_4d, &output_3d, &ctx.manifest.id)?;
                     let rep = write_derived_3d_from_4d_dwi_classic_series_with_report(
                         &output_3d,
@@ -1243,6 +1259,12 @@ fn build_quantitative_output_mode(
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .unwrap_or("1");
+    if raw_ucum.len() > 16 || !raw_ucum.is_ascii() || raw_ucum.chars().any(char::is_control) {
+        bail!(
+            "invalid UCUM unit '{raw_ucum}' for quantitative output '{}' (must be <= 16 printable ASCII chars)",
+            out_spec.id
+        );
+    }
     let (rescale_type, ucum_code, ucum_meaning) = ucum_display_metadata(raw_ucum);
     let fixed_rescale = match out_spec.fixed_slope.as_deref().map(str::trim) {
         Some(raw) if !raw.is_empty() => {
@@ -1343,22 +1365,8 @@ fn ucum_display_metadata(ucum: &str) -> (String, String, String) {
             "milligram per gram".to_string(),
         ),
         other => {
-            let safe_code: String = other
-                .chars()
-                .filter(|c| c.is_ascii() && !c.is_control())
-                .take(16)
-                .collect();
-            let code = if safe_code.is_empty() {
-                "1".to_string()
-            } else {
-                safe_code
-            };
-            let rescale_type: String = code
-                .chars()
-                .map(|c| c.to_ascii_uppercase())
-                .take(16)
-                .collect();
-            (rescale_type, code.clone(), code)
+            let code = other.to_string();
+            (code.clone(), code.clone(), code)
         }
     }
 }
@@ -4632,6 +4640,20 @@ required_notices = ["dti/LICENSE", "dcm2niix.LICENSE"]
             0
         );
         assert!(im0.element(tags::REAL_WORLD_VALUE_MAPPING_SEQUENCE).is_ok());
+        // H1: stale per-volume diffusion and temporal tags must be stripped from derived 3D maps.
+        for stripped in [
+            tags::DIFFUSION_B_VALUE,
+            tags::DIFFUSION_DIRECTIONALITY,
+            tags::DIFFUSION_GRADIENT_ORIENTATION,
+            tags::TEMPORAL_POSITION_IDENTIFIER,
+            tags::NUMBER_OF_TEMPORAL_POSITIONS,
+            tags::IMAGES_IN_ACQUISITION,
+        ] {
+            assert!(
+                im0.element(stripped).is_err(),
+                "stale DWI tag {stripped:?} leaked onto 3D FA output"
+            );
+        }
         let raw_bytes = im0.element(tags::PIXEL_DATA).unwrap().to_bytes().unwrap();
         let stored_0 = u16::from_le_bytes([raw_bytes[0], raw_bytes[1]]);
         let phys_0 = f64::from(stored_0) * slope + intercept;
@@ -4639,6 +4661,105 @@ required_notices = ["dti/LICENSE", "dcm2niix.LICENSE"]
             (phys_0 - f64::from(fa_3d[[0, 0, 0]])).abs() < 1e-3,
             "expected physical FA {}, got {phys_0}",
             fa_3d[[0, 0, 0]]
+        );
+
+        // H6: an expect_4d = true (dwi-4d) output must reject a 3D NIfTI rather than silently publishing it.
+        let mut dwi4d_manifest = manifest.clone();
+        dwi4d_manifest.outputs[0].encoding = OutputEncodingKind::IntensityImage;
+        dwi4d_manifest.outputs[0].expect_4d = true;
+        let ws_trunc =
+            pride_core::paths::JobWorkspace::prepare(&env, "dti-trunc", "dti-work").unwrap();
+        let exp_trunc = ws_trunc.input_dir.join("DICOM_0001");
+        fs::create_dir_all(&exp_trunc).unwrap();
+        for entry in fs::read_dir(&exp).unwrap() {
+            let entry = entry.unwrap();
+            fs::copy(entry.path(), exp_trunc.join(entry.file_name())).unwrap();
+        }
+        let (cat_t, rep_t) = probe_directory(&exp_trunc, false).unwrap();
+        let inv_t = JobInvocation::parse("dti-trunc", "2.25.9802", &[]).unwrap();
+        let opts_t = dwi4d_manifest.resolve_options(&inv_t).unwrap();
+        let ro_t = std::sync::atomic::AtomicBool::new(false);
+        let ctx_t = EngineContext {
+            manifest: &dwi4d_manifest,
+            bundle_dir: &bundle,
+            workspace: &ws_trunc,
+            export_dir: &exp_trunc,
+            catalog: &cat_t,
+            probe_report: &rep_t,
+            invocation: &inv_t,
+            resolved_options: &opts_t,
+            role_override_applied: &ro_t,
+        };
+        let trunc_err = run(&ctx_t).unwrap_err();
+        assert!(
+            format!("{trunc_err:#}").contains("expect_4d=true"),
+            "expected expect_4d rejection, got: {trunc_err:#}"
+        );
+
+        // H5: NaN-background quantitative map (75% NaN) must still pass coverage (>= 50%),
+        // while Inf voxels must fail closed.
+        let mut nan_bg_fa = ndarray::Array3::<f32>::from_elem((4, 4, 2), f32::NAN);
+        for z in 0..2 {
+            for y in 1..3 {
+                for x in 1..3 {
+                    nan_bg_fa[[x, y, z]] = 0.42;
+                }
+            }
+        }
+        NiftiVolume::write_f32(&fa_3d_path, &nan_bg_fa, affine).unwrap();
+        let ws_nan =
+            pride_core::paths::JobWorkspace::prepare(&env, "dti-nan-bg", "dti-work").unwrap();
+        let exp_nan = ws_nan.input_dir.join("DICOM_0001");
+        fs::create_dir_all(&exp_nan).unwrap();
+        for entry in fs::read_dir(&exp).unwrap() {
+            let entry = entry.unwrap();
+            fs::copy(entry.path(), exp_nan.join(entry.file_name())).unwrap();
+        }
+        let (cat_n, rep_n) = probe_directory(&exp_nan, false).unwrap();
+        let inv_n = JobInvocation::parse("dti-nan-bg", "2.25.9802", &[]).unwrap();
+        let opts_n = manifest.resolve_options(&inv_n).unwrap();
+        let ro_n = std::sync::atomic::AtomicBool::new(false);
+        let ctx_n = EngineContext {
+            manifest: &manifest,
+            bundle_dir: &bundle,
+            workspace: &ws_nan,
+            export_dir: &exp_nan,
+            catalog: &cat_n,
+            probe_report: &rep_n,
+            invocation: &inv_n,
+            resolved_options: &opts_n,
+            role_override_applied: &ro_n,
+        };
+        assert_eq!(run(&ctx_n).unwrap().published.len(), 2);
+
+        nan_bg_fa[[1, 1, 0]] = f32::INFINITY;
+        NiftiVolume::write_f32(&fa_3d_path, &nan_bg_fa, affine).unwrap();
+        let ws_inf = pride_core::paths::JobWorkspace::prepare(&env, "dti-inf", "dti-work").unwrap();
+        let exp_inf = ws_inf.input_dir.join("DICOM_0001");
+        fs::create_dir_all(&exp_inf).unwrap();
+        for entry in fs::read_dir(&exp).unwrap() {
+            let entry = entry.unwrap();
+            fs::copy(entry.path(), exp_inf.join(entry.file_name())).unwrap();
+        }
+        let (cat_i, rep_i) = probe_directory(&exp_inf, false).unwrap();
+        let inv_i = JobInvocation::parse("dti-inf", "2.25.9802", &[]).unwrap();
+        let opts_i = manifest.resolve_options(&inv_i).unwrap();
+        let ro_i = std::sync::atomic::AtomicBool::new(false);
+        let ctx_i = EngineContext {
+            manifest: &manifest,
+            bundle_dir: &bundle,
+            workspace: &ws_inf,
+            export_dir: &exp_inf,
+            catalog: &cat_i,
+            probe_report: &rep_i,
+            invocation: &inv_i,
+            resolved_options: &opts_i,
+            role_override_applied: &ro_i,
+        };
+        let inf_err = run(&ctx_i).unwrap_err();
+        assert!(
+            format!("{inf_err:#}").contains("invalid in-bounds"),
+            "expected Inf rejection, got: {inf_err:#}"
         );
     }
 }

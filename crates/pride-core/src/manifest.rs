@@ -387,6 +387,9 @@ pub struct OutputSeriesSpec {
     /// Whether this output series is required; when `false`, a CLI `--report` omitting the role is skipped.
     #[serde(default = "default_true")]
     pub required: bool,
+    /// Whether this output series must remain 4D (`dwi-4d` encoding); rejects truncated 3D outputs.
+    #[serde(default)]
+    pub expect_4d: bool,
 }
 
 /// Pinned external tool or model weight verified by `self-check` and `build-bundle.ps1`.
