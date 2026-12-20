@@ -384,6 +384,9 @@ pub struct OutputSeriesSpec {
     /// Optional fixed linear slope (e.g. `"0.01"` for `0.01 ms/step`); omitted means dynamic min/max.
     #[serde(default)]
     pub fixed_slope: Option<String>,
+    /// Whether this output series is required; when `false`, a CLI `--report` omitting the role is skipped.
+    #[serde(default = "default_true")]
+    pub required: bool,
 }
 
 /// Pinned external tool or model weight verified by `self-check` and `build-bundle.ps1`.
@@ -1029,16 +1032,16 @@ impl AppManifest {
                 OutputEncodingKind::LabelMap => {
                     if webapp.allow_4d_dwi {
                         return Err(fail(format!(
-                            "webapp.allow_4d_dwi = true supports only intensity-image outputs, got label-map for '{}'",
+                            "webapp.allow_4d_dwi = true supports only intensity-image or quantitative-map outputs, got label-map for '{}'",
                             output.id
                         )));
                     }
                     has_label_map_output = true;
                 }
-                OutputEncodingKind::IntensityImage => {}
+                OutputEncodingKind::IntensityImage | OutputEncodingKind::QuantitativeMap => {}
                 other => {
                     return Err(fail(format!(
-                        "webapp pipeline volume outputs support only label-map or intensity-image, got {other:?} for '{}'",
+                        "webapp pipeline volume outputs support only label-map, intensity-image, or quantitative-map, got {other:?} for '{}'",
                         output.id
                     )));
                 }

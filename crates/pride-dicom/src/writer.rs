@@ -741,6 +741,24 @@ fn write_derived_classic_series_with_report_inner(
     }
 
     let slices = load_and_validate_stack_with_options(reference_slice_paths, allow_enhanced_mr)?;
+    write_derived_classic_series_from_slices(
+        volume,
+        slices,
+        output_dir,
+        series_index,
+        mode,
+        explicit_timestamp,
+    )
+}
+
+fn write_derived_classic_series_from_slices(
+    volume: &NiftiVolume,
+    slices: Vec<ValidatedSourceSlice>,
+    output_dir: &Path,
+    series_index: usize,
+    mode: &DerivedOutputMode,
+    explicit_timestamp: Option<&DerivedTimestamp>,
+) -> Result<DerivedSeriesReport> {
     let source_timezone = resolve_source_timezone_offset(&slices)?;
     let (derived_timestamp, tz_basis) =
         resolve_derived_timestamp(source_timezone.as_ref(), explicit_timestamp);
@@ -3822,6 +3840,37 @@ pub struct DwiVolumeMatchSpec<'a> {
 /// Returns [`DicomError`] if `mode` is not [`DerivedOutputMode::IntensityImage`], the reference
 /// stack or 4D NIfTI geometry is invalid, volume-to-gradient matching fails, any volume contains
 /// non-finite in-bounds voxels, or output files already exist.
+/// Write a 3D derived volume (e.g. DTI FA/MD/AD or NODDI ICVF/ODI/ISOVF) produced from a 4D DWI
+/// acquisition onto the unique spatial slice stack of the first validated 4D DWI volume.
+///
+/// Supports both Classic MR and Enhanced MR 4D DWI inputs and all 3D `DerivedOutputMode` variants
+/// (`IntensityImage`, `QuantitativeMap`, `LabelMap`).
+///
+/// # Errors
+/// Returns [`DicomError`] if the reference 4D DWI stack is invalid, `mode` is `BurnedInReport`,
+/// files already exist, or on I/O failure.
+#[allow(clippy::too_many_arguments)]
+pub fn write_derived_3d_from_4d_dwi_classic_series_with_report(
+    volume: &NiftiVolume,
+    reference_paths: &[PathBuf],
+    match_spec: &DwiVolumeMatchSpec<'_>,
+    output_dir: &Path,
+    series_index: usize,
+    mode: &DerivedOutputMode,
+    allow_enhanced_mr: bool,
+) -> Result<DerivedSeriesReport> {
+    let mut dwi_volumes =
+        load_and_validate_4d_dwi_volumes(reference_paths, allow_enhanced_mr, Some(match_spec))?;
+    let first_vol = dwi_volumes
+        .drain(..)
+        .next()
+        .ok_or_else(|| DicomError::InvalidGeometry {
+            reason: "4D DWI reference stack contained no volumes".to_string(),
+        })?;
+    let slices: Vec<ValidatedSourceSlice> = first_vol.slices.into_iter().map(|e| e.slice).collect();
+    write_derived_classic_series_from_slices(volume, slices, output_dir, series_index, mode, None)
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn write_derived_4d_dwi_classic_series_with_report(
     volume: &NiftiVolume4d,

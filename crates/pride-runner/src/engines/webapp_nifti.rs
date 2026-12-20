@@ -27,7 +27,7 @@ use pride_core::roles::{
     assign_input_roles, assign_input_roles_ignoring_description_hints, SeriesRoleCandidate,
 };
 use pride_dicom::catalog::MrStorageKind;
-use pride_dicom::grid::{norm, NiftiVolume, NiftiVolume4d};
+use pride_dicom::grid::{norm, NiftiVolume, NiftiVolume4d, NiftiVolumeAny};
 use pride_dicom::pixels::estimate_series_contrast_count;
 use pride_dicom::qc_report::{
     render_segmentation_qc_report_512, summarize_label_volume, QC_REPORT_HEIGHT, QC_REPORT_WIDTH,
@@ -35,6 +35,7 @@ use pride_dicom::qc_report::{
 use pride_dicom::writer::{
     validate_derived_classic_mr_files_for_mode, validate_reference_4d_dwi_stack,
     validate_reference_stack, write_burned_in_classic_report_with_uid,
+    write_derived_3d_from_4d_dwi_classic_series_with_report,
     write_derived_4d_dwi_classic_series_with_report, write_derived_classic_series_with_report_opts,
     write_nifti_grid_classic_series_aligned_opts, DerivedOutputMode, DwiVolumeMatchSpec,
 };
@@ -587,6 +588,15 @@ pub fn run(ctx: &EngineContext<'_>) -> Result<EngineOutcome> {
         Vec::with_capacity(output_jobs.len());
     let mut seen_canonical_paths: BTreeMap<PathBuf, String> = BTreeMap::new();
     for job in output_jobs {
+        if !job.out_spec.required {
+            if let (WebappOutputSpec::ReportRole { role, .. }, Some(map)) =
+                (job.out_selector, report_artifacts.as_ref())
+            {
+                if !map.contains_key(role) {
+                    continue;
+                }
+            }
+        }
         let output_nifti = resolve_webapp_output_nifti(
             &input_nifti,
             &webapp_out_dir,
@@ -630,6 +640,12 @@ pub fn run(ctx: &EngineContext<'_>) -> Result<EngineOutcome> {
             );
         }
         resolved_outputs.push((job, canonical));
+    }
+    if resolved_outputs.is_empty() {
+        bail!(
+            "app '{}' produced no declared volume outputs in --report JSON",
+            ctx.manifest.id
+        );
     }
 
     let min_coverage = f64::from(webapp.min_in_bounds_percent) / 100.0;
@@ -675,6 +691,9 @@ pub fn run(ctx: &EngineContext<'_>) -> Result<EngineOutcome> {
                 image_type: image_type.to_string(),
                 derivation_description,
             },
+            OutputEncodingKind::QuantitativeMap => {
+                build_quantitative_output_mode(out_spec, image_type, derivation_description)?
+            }
             other => bail!(
                 "webapp '{}' declared unsupported output encoding {:?} for '{}'",
                 ctx.manifest.id,
@@ -690,17 +709,6 @@ pub fn run(ctx: &EngineContext<'_>) -> Result<EngineOutcome> {
                     ctx.manifest.id
                 )
             })?;
-            let output_4d =
-                NiftiVolume4d::read_confined_single_file(&webapp_out_dir, &output_nifti)
-                    .with_context(|| {
-                        format!(
-                            "reading 4D DWI '{}' output '{}' ({})",
-                            ctx.manifest.id,
-                            out_spec.id,
-                            output_nifti.display()
-                        )
-                    })?;
-            verify_4d_output_grid_against_input(input_4d, &output_4d, &ctx.manifest.id)?;
             let bvals = input_bvals.as_deref().ok_or_else(|| {
                 anyhow::anyhow!(
                     "app '{}' missing validated 4D DWI .bval sidecar",
@@ -712,24 +720,58 @@ pub fn run(ctx: &EngineContext<'_>) -> Result<EngineOutcome> {
                 bvals,
                 bvecs: input_bvecs.as_deref(),
             };
-            let rep = write_derived_4d_dwi_classic_series_with_report(
-                &output_4d,
-                &reference_slices,
-                &match_spec,
-                &ctx.workspace.derived_dir,
-                series_idx,
-                &mode,
-                allow_enhanced_mr,
-            )
-            .with_context(|| {
-                format!(
-                    "writing 4D DWI '{}' derived Classic MR DICOMs for '{}' from {}",
-                    ctx.manifest.id,
-                    out_spec.id,
-                    output_nifti.display()
-                )
-            })?;
-            (rep, None)
+            match NiftiVolumeAny::read_confined_single_file(&webapp_out_dir, &output_nifti)
+                .with_context(|| {
+                    format!(
+                        "reading 4D DWI '{}' output '{}' ({})",
+                        ctx.manifest.id,
+                        out_spec.id,
+                        output_nifti.display()
+                    )
+                })? {
+                NiftiVolumeAny::Vol4d(output_4d) => {
+                    verify_4d_output_grid_against_input(input_4d, &output_4d, &ctx.manifest.id)?;
+                    let rep = write_derived_4d_dwi_classic_series_with_report(
+                        &output_4d,
+                        &reference_slices,
+                        &match_spec,
+                        &ctx.workspace.derived_dir,
+                        series_idx,
+                        &mode,
+                        allow_enhanced_mr,
+                    )
+                    .with_context(|| {
+                        format!(
+                            "writing 4D DWI '{}' derived Classic MR DICOMs for '{}' from {}",
+                            ctx.manifest.id,
+                            out_spec.id,
+                            output_nifti.display()
+                        )
+                    })?;
+                    (rep, None)
+                }
+                NiftiVolumeAny::Vol3d(output_3d) => {
+                    verify_3d_output_grid_against_4d_input(input_4d, &output_3d, &ctx.manifest.id)?;
+                    let rep = write_derived_3d_from_4d_dwi_classic_series_with_report(
+                        &output_3d,
+                        &reference_slices,
+                        &match_spec,
+                        &ctx.workspace.derived_dir,
+                        series_idx,
+                        &mode,
+                        allow_enhanced_mr,
+                    )
+                    .with_context(|| {
+                        format!(
+                            "writing 3D derived Classic MR DICOMs from 4D DWI '{}' output '{}' ({})",
+                            ctx.manifest.id,
+                            out_spec.id,
+                            output_nifti.display()
+                        )
+                    })?;
+                    (rep, Some(output_3d))
+                }
+            }
         } else {
             let input_volume = primary_input_3d.as_ref().ok_or_else(|| {
                 anyhow::anyhow!(
@@ -1188,6 +1230,157 @@ fn expand_webapp_args(
     }
 
     Ok(out)
+}
+
+fn build_quantitative_output_mode(
+    out_spec: &pride_core::manifest::OutputSeriesSpec,
+    image_type: &str,
+    derivation_description: String,
+) -> Result<DerivedOutputMode> {
+    let raw_ucum = out_spec
+        .ucum_unit
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("1");
+    let (rescale_type, ucum_code, ucum_meaning) = ucum_display_metadata(raw_ucum);
+    let fixed_rescale = match out_spec.fixed_slope.as_deref().map(str::trim) {
+        Some(raw) if !raw.is_empty() => {
+            let slope: f64 = raw.parse().with_context(|| {
+                format!(
+                    "invalid fixed_slope '{raw}' for quantitative output '{}'",
+                    out_spec.id
+                )
+            })?;
+            if !slope.is_finite() || slope <= 0.0 {
+                bail!(
+                    "fixed_slope for quantitative output '{}' must be finite and > 0, got '{raw}'",
+                    out_spec.id
+                );
+            }
+            Some((slope, 0.0))
+        }
+        _ => None,
+    };
+    let lut_label: String = out_spec
+        .id
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-')
+        .map(|c| {
+            if c == '-' {
+                '_'
+            } else {
+                c.to_ascii_uppercase()
+            }
+        })
+        .take(16)
+        .collect();
+    let lut_label = if lut_label.is_empty() {
+        "QUANT_MAP".to_string()
+    } else {
+        lut_label
+    };
+    let lut_explanation: String = out_spec
+        .series_description
+        .chars()
+        .filter(|c| c.is_ascii() && !c.is_control())
+        .take(64)
+        .collect();
+    let lut_explanation = if lut_explanation.is_empty() {
+        format!("Quantitative map ({ucum_meaning})")
+    } else {
+        lut_explanation
+    };
+    Ok(DerivedOutputMode::QuantitativeMap {
+        series_description: out_spec.series_description.clone(),
+        image_type: image_type.to_string(),
+        derivation_description,
+        rescale_type,
+        lut_label,
+        lut_explanation,
+        ucum_code,
+        ucum_meaning,
+        fixed_rescale,
+        window: None,
+    })
+}
+
+fn ucum_display_metadata(ucum: &str) -> (String, String, String) {
+    match ucum {
+        "mm" => ("MM".to_string(), "mm".to_string(), "millimeter".to_string()),
+        "ms" => (
+            "MS".to_string(),
+            "ms".to_string(),
+            "millisecond".to_string(),
+        ),
+        "s" => ("S".to_string(), "s".to_string(), "second".to_string()),
+        "s-1" => (
+            "S-1".to_string(),
+            "s-1".to_string(),
+            "per second".to_string(),
+        ),
+        "Hz" => ("HZ".to_string(), "Hz".to_string(), "Hertz".to_string()),
+        "1" => ("RATIO".to_string(), "1".to_string(), "unity".to_string()),
+        "%" => ("PCT".to_string(), "%".to_string(), "percent".to_string()),
+        "mm2/s" => (
+            "MM2/S".to_string(),
+            "mm2/s".to_string(),
+            "square millimeter per second".to_string(),
+        ),
+        "10*-3.mm2/s" => (
+            "10-3MM2/S".to_string(),
+            "10*-3.mm2/s".to_string(),
+            "10^-3 square millimeter per second".to_string(),
+        ),
+        "10*-6" => (
+            "PPM".to_string(),
+            "10*-6".to_string(),
+            "parts per million".to_string(),
+        ),
+        "mg/g" => (
+            "MG/G".to_string(),
+            "mg/g".to_string(),
+            "milligram per gram".to_string(),
+        ),
+        other => {
+            let safe_code: String = other
+                .chars()
+                .filter(|c| c.is_ascii() && !c.is_control())
+                .take(16)
+                .collect();
+            let code = if safe_code.is_empty() {
+                "1".to_string()
+            } else {
+                safe_code
+            };
+            let rescale_type: String = code
+                .chars()
+                .map(|c| c.to_ascii_uppercase())
+                .take(16)
+                .collect();
+            (rescale_type, code.clone(), code)
+        }
+    }
+}
+
+fn verify_3d_output_grid_against_4d_input(
+    input: &NiftiVolume4d,
+    output: &NiftiVolume,
+    app_id: &str,
+) -> Result<()> {
+    const EXACT_AFFINE_TOLERANCE_MM: f64 = 1e-3;
+    let (inx, iny, inz, _) = input.shape();
+    let (onx, ony, onz) = output.shape();
+    matches_exact_input_grid(
+        [inx, iny, inz],
+        [onx, ony, onz],
+        input.affine_ras_mm(),
+        output.affine_ras_mm(),
+        EXACT_AFFINE_TOLERANCE_MM,
+    )
+    .map_err(|detail| {
+        anyhow::anyhow!("app '{app_id}' 3D-from-4D-DWI exact-input grid check failed: {detail}")
+    })
 }
 
 fn verify_4d_output_grid_against_input(
@@ -4148,5 +4341,304 @@ mod tests {
             );
             assert_eq!(fs::read_dir(&ws.output_dir).unwrap().count(), 0);
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn dwi_4d_input_with_3d_quantitative_map_and_optional_missing_output_succeeds() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let temp = tempfile::tempdir().unwrap();
+        let bundle = temp.path().join("bundle");
+        fs::create_dir_all(bundle.join("dti")).unwrap();
+
+        let affine = [
+            [-1.0, 0.0, 0.0, 0.0],
+            [0.0, -1.0, 0.0, 0.0],
+            [0.0, 0.0, 2.0, 0.0],
+            [0.0, 0.0, 0.0, 1.0],
+        ];
+        let mut src_4d = ndarray::Array4::<f32>::zeros((4, 4, 2, 4));
+        for t in 0..4 {
+            for z in 0..2 {
+                for y in 0..4 {
+                    for x in 0..4 {
+                        src_4d[[x, y, z, t]] =
+                            100.0 + (t as f32) * 50.0 + (z as f32) * 10.0 + (x + y) as f32;
+                    }
+                }
+            }
+        }
+        let src_4d_path = temp.path().join("src_4d.nii.gz");
+        NiftiVolume4d::write_f32(&src_4d_path, &src_4d, affine).unwrap();
+
+        let mut fa_3d = ndarray::Array3::<f32>::zeros((4, 4, 2));
+        for z in 0..2 {
+            for y in 0..4 {
+                for x in 0..4 {
+                    fa_3d[[x, y, z]] = 0.1 + 0.05 * ((x + y + z) as f32);
+                }
+            }
+        }
+        let fa_3d_path = temp.path().join("fa_3d.nii.gz");
+        NiftiVolume::write_f32(&fa_3d_path, &fa_3d, affine).unwrap();
+
+        let dcm2niix = bundle.join("dcm2niix");
+        fs::write(
+            &dcm2niix,
+            format!(
+                "#!/bin/sh\nset -eu\nOUT=''\nwhile [ $# -gt 0 ]; do\n  case \"$1\" in\n    -o) OUT=\"$2\"; shift 2 ;;\n    -g|-z|-p|-b|-f) shift 2 ;;\n    *) shift ;;\n  esac\ndone\ncp \"{}\" \"$OUT/input.nii.gz\"\nprintf '0 1000 1000 1000\\n' > \"$OUT/input.bval\"\nprintf '0 -1 0 0\\n0 0 1 0\\n0 0 0 1\\n' > \"$OUT/input.bvec\"\n",
+                src_4d_path.display()
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(&dcm2niix, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let cli_exe = bundle.join("dti").join("dti.exe");
+        fs::write(
+            &cli_exe,
+            format!(
+                "#!/bin/sh\nset -eu\nOUT=''\nREP=''\nwhile [ $# -gt 0 ]; do\n  case \"$1\" in\n    -o) OUT=\"$2\"; shift 2 ;;\n    --report) REP=\"$2\"; shift 2 ;;\n    *) shift ;;\n  esac\ndone\ncp \"{}\" \"$OUT/fa.nii.gz\"\nprintf '{{\"artifacts\":[{{\"role\":\"fa\",\"path\":\"fa.nii.gz\"}}]}}\\n' > \"$REP\"\n",
+                fa_3d_path.display()
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(&cli_exe, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let manifest_path = bundle.join("app.toml");
+        fs::write(
+            &manifest_path,
+            r#"
+id = "dwi2trx"
+version = "0.11.0"
+runtime_tier = "portable-onnx"
+
+[pride]
+package_name = "Neurodesk DTI"
+install_dir = "inlineDti"
+work_dir_name = "dti-work"
+
+[inputs]
+min_series = 1
+max_series = 1
+
+[webapp]
+cli_asset_id = "dti-cli"
+dcm2niix_asset_id = "dcm2niix"
+allow_4d_dwi = true
+args = ["{input}", "-o", "{output_dir}", "--report", "{report}"]
+image_type = "DERIVED\\PRIMARY\\DIFFUSION\\FA"
+derivation_description = "DTI FA quantitative map"
+[webapp.output]
+kind = "report-role"
+role = "fa"
+
+[[webapp.extra_outputs]]
+image_type = "DERIVED\\PRIMARY\\OTHER"
+derivation_description = "Optional omitted map"
+[webapp.extra_outputs.output]
+kind = "report-role"
+role = "optional_map"
+
+[[outputs]]
+id = "fa"
+series_description = "DTI FA"
+encoding = "quantitative-map"
+ucum_unit = "1"
+required = true
+
+[[outputs]]
+id = "optional_map"
+series_description = "Optional Map"
+encoding = "quantitative-map"
+ucum_unit = "mm2/s"
+required = false
+
+[[assets]]
+id = "dti-cli"
+relative_path = "dti/dti.exe"
+
+[[assets]]
+id = "dcm2niix"
+relative_path = "dcm2niix"
+
+[packaging]
+required_notices = ["dti/LICENSE", "dcm2niix.LICENSE"]
+"#,
+        )
+        .unwrap();
+        let manifest = AppManifest::load(&manifest_path).unwrap();
+
+        let env = PrideEnvironment {
+            input_root: temp.path().join("in_dti"),
+            output_root: temp.path().join("out_dti"),
+            exporter: dcm2niix.clone(),
+        };
+        fs::create_dir_all(&env.input_root).unwrap();
+        fs::create_dir_all(&env.output_root).unwrap();
+        let ws = pride_core::paths::JobWorkspace::prepare(&env, "dti-quant", "dti-work").unwrap();
+        let exp = ws.input_dir.join("DICOM_0001");
+        fs::create_dir_all(&exp).unwrap();
+
+        let bvals = [0.0_f64, 1000.0, 1000.0, 1000.0];
+        let grads = [
+            [0.0, 0.0, 0.0],
+            [1.0, 0.0, 0.0],
+            [0.0, 1.0, 0.0],
+            [0.0, 0.0, 1.0],
+        ];
+        let mut inst = 1usize;
+        for (t, (&bval, &grad)) in bvals.iter().zip(grads.iter()).enumerate() {
+            for z in 0..2 {
+                let sop = format!("2.25.9803.{}.{}", t + 1, z + 1);
+                let mut obj = InMemDicomObject::new_empty();
+                for (tag, vr, val) in [
+                    (tags::SOP_CLASS_UID, VR::UI, CLASSIC_MR_IMAGE_STORAGE),
+                    (tags::SOP_INSTANCE_UID, VR::UI, sop.as_str()),
+                    (tags::STUDY_INSTANCE_UID, VR::UI, "2.25.9801"),
+                    (tags::SERIES_INSTANCE_UID, VR::UI, "2.25.9802"),
+                    (tags::FRAME_OF_REFERENCE_UID, VR::UI, "2.25.9804"),
+                    (tags::MODALITY, VR::CS, "MR"),
+                    (tags::PATIENT_ID, VR::LO, "DTI_01"),
+                    (tags::PATIENT_NAME, VR::PN, "DTI^TEST"),
+                    (tags::SERIES_DESCRIPTION, VR::LO, "DWI_b1000"),
+                    (tags::IMAGE_TYPE, VR::CS, "ORIGINAL\\PRIMARY\\DIFFUSION"),
+                    (tags::SCANNING_SEQUENCE, VR::CS, "EP"),
+                    (tags::SEQUENCE_VARIANT, VR::CS, "SK"),
+                    (tags::SCAN_OPTIONS, VR::CS, ""),
+                    (tags::MR_ACQUISITION_TYPE, VR::CS, "2D"),
+                    (tags::REPETITION_TIME, VR::DS, "4500"),
+                    (tags::ECHO_TIME, VR::DS, "82"),
+                    (tags::ECHO_TRAIN_LENGTH, VR::IS, "1"),
+                    (tags::IMAGE_ORIENTATION_PATIENT, VR::DS, "1\\0\\0\\0\\1\\0"),
+                    (tags::PIXEL_SPACING, VR::DS, "1.0\\1.0"),
+                    (tags::SLICE_THICKNESS, VR::DS, "2.0"),
+                    (tags::PHOTOMETRIC_INTERPRETATION, VR::CS, "MONOCHROME2"),
+                    (tags::RESCALE_SLOPE, VR::DS, "1"),
+                    (tags::RESCALE_INTERCEPT, VR::DS, "0"),
+                    (tags::RESCALE_TYPE, VR::LO, "US"),
+                ] {
+                    obj.put_element(DataElement::new(tag, vr, PrimitiveValue::from(val)));
+                }
+                obj.put_element(DataElement::new(
+                    tags::IMAGE_POSITION_PATIENT,
+                    VR::DS,
+                    PrimitiveValue::from(format!("0\\0\\{}", (z as f64) * 2.0)),
+                ));
+                obj.put_element(DataElement::new(
+                    tags::INSTANCE_NUMBER,
+                    VR::IS,
+                    PrimitiveValue::from(inst.to_string()),
+                ));
+                obj.put_element(DataElement::new(
+                    tags::TEMPORAL_POSITION_IDENTIFIER,
+                    VR::IS,
+                    PrimitiveValue::from((t + 1).to_string()),
+                ));
+                obj.put_element(DataElement::new(
+                    tags::DIFFUSION_B_VALUE,
+                    VR::FD,
+                    PrimitiveValue::from(bval),
+                ));
+                obj.put_element(DataElement::new(
+                    tags::DIFFUSION_DIRECTIONALITY,
+                    VR::CS,
+                    PrimitiveValue::from(if bval == 0.0 { "NONE" } else { "DIRECTIONAL" }),
+                ));
+                obj.put_element(DataElement::new(
+                    tags::DIFFUSION_GRADIENT_ORIENTATION,
+                    VR::FD,
+                    PrimitiveValue::F64(grad.to_vec().into()),
+                ));
+                for (tag, val) in [
+                    (tags::ROWS, 4_u16),
+                    (tags::COLUMNS, 4_u16),
+                    (tags::SAMPLES_PER_PIXEL, 1_u16),
+                    (tags::BITS_ALLOCATED, 16_u16),
+                    (tags::BITS_STORED, 16_u16),
+                    (tags::HIGH_BIT, 15_u16),
+                    (tags::PIXEL_REPRESENTATION, 0_u16),
+                ] {
+                    obj.put_element(DataElement::new(tag, VR::US, PrimitiveValue::from(val)));
+                }
+                let mut pixels = Vec::with_capacity(16);
+                for y in 0..4 {
+                    for x in 0..4 {
+                        pixels.push(src_4d[[x, y, z, t]] as u16);
+                    }
+                }
+                obj.put_element(DataElement::new(
+                    tags::PIXEL_DATA,
+                    VR::OW,
+                    PrimitiveValue::U16(pixels.into()),
+                ));
+                obj.with_meta(
+                    FileMetaTableBuilder::new()
+                        .transfer_syntax(uids::EXPLICIT_VR_LITTLE_ENDIAN)
+                        .media_storage_sop_class_uid(CLASSIC_MR_IMAGE_STORAGE)
+                        .media_storage_sop_instance_uid(&sop),
+                )
+                .unwrap()
+                .write_to_file(exp.join(format!("IM_{inst:04}.dcm")))
+                .unwrap();
+                inst += 1;
+            }
+        }
+
+        let (cat, rep) = probe_directory(&exp, false).unwrap();
+        let inv = JobInvocation::parse("dti-quant", "2.25.9802", &[]).unwrap();
+        let opts = manifest.resolve_options(&inv).unwrap();
+        let role_override_applied = std::sync::atomic::AtomicBool::new(false);
+        let ctx = EngineContext {
+            manifest: &manifest,
+            bundle_dir: &bundle,
+            workspace: &ws,
+            export_dir: &exp,
+            catalog: &cat,
+            probe_report: &rep,
+            invocation: &inv,
+            resolved_options: &opts,
+            role_override_applied: &role_override_applied,
+        };
+        let outcome = run(&ctx).unwrap();
+        // 4D DWI input (4 vols x 2 slices = 8 source slices) -> 2 derived spatial slices (not 8!),
+        // and optional_map omitted from --report was skipped cleanly.
+        assert_eq!(outcome.published.len(), 2);
+
+        let im0 = open_file(ws.output_dir.join("S01_IM_0001.dcm")).unwrap();
+        let slope = im0
+            .element(tags::RESCALE_SLOPE)
+            .unwrap()
+            .to_float64()
+            .unwrap();
+        let intercept = im0
+            .element(tags::RESCALE_INTERCEPT)
+            .unwrap()
+            .to_float64()
+            .unwrap();
+        assert_eq!(
+            im0.element(tags::RESCALE_TYPE)
+                .unwrap()
+                .to_str()
+                .unwrap()
+                .trim(),
+            "RATIO"
+        );
+        assert_eq!(
+            im0.element(tags::PIXEL_PADDING_VALUE)
+                .unwrap()
+                .to_int::<u16>()
+                .unwrap(),
+            0
+        );
+        assert!(im0.element(tags::REAL_WORLD_VALUE_MAPPING_SEQUENCE).is_ok());
+        let raw_bytes = im0.element(tags::PIXEL_DATA).unwrap().to_bytes().unwrap();
+        let stored_0 = u16::from_le_bytes([raw_bytes[0], raw_bytes[1]]);
+        let phys_0 = f64::from(stored_0) * slope + intercept;
+        assert!(
+            (phys_0 - f64::from(fa_3d[[0, 0, 0]])).abs() < 1e-3,
+            "expected physical FA {}, got {phys_0}",
+            fa_3d[[0, 0, 0]]
+        );
     }
 }

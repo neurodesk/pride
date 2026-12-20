@@ -1021,6 +1021,7 @@ impl ScannerDescriptor {
                 encoding: parse_output_encoding(&out.encoding),
                 ucum_unit: out.ucum_unit.clone(),
                 fixed_slope: None,
+                required: out.required,
             })
             .collect();
         if emit_qc_report {
@@ -1030,6 +1031,7 @@ impl ScannerDescriptor {
                 encoding: OutputEncodingKind::BurnedInReport,
                 ucum_unit: None,
                 fixed_slope: None,
+                required: true,
             });
         }
 
@@ -2020,6 +2022,38 @@ fn default_modality_hints(modality: Option<&str>) -> (Vec<String>, Vec<String>) 
             vec!["dwi".to_string(), "dti".to_string(), "diff".to_string()],
             vec!["adc".to_string(), "trace".to_string(), "fa".to_string()],
         ),
+        Some("ap") | Some("_ap") => (
+            vec![
+                "_ap".to_string(),
+                " ap".to_string(),
+                "-ap".to_string(),
+                "dir-ap".to_string(),
+                "pe_ap".to_string(),
+            ],
+            vec![
+                "_pa".to_string(),
+                " pa".to_string(),
+                "-pa".to_string(),
+                "dir-pa".to_string(),
+                "pe_pa".to_string(),
+            ],
+        ),
+        Some("pa") | Some("_pa") => (
+            vec![
+                "_pa".to_string(),
+                " pa".to_string(),
+                "-pa".to_string(),
+                "dir-pa".to_string(),
+                "pe_pa".to_string(),
+            ],
+            vec![
+                "_ap".to_string(),
+                " ap".to_string(),
+                "-ap".to_string(),
+                "dir-ap".to_string(),
+                "pe_ap".to_string(),
+            ],
+        ),
         _ => (Vec::new(), Vec::new()),
     }
 }
@@ -2293,5 +2327,73 @@ mod tests {
         })
         .unwrap_err();
         assert!(err.to_string().contains("signature verification failed"));
+    }
+
+    #[test]
+    fn ap_pa_hints_and_quantitative_optional_outputs_convert_to_valid_manifest() {
+        let (ap_inc, ap_exc) = default_modality_hints(Some("_ap"));
+        let (pa_inc, pa_exc) = default_modality_hints(Some("_pa"));
+        assert!(ap_inc.contains(&"_ap".to_string()));
+        assert!(ap_exc.contains(&"_pa".to_string()));
+        assert!(pa_inc.contains(&"_pa".to_string()));
+        assert!(pa_exc.contains(&"_ap".to_string()));
+        for desc in ["t1 mapping", "t2 space", "3d mprage"] {
+            assert!(
+                !ap_inc.iter().any(|h| desc.contains(h)),
+                "false match AP on {desc}"
+            );
+            assert!(
+                !pa_inc.iter().any(|h| desc.contains(h)),
+                "false match PA on {desc}"
+            );
+        }
+        assert!(ap_inc.iter().any(|h| "ep2d_ap".contains(h)));
+        assert!(pa_inc.iter().any(|h| "sub-01_dir-pa_epi".contains(h)));
+
+        let tmp = tempdir().unwrap();
+        let mut doc: serde_json::Value = serde_json::from_str(&sample_descriptor_json()).unwrap();
+        doc["app"] = serde_json::json!("sdc");
+        doc["displayName"] = serde_json::json!("EPI Distortion Correction");
+        doc["inputs"] = serde_json::json!([
+            {"role": "image1", "type": "neuro:volume", "required": true, "modalityHint": "_ap"},
+            {"role": "image2", "type": "neuro:volume", "required": true, "modalityHint": "_pa"}
+        ]);
+        doc["outputs"] = serde_json::json!([
+            {
+                "role": "corrected1",
+                "seriesDescription": "SDC Corrected AP",
+                "encoding": "intensity-image",
+                "derivationDescription": "SDC AP",
+                "required": true
+            },
+            {
+                "role": "field",
+                "seriesDescription": "B0 Field (Hz)",
+                "encoding": "quantitative-map",
+                "ucumUnit": "Hz",
+                "derivationDescription": "SDC B0 field",
+                "required": false
+            }
+        ]);
+        doc["invocation"]["args"] = serde_json::json!([
+            "{input:image1}",
+            "{input:image2}",
+            "{output_dir}",
+            "--report",
+            "{report}"
+        ]);
+        let p = tmp.path().join("scanner.json");
+        fs::write(&p, doc.to_string()).unwrap();
+        let desc = ScannerDescriptor::load(&p).unwrap();
+        let manifest = desc
+            .to_app_manifest(&p, Some("upstream"), "dcm2niix.exe", None)
+            .unwrap();
+        assert_eq!(manifest.outputs.len(), 2);
+        assert_eq!(
+            manifest.outputs[1].encoding,
+            OutputEncodingKind::QuantitativeMap
+        );
+        assert_eq!(manifest.outputs[1].ucum_unit.as_deref(), Some("Hz"));
+        assert!(!manifest.outputs[1].required);
     }
 }
