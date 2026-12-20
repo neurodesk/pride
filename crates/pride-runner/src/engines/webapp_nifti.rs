@@ -1813,15 +1813,18 @@ fn load_webapp_report_artifacts(
         .with_context(|| format!("reading CLI --report JSON {}", report_path.display()))?;
     let parsed: serde_json::Value = serde_json::from_str(&raw)
         .with_context(|| format!("parsing CLI --report JSON {}", report_path.display()))?;
-    let artifacts = parsed
-        .get("artifacts")
-        .and_then(|v| v.as_array())
-        .ok_or_else(|| {
-            anyhow::anyhow!(
-                "CLI --report JSON {} missing 'artifacts' array",
-                report_path.display()
-            )
-        })?;
+    let artifacts = match (
+        parsed.get("artifacts").and_then(|v| v.as_array()),
+        parsed.get("outputs").and_then(|v| v.as_array()),
+    ) {
+        (Some(a), Some(o)) if a.is_empty() && !o.is_empty() => o,
+        (Some(a), _) => a,
+        (None, Some(o)) => o,
+        (None, None) => bail!(
+            "CLI --report JSON {} missing 'artifacts' (or 'outputs') array",
+            report_path.display()
+        ),
+    };
     let canonical_out_dir = fs::canonicalize(output_dir)
         .with_context(|| format!("canonicalizing webapp output dir {}", output_dir.display()))?;
     let mut by_role = BTreeMap::new();
@@ -4761,5 +4764,70 @@ required_notices = ["dti/LICENSE", "dcm2niix.LICENSE"]
             format!("{inf_err:#}").contains("invalid in-bounds"),
             "expected Inf rejection, got: {inf_err:#}"
         );
+    }
+
+    #[test]
+    fn load_webapp_report_artifacts_accepts_outputs_fallback_and_enforces_confinement() {
+        let dir = tempfile::tempdir().unwrap();
+        let out_dir = dir.path().join("webapp-output");
+        fs::create_dir_all(&out_dir).unwrap();
+        let fa_file = out_dir.join("input_FA.nii.gz");
+        fs::write(&fa_file, b"fake-nifti-bytes").unwrap();
+        let outside = dir.path().join("outside.nii.gz");
+        fs::write(&outside, b"escape").unwrap();
+
+        // Standard "artifacts" key works.
+        let rep_art = dir.path().join("rep-artifacts.json");
+        fs::write(
+            &rep_art,
+            serde_json::json!({
+                "schemaVersion": 1,
+                "artifacts": [{ "role": "fa", "path": fa_file }]
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let map_art = load_webapp_report_artifacts(&rep_art, &out_dir).unwrap();
+        assert_eq!(
+            map_art.get("fa").unwrap(),
+            &fs::canonicalize(&fa_file).unwrap()
+        );
+
+        // Legacy/alternate "outputs" key (emitted by noddi, dwi2trx, hmc, brain2print, browserqc, easy-mp2rage) works.
+        let rep_out = dir.path().join("rep-outputs.json");
+        fs::write(
+            &rep_out,
+            serde_json::json!({
+                "schemaVersion": 1,
+                "outputs": [{ "role": "fa", "path": "input_FA.nii.gz" }]
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let map_out = load_webapp_report_artifacts(&rep_out, &out_dir).unwrap();
+        assert_eq!(
+            map_out.get("fa").unwrap(),
+            &fs::canonicalize(&fa_file).unwrap()
+        );
+
+        // Confinement is still enforced for "outputs" entries.
+        let rep_escape = dir.path().join("rep-escape.json");
+        fs::write(
+            &rep_escape,
+            serde_json::json!({
+                "schemaVersion": 1,
+                "outputs": [{ "role": "fa", "path": outside }]
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let esc_err = load_webapp_report_artifacts(&rep_escape, &out_dir).unwrap_err();
+        assert!(format!("{esc_err:#}").contains("escapes output directory"));
+
+        // Missing both keys still fails cleanly.
+        let rep_missing = dir.path().join("rep-missing.json");
+        fs::write(&rep_missing, r#"{"schemaVersion": 1}"#).unwrap();
+        let miss_err = load_webapp_report_artifacts(&rep_missing, &out_dir).unwrap_err();
+        assert!(format!("{miss_err:#}").contains("missing 'artifacts' (or 'outputs') array"));
     }
 }
