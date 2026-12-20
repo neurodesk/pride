@@ -661,6 +661,8 @@ exit 2
             encoding: OutputEncodingKind::QuantitativeMap,
             ucum_unit: Some("10*-6".to_string()),
             fixed_slope: None,
+            required: true,
+            expect_4d: false,
         }];
         m
     }

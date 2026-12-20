@@ -209,21 +209,51 @@ fn score_candidate_for_role(role: &InputRoleSpec, candidate: &SeriesRoleCandidat
         return 0;
     }
 
-    let haystacks = [
-        candidate.series_description.as_deref(),
-        candidate.protocol_name.as_deref(),
-    ];
+    let desc_lower = candidate
+        .series_description
+        .as_deref()
+        .map(str::to_ascii_lowercase);
+    let proto_lower = candidate
+        .protocol_name
+        .as_deref()
+        .map(str::to_ascii_lowercase);
 
-    for excl in &role.exclude_hints {
-        let needle = excl.trim().to_ascii_lowercase();
-        if needle.is_empty() {
-            continue;
-        }
-        for hay_raw in haystacks.into_iter().flatten() {
-            let hay = hay_raw.to_ascii_lowercase();
-            if match_hint_score(&hay, &needle) > 0 {
-                return 0;
+    let matches_any_exclude = |hay: &str| -> bool {
+        role.exclude_hints.iter().any(|excl| {
+            let needle = excl.trim().to_ascii_lowercase();
+            !needle.is_empty() && match_hint_score(hay, &needle) > 0
+        })
+    };
+
+    let best_hint_score = |hay: &str| -> usize {
+        let mut best = 0usize;
+        for hint in &role.description_hints {
+            let needle = hint.trim().to_ascii_lowercase();
+            if needle.is_empty() {
+                continue;
             }
+            best = best.max(match_hint_score(hay, &needle));
+        }
+        best
+    };
+
+    // SeriesDescription takes precedence over ProtocolName so a shared protocol name such as
+    // `TOPUP_AP_PA` does not disqualify series explicitly labeled `ep2d_AP` / `ep2d_PA`.
+    if let Some(ref desc) = desc_lower {
+        if matches_any_exclude(desc) {
+            return 0;
+        }
+        if !role.description_hints.is_empty() {
+            let desc_score = best_hint_score(desc);
+            if desc_score > 0 {
+                return desc_score;
+            }
+        }
+    }
+
+    if let Some(ref proto) = proto_lower {
+        if matches_any_exclude(proto) {
+            return 0;
         }
     }
 
@@ -231,19 +261,7 @@ fn score_candidate_for_role(role: &InputRoleSpec, candidate: &SeriesRoleCandidat
         return 1;
     }
 
-    let mut best = 0usize;
-    for hint in &role.description_hints {
-        let needle = hint.trim().to_ascii_lowercase();
-        if needle.is_empty() {
-            continue;
-        }
-        for hay_raw in haystacks.into_iter().flatten() {
-            let hay = hay_raw.to_ascii_lowercase();
-            let score = match_hint_score(&hay, &needle);
-            best = best.max(score);
-        }
-    }
-    best
+    proto_lower.as_deref().map_or(0, best_hint_score)
 }
 
 fn match_hint_score(haystack: &str, needle: &str) -> usize {

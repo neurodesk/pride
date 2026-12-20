@@ -309,6 +309,89 @@ impl NiftiVolume {
     }
 }
 
+/// Either a 3D or 4D confined NIfTI volume decoded in a single pass.
+#[derive(Debug, Clone)]
+pub enum NiftiVolumeAny {
+    /// 3D scalar/label/intensity NIfTI volume `(nx, ny, nz)` (including singleton 4th-axis `(nx, ny, nz, 1)`).
+    Vol3d(NiftiVolume),
+    /// 4D multi-volume NIfTI `(nx, ny, nz, nt)` with `nt >= 2`.
+    Vol4d(NiftiVolume4d),
+}
+
+impl NiftiVolumeAny {
+    /// Read a confined single-file 3D or 4D NIfTI volume strictly from an already-verified file
+    /// handle under `confined_root`.
+    ///
+    /// # Errors
+    /// Returns [`DicomError::SymlinkRefused`], [`DicomError::Io`], or [`DicomError::Nifti`].
+    pub fn read_confined_single_file(confined_root: &Path, path: &Path) -> Result<Self> {
+        let object = read_confined_nifti_object(confined_root, path)?;
+        let affine = extract_validated_nifti_affine_mm(object.header(), path)?;
+        let inv_affine = invert_4x4(affine).ok_or_else(|| DicomError::Nifti {
+            path: path.to_path_buf(),
+            detail: "NIfTI affine matrix is singular".to_string(),
+        })?;
+        let dyn_vol =
+            object
+                .into_volume()
+                .into_ndarray::<f32>()
+                .map_err(|err| DicomError::Nifti {
+                    path: path.to_path_buf(),
+                    detail: err.to_string(),
+                })?;
+        match dyn_vol.ndim() {
+            3 => {
+                let data = dyn_vol
+                    .into_dimensionality::<ndarray::Ix3>()
+                    .map_err(|err| DicomError::Nifti {
+                        path: path.to_path_buf(),
+                        detail: format!("expected 3D NIfTI volume: {err}"),
+                    })?;
+                Ok(Self::Vol3d(NiftiVolume {
+                    data,
+                    affine,
+                    inv_affine,
+                }))
+            }
+            4 => {
+                let data = dyn_vol
+                    .into_dimensionality::<ndarray::Ix4>()
+                    .map_err(|err| DicomError::Nifti {
+                        path: path.to_path_buf(),
+                        detail: format!("expected 4D NIfTI volume: {err}"),
+                    })?;
+                let (nx, ny, nz, nt) = data.dim();
+                if nx == 0 || ny == 0 || nz == 0 || nt == 0 {
+                    return Err(DicomError::Nifti {
+                        path: path.to_path_buf(),
+                        detail: format!(
+                            "expected non-empty NIfTI dimensions, got ({nx}, {ny}, {nz}, {nt})"
+                        ),
+                    });
+                }
+                if nt == 1 {
+                    let squeezed = data.index_axis_move(ndarray::Axis(3), 0);
+                    Ok(Self::Vol3d(NiftiVolume {
+                        data: squeezed,
+                        affine,
+                        inv_affine,
+                    }))
+                } else {
+                    Ok(Self::Vol4d(NiftiVolume4d {
+                        data,
+                        affine,
+                        inv_affine,
+                    }))
+                }
+            }
+            other => Err(DicomError::Nifti {
+                path: path.to_path_buf(),
+                detail: format!("expected 3D or 4D NIfTI volume, got {other}D"),
+            }),
+        }
+    }
+}
+
 /// 4D NIfTI volume (e.g., multi-volume diffusion MRI) with its spatial RAS affine and inverse
 /// affine in millimeters.
 #[derive(Debug, Clone)]
