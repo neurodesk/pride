@@ -625,10 +625,10 @@ impl ScannerDescriptor {
             for raw_val in &opt.enum_values {
                 let val = json_scalar_to_string(raw_val);
                 if val.is_empty()
-                    || val.starts_with('-')
-                    || val
-                        .chars()
-                        .any(|c| c.is_whitespace() || c == '=' || c == '"' || c == '\'')
+                    || crate::manifest::is_flag_like_option_value(&val)
+                    || val.chars().any(|c| {
+                        c.is_whitespace() || c.is_control() || c == '=' || c == '"' || c == '\''
+                    })
                 {
                     return Err(fail(format!(
                         "unsafe enum value '{val}' in option '{}'",
@@ -908,6 +908,7 @@ impl ScannerDescriptor {
 
         let mut options: Vec<OptionSpec> = Vec::new();
         let mut option_bool_args: BTreeMap<String, BoolOptionArgs> = BTreeMap::new();
+        let mut option_value_args: BTreeMap<String, Vec<String>> = BTreeMap::new();
         for opt in &self.options {
             // Omit options with no declared default (e.g. degibbs sliceAxes, synthseg ct) so we
             // never invent a default that overrides the CLI's own sidecar-driven behavior.
@@ -922,28 +923,29 @@ impl ScannerDescriptor {
             } else if opt.opt_type == "boolean" {
                 vec!["false".to_string(), "true".to_string()]
             } else {
-                vec![default_str.clone()]
+                // Free-form numeric or string protocol option (e.g. echoTimesMs, inversionTimesMs,
+                // trMs, offsetsPpm): leave allowed_values empty so runtime values are validated
+                // against control-character and flag-injection guards rather than pinned to default.
+                Vec::new()
             };
+            let expose_in_xml = !default_str.is_empty();
             options.push(OptionSpec {
                 name: opt.name.clone(),
                 default: default_str,
                 allowed_values: allowed,
-                expose_in_xml: true,
+                expose_in_xml,
                 description: opt.description.clone(),
             });
             if let Some(spec) = self.invocation.option_args.get(&opt.name) {
                 if let Some(arr) = spec.as_array() {
                     let placeholder = format!("{{opt:{}}}", opt.name);
-                    let has_placeholder = arr
+                    let toks: Vec<String> = arr
                         .iter()
-                        .filter_map(|v| v.as_str())
-                        .any(|s| s == placeholder);
+                        .filter_map(|v| v.as_str().map(str::to_string))
+                        .collect();
+                    let has_placeholder = toks.iter().any(|s| s == &placeholder);
                     if has_placeholder && !args.iter().any(|a| a == &placeholder) {
-                        for item in arr {
-                            if let Some(tok) = item.as_str() {
-                                args.push(tok.to_string());
-                            }
-                        }
+                        option_value_args.insert(opt.name.clone(), toks);
                     }
                 } else if let Some(obj) = spec.as_object() {
                     let true_args: Vec<String> = obj
@@ -1079,6 +1081,12 @@ impl ScannerDescriptor {
             required_notices.push("dcm2niix.LICENSE".to_string());
         }
 
+        let allow_4d_multiframe = !allow_4d_dwi
+            && (series_inputs.iter().any(|i| i.min_contrasts > 1)
+                || volume_outputs
+                    .iter()
+                    .any(|o| o.encoding == "quantitative-map"));
+
         let manifest = AppManifest {
             id: self.app.clone(),
             version: self.version.clone(),
@@ -1129,6 +1137,7 @@ impl ScannerDescriptor {
                 args,
                 optional_role_args,
                 option_bool_args,
+                option_value_args,
                 output: WebappOutputSpec::ReportRole {
                     role: first_out.role.clone(),
                     output_filename: primary_output_filename,
@@ -1154,6 +1163,7 @@ impl ScannerDescriptor {
                 role_override_option: None,
                 emit_qc_report,
                 allow_4d_dwi,
+                allow_4d_multiframe,
             }),
             packaging: PackagingSpec {
                 requires_vc_runtime: false,
@@ -2032,6 +2042,27 @@ fn default_modality_hints(modality: Option<&str>) -> (Vec<String>, Vec<String>) 
             vec!["pa".to_string(), "dir-pa".to_string(), "pe_pa".to_string()],
             vec!["ap".to_string(), "dir-ap".to_string(), "pe_ap".to_string()],
         ),
+        Some("mtw") => (
+            vec!["mtw".to_string(), "mt_on".to_string(), "mton".to_string()],
+            vec!["pdw".to_string(), "t1w".to_string(), "b1".to_string()],
+        ),
+        Some("pdw") => (
+            vec!["pdw".to_string(), "mt_off".to_string(), "mtoff".to_string()],
+            vec!["mtw".to_string(), "t1w".to_string(), "b1".to_string()],
+        ),
+        Some("pcmri") => (
+            vec![
+                "phase".to_string(),
+                "pcmri".to_string(),
+                "flow".to_string(),
+                "vel".to_string(),
+            ],
+            vec!["mag".to_string(), "mask".to_string()],
+        ),
+        Some("mag") => (
+            vec!["mag".to_string(), "magnitude".to_string()],
+            vec!["phase".to_string(), "mask".to_string()],
+        ),
         _ => (Vec::new(), Vec::new()),
     }
 }
@@ -2418,5 +2449,96 @@ mod tests {
         );
         assert_eq!(manifest.outputs[1].ucum_unit.as_deref(), Some("Hz"));
         assert!(!manifest.outputs[1].required);
+    }
+
+    #[test]
+    fn quantitative_4d_descriptor_supports_negative_enum_freeform_options_and_empty_defaults() {
+        let tmp = tempdir().unwrap();
+        let mut doc: serde_json::Value = serde_json::from_str(&sample_descriptor_json()).unwrap();
+        doc["app"] = serde_json::json!("dixon-fat");
+        doc["displayName"] = serde_json::json!("Dixon Fat-Water");
+        doc["inputs"] = serde_json::json!([
+            {"role": "image", "type": "neuro:volume", "required": true, "modalityHint": "dixon", "minContrasts": 1},
+            {"role": "phase", "type": "neuro:volume", "required": false, "modalityHint": "phase", "minContrasts": 4}
+        ]);
+        doc["options"] = serde_json::json!([
+            {"name": "echoTimesMs", "type": "string", "default": "", "description": "Echo times in ms"},
+            {"name": "phaseSign", "type": "string", "default": "auto", "enum": ["auto", "+1", "-1"], "description": "Phase sign"},
+            {"name": "imagingFrequencyMHz", "type": "number", "default": 123.251, "description": "Larmor frequency"}
+        ]);
+        doc["outputs"] = serde_json::json!([
+            {
+                "role": "pdff",
+                "seriesDescription": "Dixon PDFF",
+                "encoding": "quantitative-map",
+                "ucumUnit": "%",
+                "derivationDescription": "Dixon PDFF",
+                "required": true
+            }
+        ]);
+        doc["invocation"]["args"] =
+            serde_json::json!(["{input:image}", "{output_dir}", "--report", "{report}"]);
+        doc["invocation"]["optionalArgs"] = serde_json::json!({
+            "phase": ["--phase", "{input:phase}"]
+        });
+        doc["invocation"]["optionArgs"] = serde_json::json!({
+            "echoTimesMs": ["--echo-times", "{opt:echoTimesMs}"],
+            "phaseSign": ["--phase-sign", "{opt:phaseSign}"],
+            "imagingFrequencyMHz": ["--imaging-frequency", "{opt:imagingFrequencyMHz}"]
+        });
+        let p = tmp.path().join("scanner.json");
+        fs::write(&p, doc.to_string()).unwrap();
+        let desc = ScannerDescriptor::load(&p).unwrap();
+        let manifest = desc
+            .to_app_manifest(&p, Some("upstream"), "dcm2niix.exe", None)
+            .unwrap();
+        let webapp = manifest.webapp.as_ref().unwrap();
+        assert!(webapp.allow_4d_multiframe);
+        assert!(!webapp.allow_4d_dwi);
+        assert!(webapp.option_value_args.contains_key("echoTimesMs"));
+        assert!(webapp.option_value_args.contains_key("phaseSign"));
+        assert!(webapp.option_value_args.contains_key("imagingFrequencyMHz"));
+        assert!(!webapp.args.iter().any(|a| a == "--echo-times"));
+
+        // Empty-default free-form option is omitted from PRIDE XML, while non-empty defaults are kept.
+        let xml = manifest.render_pride_xml();
+        assert!(!xml.contains("echoTimesMs="));
+        assert!(xml.contains("phaseSign=auto"));
+        assert!(xml.contains("imagingFrequencyMHz=123.251"));
+
+        // Runtime option overrides accept negative numbers, comma-separated lists, and "-1" enum.
+        let inv = crate::args::JobInvocation::parse(
+            "dixon-001",
+            "2.25.1001",
+            &[
+                "echoTimesMs=1.2,2.4,3.6,4.8,6.0,7.2".to_string(),
+                "phaseSign=-1".to_string(),
+                "imagingFrequencyMHz=127.74".to_string(),
+            ],
+        )
+        .unwrap();
+        let resolved = manifest.resolve_options(&inv).unwrap();
+        assert_eq!(
+            resolved.get("echoTimesMs").map(String::as_str),
+            Some("1.2,2.4,3.6,4.8,6.0,7.2")
+        );
+        assert_eq!(resolved.get("phaseSign").map(String::as_str), Some("-1"));
+
+        // Negative comma-separated offsets like CEST offsetsPpm are accepted, while CLI flags are rejected.
+        let inv_neg = crate::args::JobInvocation::parse(
+            "dixon-002",
+            "2.25.1001",
+            &["echoTimesMs=-4.0,-3.5,3.5,4.0".to_string()],
+        )
+        .unwrap();
+        assert!(manifest.resolve_options(&inv_neg).is_ok());
+
+        let inv_flag = crate::args::JobInvocation::parse(
+            "dixon-003",
+            "2.25.1001",
+            &["echoTimesMs=--malicious".to_string()],
+        )
+        .unwrap();
+        assert!(manifest.resolve_options(&inv_flag).is_err());
     }
 }

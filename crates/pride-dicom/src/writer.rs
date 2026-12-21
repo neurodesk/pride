@@ -3815,6 +3815,30 @@ pub fn validate_reference_4d_dwi_stack(
     Ok((nz, nt))
 }
 
+/// Validate a general 3D or 4D multi-frame / multi-echo / multi-TI / dynamic / cine / CEST MR
+/// reference series (Classic MR or, when `allow_enhanced_mr` is `true`, Enhanced MR), returning
+/// `(unique_spatial_slices, frames_per_slice)`.
+///
+/// Rejects mixed storage classes, conflicting study/series/patient/FoR identity, incomplete
+/// multi-frame stacks where spatial planes have mismatched frame counts, and uneven slice spacing
+/// fail-closed. Accepts single-slice (`nz == 1`) 2D+t stacks as well as ordinary 3D (`nt == 1`)
+/// stacks.
+///
+/// # Errors
+/// Returns [`DicomError`] if any file or frame fails integrity or geometry checks.
+pub fn validate_reference_4d_multiframe_stack(
+    paths: &[PathBuf],
+    allow_enhanced_mr: bool,
+) -> Result<(usize, usize)> {
+    if paths.is_empty() {
+        return Err(DicomError::InvalidGeometry {
+            reason: "reference slice list is empty".to_string(),
+        });
+    }
+    let (slices, nt) = load_and_validate_stack_inner(paths, allow_enhanced_mr, true)?;
+    Ok((slices.len(), nt))
+}
+
 /// Source NIfTI and diffusion sidecar metadata used to verify exact 1-to-1 alignment between
 /// 4D NIfTI volumes and source DICOM DWI frames before publishing derived Classic MR outputs.
 #[derive(Debug, Clone, Copy)]
@@ -3866,6 +3890,57 @@ fn strip_stale_dwi_tags_for_3d_derived(object: &mut InMemDicomObject) {
             object.remove_element(private_tag(PHILIPS_MR_GROUP, block, offset));
         }
     }
+}
+
+/// Strip per-frame timing, echo, inversion, cardiac, acquisition, and diffusion tags from a
+/// representative slice of a 4D multi-frame / multi-echo / multi-TI / dynamic / cine / CEST stack
+/// before writing a derived 3D parametric map.
+fn strip_stale_4d_multiframe_tags_for_3d_derived(object: &mut InMemDicomObject) {
+    strip_stale_dwi_tags_for_3d_derived(object);
+    for tag in [
+        tags::INVERSION_TIME,
+        tags::TRIGGER_TIME,
+        tags::NOMINAL_INTERVAL,
+        tags::CARDIAC_NUMBER_OF_IMAGES,
+        tags::ACQUISITION_TIME,
+        tags::ACQUISITION_NUMBER,
+        tags::FRAME_REFERENCE_TIME,
+    ] {
+        object.remove_element(tag);
+    }
+}
+
+/// Write a 3D derived volume (e.g. T1, MWF, rCBV, T1rho, R2*, PDFF, velocity, CEST MTRasym)
+/// produced from a 4D multi-frame / multi-echo / multi-TI / dynamic / cine / CEST acquisition onto
+/// the deduplicated unique spatial slice stack of `reference_paths`.
+///
+/// Strips stale per-frame timing, inversion, trigger, temporal-position, and diffusion tags so the
+/// derived 3D parametric map is cleanly annotated as a single 3D spatial series. Supports both
+/// Classic MR and Enhanced MR inputs, single-slice (`nz == 1`) 2D+t stacks, and all 3D
+/// `DerivedOutputMode` variants.
+///
+/// # Errors
+/// Returns [`DicomError`] if the reference stack is invalid or incomplete, `mode` is
+/// `BurnedInReport`, files already exist, or on I/O failure.
+pub fn write_derived_3d_from_4d_multiframe_classic_series_with_report(
+    volume: &NiftiVolume,
+    reference_paths: &[PathBuf],
+    output_dir: &Path,
+    series_index: usize,
+    mode: &DerivedOutputMode,
+    allow_enhanced_mr: bool,
+) -> Result<DerivedSeriesReport> {
+    if reference_paths.is_empty() {
+        return Err(DicomError::InvalidGeometry {
+            reason: "reference slice list is empty".to_string(),
+        });
+    }
+    let (mut slices, _nt) =
+        load_and_validate_stack_inner(reference_paths, allow_enhanced_mr, true)?;
+    for slice in &mut slices {
+        strip_stale_4d_multiframe_tags_for_3d_derived(&mut slice.object);
+    }
+    write_derived_classic_series_from_slices(volume, slices, output_dir, series_index, mode, None)
 }
 
 /// Write a 3D derived volume (e.g. DTI FA/MD/AD or NODDI ICVF/ODI/ISOVF) produced from a 4D DWI
@@ -4470,6 +4545,15 @@ fn load_and_validate_stack_with_options(
     paths: &[PathBuf],
     allow_enhanced_mr: bool,
 ) -> Result<Vec<ValidatedSourceSlice>> {
+    let (slices, _nt) = load_and_validate_stack_inner(paths, allow_enhanced_mr, false)?;
+    Ok(slices)
+}
+
+fn load_and_validate_stack_inner(
+    paths: &[PathBuf],
+    allow_enhanced_mr: bool,
+    deduplicate_4d_frames: bool,
+) -> Result<(Vec<ValidatedSourceSlice>, usize)> {
     let mut loaded = Vec::with_capacity(paths.len());
     let mut seen_sops: BTreeSet<String> = BTreeSet::new();
     let mut geom = StackGeometryTracker::new();
@@ -4906,59 +4990,65 @@ fn load_and_validate_stack_with_options(
             }
             let temporal_pos =
                 frame_content.and_then(|fc| read_trimmed_str(fc, tags::TEMPORAL_POSITION_INDEX));
-            match &expected_temporal_pos {
-                Some(prev) if prev != &temporal_pos => {
-                    return Err(DicomError::InvalidGeometry {
-                        reason: format!(
-                            "Enhanced MR '{}' contains multiple TemporalPositionIndex values ({prev:?} vs {temporal_pos:?}); multi-dynamic Enhanced MR is not supported",
-                            path.display()
-                        ),
-                    });
+            if !deduplicate_4d_frames {
+                match &expected_temporal_pos {
+                    Some(prev) if prev != &temporal_pos => {
+                        return Err(DicomError::InvalidGeometry {
+                            reason: format!(
+                                "Enhanced MR '{}' contains multiple TemporalPositionIndex values ({prev:?} vs {temporal_pos:?}); multi-dynamic Enhanced MR is not supported",
+                                path.display()
+                            ),
+                        });
+                    }
+                    None => expected_temporal_pos = Some(temporal_pos),
+                    _ => {}
                 }
-                None => expected_temporal_pos = Some(temporal_pos),
-                _ => {}
             }
 
             let mr_echo = fg(tags::MR_ECHO_SEQUENCE);
             let effective_te =
                 mr_echo.and_then(|me| read_finite_f64(me, tags::EFFECTIVE_ECHO_TIME));
-            match expected_effective_te {
-                Some(Some(prev)) => match effective_te {
-                    Some(curr) if (curr - prev).abs() <= 1e-3 => {}
-                    other => {
+            if !deduplicate_4d_frames {
+                match expected_effective_te {
+                    Some(Some(prev)) => match effective_te {
+                        Some(curr) if (curr - prev).abs() <= 1e-3 => {}
+                        other => {
+                            return Err(DicomError::InvalidGeometry {
+                                reason: format!(
+                                    "Enhanced MR '{}' contains multiple EffectiveEchoTime values ({prev} ms vs {other:?} ms); multi-echo Enhanced MR is not supported",
+                                    path.display()
+                                ),
+                            });
+                        }
+                    },
+                    Some(None) if effective_te.is_some() => {
                         return Err(DicomError::InvalidGeometry {
                             reason: format!(
-                                "Enhanced MR '{}' contains multiple EffectiveEchoTime values ({prev} ms vs {other:?} ms); multi-echo Enhanced MR is not supported",
+                                "Enhanced MR '{}' inconsistently specifies EffectiveEchoTime across frames ({effective_te:?} ms)",
                                 path.display()
                             ),
                         });
                     }
-                },
-                Some(None) if effective_te.is_some() => {
-                    return Err(DicomError::InvalidGeometry {
-                        reason: format!(
-                            "Enhanced MR '{}' inconsistently specifies EffectiveEchoTime across frames ({effective_te:?} ms)",
-                            path.display()
-                        ),
-                    });
+                    None => expected_effective_te = Some(effective_te),
+                    _ => {}
                 }
-                None => expected_effective_te = Some(effective_te),
-                _ => {}
             }
             let echo_num = mr_echo
                 .and_then(|me| read_trimmed_str(me, tags::ECHO_NUMBERS))
                 .or_else(|| frame_content.and_then(|fc| read_trimmed_str(fc, tags::ECHO_NUMBERS)));
-            match &expected_echo_number {
-                Some(prev) if prev != &echo_num => {
-                    return Err(DicomError::InvalidGeometry {
-                        reason: format!(
-                            "Enhanced MR '{}' contains multiple EchoNumbers ({prev:?} vs {echo_num:?}); multi-echo Enhanced MR is not supported",
-                            path.display()
-                        ),
-                    });
+            if !deduplicate_4d_frames {
+                match &expected_echo_number {
+                    Some(prev) if prev != &echo_num => {
+                        return Err(DicomError::InvalidGeometry {
+                            reason: format!(
+                                "Enhanced MR '{}' contains multiple EchoNumbers ({prev:?} vs {echo_num:?}); multi-echo Enhanced MR is not supported",
+                                path.display()
+                            ),
+                        });
+                    }
+                    None => expected_echo_number = Some(echo_num),
+                    _ => {}
                 }
-                None => expected_echo_number = Some(echo_num),
-                _ => {}
             }
             let frame_type = fg(tags::MR_IMAGE_FRAME_TYPE_SEQUENCE)
                 .and_then(|ft| read_trimmed_str(ft, tags::FRAME_TYPE));
@@ -5217,18 +5307,56 @@ fn load_and_validate_stack_with_options(
         slice.projection = dot(slice.position_lps, stack_normal);
     }
 
-    loaded.sort_by(|a, b| a.projection.total_cmp(&b.projection));
+    loaded.sort_by(|a, b| {
+        a.projection
+            .total_cmp(&b.projection)
+            .then_with(|| a.input_index.cmp(&b.input_index))
+    });
+
+    let (unique_slices, frames_per_slice) = if deduplicate_4d_frames {
+        let mut clusters: Vec<Vec<ValidatedSourceSlice>> = Vec::new();
+        for slice in loaded {
+            if let Some(last_cluster) = clusters.last_mut() {
+                if (slice.projection - last_cluster[0].projection).abs()
+                    <= SLICE_SPACING_TOLERANCE_MM
+                {
+                    last_cluster.push(slice);
+                    continue;
+                }
+            }
+            clusters.push(vec![slice]);
+        }
+        let expected_nt = clusters.first().map_or(0, Vec::len);
+        for (plane_idx, cluster) in clusters.iter().enumerate() {
+            if cluster.len() != expected_nt {
+                return Err(DicomError::InvalidGeometry {
+                    reason: format!(
+                        "incomplete 4D multi-frame reference stack: spatial plane {plane_idx} has {} frame(s), expected {expected_nt}",
+                        cluster.len()
+                    ),
+                });
+            }
+        }
+        let mut deduped = Vec::with_capacity(clusters.len());
+        for mut cluster in clusters {
+            cluster.sort_by_key(|s| (s.input_index, s.referenced_frame_number.unwrap_or(0)));
+            deduped.push(cluster.remove(0));
+        }
+        (deduped, expected_nt)
+    } else {
+        (loaded, 1)
+    };
 
     // Verify distinct, evenly spaced slices along the shared stack normal.
-    if loaded.len() >= 2 {
-        let first_step = loaded[1].projection - loaded[0].projection;
+    if unique_slices.len() >= 2 {
+        let first_step = unique_slices[1].projection - unique_slices[0].projection;
         if !first_step.is_finite() || first_step <= SLICE_SPACING_TOLERANCE_MM {
             return Err(DicomError::InvalidGeometry {
                 reason: "reference stack contains duplicate or zero-spaced slice positions"
                     .to_string(),
             });
         }
-        for pair in loaded.windows(2) {
+        for pair in unique_slices.windows(2) {
             let step = pair[1].projection - pair[0].projection;
             if (step - first_step).abs() > SLICE_SPACING_TOLERANCE_MM {
                 return Err(DicomError::InvalidGeometry {
@@ -5240,7 +5368,7 @@ fn load_and_validate_stack_with_options(
         }
     }
 
-    Ok(loaded)
+    Ok((unique_slices, frames_per_slice))
 }
 
 struct CachedEnhancedFile {
@@ -13373,5 +13501,126 @@ mod tests {
             symlink(dir.path(), &link_dir).unwrap();
             assert!(stamp_protocol_name_on_files(&[link_dir.join("S01_IM_0001.dcm")]).is_err());
         }
+    }
+
+    #[test]
+    fn write_derived_3d_from_4d_multiframe_deduplicates_strips_per_frame_tags_and_supports_single_slice(
+    ) {
+        let dir = tempfile::tempdir().unwrap();
+        let study_uid = "2.25.9100";
+
+        // Build a 4D multi-TI stack with nz = 1 (single-slice 2D+t like cartilage-t1rho/cest/pc-flow), nt = 4.
+        let mut single_slice_paths = Vec::new();
+        for t in 0..4usize {
+            let p = write_philips_source_slice(
+                dir.path(),
+                &format!("single_t{t}.dcm"),
+                &format!("2.25.88100.{t}"),
+                10.0,
+                1.0,
+            );
+            let mut obj = open_dicom_file(&p).unwrap().into_inner();
+            put_str(
+                &mut obj,
+                tags::INVERSION_TIME,
+                VR::DS,
+                format!("{}", 100 * (t + 1)),
+            );
+            put_str(&mut obj, tags::TRIGGER_TIME, VR::DS, format!("{}", 50 * t));
+            put_str(
+                &mut obj,
+                tags::TEMPORAL_POSITION_IDENTIFIER,
+                VR::IS,
+                (t + 1).to_string(),
+            );
+            put_str(&mut obj, tags::NUMBER_OF_TEMPORAL_POSITIONS, VR::IS, "4");
+            put_str(
+                &mut obj,
+                tags::ACQUISITION_NUMBER,
+                VR::IS,
+                (t + 1).to_string(),
+            );
+            obj.with_meta(
+                FileMetaTableBuilder::new()
+                    .transfer_syntax(uids::EXPLICIT_VR_LITTLE_ENDIAN)
+                    .media_storage_sop_class_uid(CLASSIC_MR_IMAGE_STORAGE)
+                    .media_storage_sop_instance_uid(format!("2.25.88100.{t}")),
+            )
+            .unwrap()
+            .write_to_file(&p)
+            .unwrap();
+            single_slice_paths.push(p);
+        }
+
+        // Strict 3D validator must reject duplicate slice positions; 4D multiframe validator accepts (1, 4).
+        assert!(validate_reference_stack(&single_slice_paths, true).is_err());
+        assert_eq!(
+            validate_reference_4d_multiframe_stack(&single_slice_paths, true).unwrap(),
+            (1, 4)
+        );
+
+        // LPS-to-RAS affine for 2x2x1 volume at LPS (0, 0, 10) with 1mm spacing.
+        let affine_ras = [
+            [-1.0, 0.0, 0.0, 0.0],
+            [0.0, -1.0, 0.0, 0.0],
+            [0.0, 0.0, 1.0, 10.0],
+            [0.0, 0.0, 0.0, 1.0],
+        ];
+        let mut arr = ndarray::Array3::<f32>::zeros((2, 2, 1));
+        for x in 0..2 {
+            for y in 0..2 {
+                arr[[x, y, 0]] = 800.0 + (x * 10 + y) as f32;
+            }
+        }
+        let vol = NiftiVolume::from_array(arr, affine_ras).unwrap();
+        let mode = DerivedOutputMode::QuantitativeMap {
+            series_description: "T1 Map (ms)".to_string(),
+            image_type: "DERIVED\\PRIMARY\\T1 MAP".to_string(),
+            derivation_description: "MOLLI T1 map".to_string(),
+            rescale_type: "MS".to_string(),
+            lut_label: "T1_MS".to_string(),
+            lut_explanation: "T1 Map (ms)".to_string(),
+            ucum_code: "ms".to_string(),
+            ucum_meaning: "millisecond".to_string(),
+            fixed_rescale: None,
+            window: None,
+        };
+        let out_dir = dir.path().join("derived-single");
+        let rep = write_derived_3d_from_4d_multiframe_classic_series_with_report(
+            &vol,
+            &single_slice_paths,
+            &out_dir,
+            1,
+            &mode,
+            true,
+        )
+        .unwrap();
+        assert_eq!(rep.files.len(), 1);
+        validate_derived_classic_mr_files_for_mode(&rep.files, study_uid, &mode).unwrap();
+        let dcm = open_dicom_file(&rep.files[0]).unwrap();
+        assert!(dcm.element(tags::INVERSION_TIME).is_err());
+        assert!(dcm.element(tags::TRIGGER_TIME).is_err());
+        assert!(dcm.element(tags::TEMPORAL_POSITION_IDENTIFIER).is_err());
+        assert!(dcm.element(tags::NUMBER_OF_TEMPORAL_POSITIONS).is_err());
+        assert!(dcm.element(tags::ACQUISITION_NUMBER).is_err());
+
+        // Incomplete multi-frame stack (plane 0 has 3 frames, plane 1 has 2 frames) must fail closed.
+        let bad_dir = dir.path().join("incomplete");
+        fs::create_dir_all(&bad_dir).unwrap();
+        let mut bad_paths = Vec::new();
+        for (idx, z) in [0.0, 0.0, 0.0, 2.0, 2.0].iter().enumerate() {
+            bad_paths.push(write_philips_source_slice(
+                &bad_dir,
+                &format!("incomplete_{idx}.dcm"),
+                &format!("2.25.88200.{idx}"),
+                *z,
+                1.0,
+            ));
+        }
+        let err = validate_reference_4d_multiframe_stack(&bad_paths, true).unwrap_err();
+        assert!(
+            err.to_string().contains("incomplete 4D multi-frame"),
+            "expected incomplete 4D multi-frame error, got: {err}"
+        );
     }
 }
