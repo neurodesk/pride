@@ -175,6 +175,10 @@ pub struct WebappPipelineSpec {
     /// Boolean option CLI flag branches appended when a boolean option resolves to `"true"` or `"false"`.
     #[serde(default)]
     pub option_bool_args: BTreeMap<String, BoolOptionArgs>,
+    /// Value-bearing option CLI argument templates appended only when the resolved option value is
+    /// non-empty (e.g. `echoTimesMs = ["--echo-times", "{opt:echoTimesMs}"]`).
+    #[serde(default)]
+    pub option_value_args: BTreeMap<String, Vec<String>>,
     /// Deterministic primary output target and filename selector (mapped to `[[outputs]][0]` / `S01`).
     pub output: WebappOutputSpec,
     /// Optional additional outputs produced in `{output_dir}` by the same CLI invocation
@@ -225,6 +229,11 @@ pub struct WebappPipelineSpec {
     /// and multi-volume derived Classic MR output (e.g., Patch2Self `dwidenoise`).
     #[serde(default)]
     pub allow_4d_dwi: bool,
+    /// Opt-in flag enabling general 4D multi-frame / multi-echo / multi-TI / dynamic / cine / CEST
+    /// non-DWI MR input stacks whose CLI emits 3D derived maps written onto the deduplicated unique
+    /// spatial slice stack (also accepts ordinary 3D stacks with `nt == 1`).
+    #[serde(default)]
+    pub allow_4d_multiframe: bool,
 }
 
 /// Declarative offline Windows bundle packaging and verification policy (`[packaging]`).
@@ -634,11 +643,17 @@ impl AppManifest {
             if !option_names.insert(option.name.as_str()) {
                 return Err(fail(&format!("duplicate option name '{}'", option.name)));
             }
-            if option.default.is_empty()
-                || option
-                    .default
-                    .chars()
-                    .any(|c| c.is_whitespace() || c == '=' || c == '"' || c == '\'')
+            if option.default.is_empty() {
+                if !option.allowed_values.is_empty() || option.expose_in_xml {
+                    return Err(fail(&format!(
+                        "option '{}' default '{}' must be a non-empty unquoted token without whitespace or '='",
+                        option.name, option.default
+                    )));
+                }
+            } else if option
+                .default
+                .chars()
+                .any(|c| c.is_whitespace() || c.is_control() || c == '=' || c == '"' || c == '\'')
             {
                 return Err(fail(&format!(
                     "option '{}' default '{}' must be a non-empty unquoted token without whitespace or '='",
@@ -647,9 +662,9 @@ impl AppManifest {
             }
             for val in &option.allowed_values {
                 if val.is_empty()
-                    || val
-                        .chars()
-                        .any(|c| c.is_whitespace() || c == '=' || c == '"' || c == '\'')
+                    || val.chars().any(|c| {
+                        c.is_whitespace() || c.is_control() || c == '=' || c == '"' || c == '\''
+                    })
                 {
                     return Err(fail(&format!(
                         "option '{}' allowed value '{}' contains disallowed whitespace/quotes",
@@ -994,6 +1009,12 @@ impl AppManifest {
             }
         }
         if webapp.allow_4d_dwi {
+            if webapp.allow_4d_multiframe {
+                return Err(fail(
+                    "webapp.allow_4d_dwi and webapp.allow_4d_multiframe are mutually exclusive"
+                        .to_string(),
+                ));
+            }
             if self.inputs.min_series != 1 || self.inputs.max_series != 1 {
                 return Err(fail(
                     "webapp.allow_4d_dwi = true requires inputs.min_series == 1 and inputs.max_series == 1"
@@ -1180,7 +1201,7 @@ impl AppManifest {
                 )));
             }
             for val in &opt.allowed_values {
-                if val.starts_with('-') {
+                if is_flag_like_option_value(val) {
                     return Err(fail(format!(
                         "option '{opt_name}' interpolated in {context} must not allow flag-like value '{val}'"
                     )));
@@ -1318,6 +1339,62 @@ impl AppManifest {
             ));
         }
 
+        for (opt_name, opt_args) in &webapp.option_value_args {
+            if !self.options.iter().any(|o| o.name == *opt_name) {
+                return Err(fail(format!(
+                    "webapp.option_value_args key '{opt_name}' does not match any declared [[options]] entry"
+                )));
+            }
+            if opt_args.is_empty() {
+                return Err(fail(format!(
+                    "webapp.option_value_args['{opt_name}'] must not be empty"
+                )));
+            }
+            let expected_placeholder = format!("{{opt:{opt_name}}}");
+            let mut saw_own_placeholder = false;
+            let ctx_name = format!("webapp.option_value_args['{opt_name}']");
+            for arg in opt_args {
+                if arg.is_empty() {
+                    return Err(fail(format!("{ctx_name} must not contain empty strings")));
+                }
+                if arg == &expected_placeholder {
+                    saw_own_placeholder = true;
+                }
+                if let Some(ref_name) = arg
+                    .strip_prefix("{opt:")
+                    .and_then(|rest| rest.strip_suffix('}'))
+                {
+                    let Some(ref_opt) = self.options.iter().find(|o| o.name == ref_name) else {
+                        return Err(fail(format!(
+                            "{ctx_name} references undeclared option '{ref_name}'"
+                        )));
+                    };
+                    for val in &ref_opt.allowed_values {
+                        if is_flag_like_option_value(val) {
+                            return Err(fail(format!(
+                                "option '{ref_name}' interpolated in {ctx_name} must not allow flag-like value '{val}'"
+                            )));
+                        }
+                    }
+                    if !ref_opt.default.is_empty() && is_flag_like_option_value(&ref_opt.default) {
+                        return Err(fail(format!(
+                            "option '{ref_name}' interpolated in {ctx_name} must not have flag-like default '{}'",
+                            ref_opt.default
+                        )));
+                    }
+                } else if arg.contains('{') || arg.contains('}') {
+                    return Err(fail(format!(
+                        "unsupported placeholder '{arg}' in {ctx_name} (only {{opt:<name>}} is permitted)"
+                    )));
+                }
+            }
+            if !saw_own_placeholder {
+                return Err(fail(format!(
+                    "{ctx_name} must include the '{expected_placeholder}' placeholder"
+                )));
+            }
+        }
+
         if let Some(ref override_opt) = webapp.role_override_option {
             if self.inputs.roles.is_empty() {
                 return Err(fail(format!(
@@ -1347,6 +1424,11 @@ impl AppManifest {
             if webapp.args.iter().any(|arg| arg == &forbidden_arg)
                 || webapp
                     .optional_role_args
+                    .values()
+                    .any(|args| args.iter().any(|arg| arg == &forbidden_arg))
+                || webapp.option_value_args.contains_key(override_opt)
+                || webapp
+                    .option_value_args
                     .values()
                     .any(|args| args.iter().any(|arg| arg == &forbidden_arg))
             {
@@ -1531,6 +1613,11 @@ impl AppManifest {
                     key: key.clone(),
                 });
             };
+            if value.chars().any(char::is_control) || is_flag_like_option_value(value) {
+                return Err(PrideError::InvalidCommandOption {
+                    raw: format!("{key}={value}"),
+                });
+            }
             if !spec.allowed_values.is_empty()
                 && !spec.allowed_values.iter().any(|allowed| allowed == value)
             {
@@ -1548,7 +1635,7 @@ impl AppManifest {
         let command_args = self
             .options
             .iter()
-            .filter(|opt| opt.expose_in_xml)
+            .filter(|opt| opt.expose_in_xml && !opt.default.is_empty())
             .map(|opt| format!("{}={}", opt.name, opt.default))
             .collect::<Vec<_>>()
             .join(" ");
@@ -1591,6 +1678,16 @@ impl AppManifest {
         }
         Ok(())
     }
+}
+
+/// Return `true` when `val` looks like a CLI flag (starts with `'-'` and is NOT a negative
+/// numeric literal such as `"-1"`, `"-0.5"`, or `"-4.0,-3.5"`).
+pub fn is_flag_like_option_value(val: &str) -> bool {
+    val.starts_with('-')
+        && !val
+            .as_bytes()
+            .get(1)
+            .is_some_and(|b| b.is_ascii_digit() || *b == b'.')
 }
 
 /// Compute lowercase hex SHA-256 from an already-opened [`Read`] handle.
@@ -3151,5 +3248,20 @@ source_url = "keep-this-literal-line"
                 );
             }
         }
+    }
+
+    #[test]
+    fn flag_like_option_value_allows_negative_numbers_and_rejects_cli_flags() {
+        assert!(!is_flag_like_option_value("-1"));
+        assert!(!is_flag_like_option_value("-0.5"));
+        assert!(!is_flag_like_option_value("-.5"));
+        assert!(!is_flag_like_option_value("-4.0,-3.5,3.5,4.0"));
+        assert!(!is_flag_like_option_value("+1"));
+        assert!(!is_flag_like_option_value("auto"));
+        assert!(!is_flag_like_option_value(""));
+        assert!(is_flag_like_option_value("-"));
+        assert!(is_flag_like_option_value("-v"));
+        assert!(is_flag_like_option_value("--flag"));
+        assert!(is_flag_like_option_value("--output=/tmp/x"));
     }
 }

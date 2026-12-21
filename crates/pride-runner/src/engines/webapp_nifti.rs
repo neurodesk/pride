@@ -14,8 +14,9 @@ use std::time::Duration;
 
 use anyhow::{bail, Context, Result};
 use pride_core::manifest::{
-    expand_derivation_description, is_safe_nifti_filename, strip_nifti_extension_ci, InputRoleSpec,
-    OutputEncodingKind, WebappGridCheck, WebappGridMode, WebappOutputSpec, WebappPipelineSpec,
+    expand_derivation_description, is_flag_like_option_value, is_safe_nifti_filename,
+    strip_nifti_extension_ci, InputRoleSpec, OutputEncodingKind, WebappGridCheck, WebappGridMode,
+    WebappOutputSpec, WebappPipelineSpec,
 };
 use pride_core::paths::strip_windows_verbatim;
 use pride_core::process::{
@@ -34,8 +35,10 @@ use pride_dicom::qc_report::{
 };
 use pride_dicom::writer::{
     validate_derived_classic_mr_files_for_mode, validate_reference_4d_dwi_stack,
-    validate_reference_stack, write_burned_in_classic_report_with_uid,
+    validate_reference_4d_multiframe_stack, validate_reference_stack,
+    write_burned_in_classic_report_with_uid,
     write_derived_3d_from_4d_dwi_classic_series_with_report,
+    write_derived_3d_from_4d_multiframe_classic_series_with_report,
     write_derived_4d_dwi_classic_series_with_report, write_derived_classic_series_with_report_opts,
     write_nifti_grid_classic_series_aligned_opts, DerivedOutputMode, DwiVolumeMatchSpec,
 };
@@ -254,6 +257,15 @@ pub fn run(ctx: &EngineContext<'_>) -> Result<EngineOutcome> {
                     kind_label, ctx.manifest.id
                 )
             })?;
+        } else if webapp.allow_4d_multiframe {
+            validate_reference_4d_multiframe_stack(&ref_slices, allow_enhanced_mr).with_context(
+                || {
+                    format!(
+                        "validating 4D multi-frame reference {} stack for role '{}' before invoking dcm2niix / '{}'",
+                        kind_label, role_id, ctx.manifest.id
+                    )
+                },
+            )?;
         } else {
             validate_reference_stack(&ref_slices, allow_enhanced_mr).with_context(|| {
                 format!(
@@ -312,6 +324,7 @@ pub fn run(ctx: &EngineContext<'_>) -> Result<EngineOutcome> {
     let mut role_niftis_cli: BTreeMap<String, PathBuf> = BTreeMap::new();
     let mut primary_input_nifti: Option<PathBuf> = None;
     let mut primary_input_3d: Option<NiftiVolume> = None;
+    let mut primary_input_is_4d_multiframe = false;
     let mut primary_input_4d: Option<NiftiVolume4d> = None;
     let mut input_bval_cli: Option<PathBuf> = None;
     let mut input_bvals: Option<Vec<f64>> = None;
@@ -419,6 +432,34 @@ pub fn run(ctx: &EngineContext<'_>) -> Result<EngineOutcome> {
             input_bvals = Some(parsed_bvals);
             input_bvecs = parsed_bvecs;
             primary_input_4d = Some(vol_4d);
+        } else if webapp.allow_4d_multiframe {
+            let vol_any = NiftiVolumeAny::read_confined_single_file(&role_nifti_dir, &role_nifti)
+                .with_context(|| {
+                format!(
+                    "validating dcm2niix NIfTI output {} for role '{}' before invoking '{}'",
+                    role_nifti.display(),
+                    role_id,
+                    ctx.manifest.id
+                )
+            })?;
+            if role_id == &primary_role_id {
+                match vol_any {
+                    NiftiVolumeAny::Vol3d(vol_3d) => {
+                        primary_input_3d = Some(vol_3d);
+                    }
+                    NiftiVolumeAny::Vol4d(vol_4d) => {
+                        let first_3d = vol_4d.volume(0).with_context(|| {
+                            format!(
+                                "extracting 3D reference grid from 4D NIfTI {} for '{}'",
+                                role_nifti.display(),
+                                ctx.manifest.id
+                            )
+                        })?;
+                        primary_input_3d = Some(first_3d);
+                        primary_input_is_4d_multiframe = true;
+                    }
+                }
+            }
         } else {
             let vol_3d = NiftiVolume::read_confined_single_file(&role_nifti_dir, &role_nifti)
                 .with_context(|| {
@@ -812,6 +853,16 @@ pub fn run(ctx: &EngineContext<'_>) -> Result<EngineOutcome> {
                 &ctx.manifest.id,
             )?;
             let rep = match webapp.grid_mode {
+                WebappGridMode::SourceSlices if primary_input_is_4d_multiframe => {
+                    write_derived_3d_from_4d_multiframe_classic_series_with_report(
+                        &output_volume,
+                        &reference_slices,
+                        &ctx.workspace.derived_dir,
+                        series_idx,
+                        &mode,
+                        allow_enhanced_mr,
+                    )
+                }
                 WebappGridMode::SourceSlices => write_derived_classic_series_with_report_opts(
                     &output_volume,
                     &reference_slices,
@@ -1146,8 +1197,8 @@ fn expand_webapp_args(
         let value = resolved_options.get(opt_name).ok_or_else(|| {
             anyhow::anyhow!("resolved options missing required webapp option '{opt_name}'")
         })?;
-        if value.starts_with('-') {
-            bail!("refusing flag-like runtime option '{opt_name}={value}'");
+        if value.chars().any(char::is_control) || is_flag_like_option_value(value) {
+            bail!("refusing flag-like or control-character runtime option '{opt_name}={value}'");
         }
         Ok(OsString::from(value))
     };
@@ -1218,6 +1269,26 @@ fn expand_webapp_args(
                 } else {
                     out.push(OsString::from(token));
                 }
+            }
+        }
+    }
+
+    // Append non-empty value-bearing option CLI flags deterministically in BTreeMap key order.
+    for (opt_name, templates) in &webapp.option_value_args {
+        let Some(val) = resolved_options.get(opt_name) else {
+            continue;
+        };
+        if val.is_empty() {
+            continue;
+        }
+        for token in templates {
+            if let Some(ref_opt) = token
+                .strip_prefix("{opt:")
+                .and_then(|s| s.strip_suffix('}'))
+            {
+                out.push(expand_opt(ref_opt)?);
+            } else {
+                out.push(OsString::from(token));
             }
         }
     }
@@ -1354,10 +1425,15 @@ fn ucum_display_metadata(ucum: &str) -> (String, String, String) {
             "10*-3.mm2/s".to_string(),
             "10^-3 square millimeter per second".to_string(),
         ),
-        "10*-6" => (
+        "10*-6" | "[ppm]" => (
             "PPM".to_string(),
-            "10*-6".to_string(),
+            ucum.to_string(),
             "parts per million".to_string(),
+        ),
+        "cm/s" => (
+            "CM/S".to_string(),
+            "cm/s".to_string(),
+            "centimeter per second".to_string(),
         ),
         "mg/g" => (
             "MG/G".to_string(),
@@ -4829,5 +4905,103 @@ required_notices = ["dti/LICENSE", "dcm2niix.LICENSE"]
         fs::write(&rep_missing, r#"{"schemaVersion": 1}"#).unwrap();
         let miss_err = load_webapp_report_artifacts(&rep_missing, &out_dir).unwrap_err();
         assert!(format!("{miss_err:#}").contains("missing 'artifacts' (or 'outputs') array"));
+    }
+
+    #[test]
+    fn expand_webapp_args_omits_empty_option_value_args_and_allows_negative_numeric_values() {
+        let mut option_value_args = BTreeMap::new();
+        option_value_args.insert(
+            "echoTimesMs".to_string(),
+            vec!["--echo-times".to_string(), "{opt:echoTimesMs}".to_string()],
+        );
+        option_value_args.insert(
+            "offsetsPpm".to_string(),
+            vec!["--offsets-ppm".to_string(), "{opt:offsetsPpm}".to_string()],
+        );
+        option_value_args.insert(
+            "phaseSign".to_string(),
+            vec!["--phase-sign".to_string(), "{opt:phaseSign}".to_string()],
+        );
+        let webapp = WebappPipelineSpec {
+            cli_asset_id: "cli".to_string(),
+            dcm2niix_asset_id: "dcm2niix".to_string(),
+            args: vec![
+                "{input}".to_string(),
+                "{output_dir}".to_string(),
+                "--report".to_string(),
+                "{report}".to_string(),
+            ],
+            optional_role_args: BTreeMap::new(),
+            option_bool_args: BTreeMap::new(),
+            option_value_args,
+            output: WebappOutputSpec::ReportRole {
+                role: "map".to_string(),
+                output_filename: None,
+            },
+            extra_outputs: Vec::new(),
+            grid_mode: WebappGridMode::SourceSlices,
+            image_type: "DERIVED\\PRIMARY\\OTHER".to_string(),
+            derivation_description: "Test".to_string(),
+            min_in_bounds_percent: 50,
+            require_nonzero_voxels: true,
+            grid_check: WebappGridCheck::ExactInput,
+            timeout_secs: None,
+            max_memory_mib: None,
+            archive_layout: pride_core::manifest::WebappArchiveLayout::SingleTopDir,
+            role_override_option: None,
+            emit_qc_report: false,
+            allow_4d_dwi: false,
+            allow_4d_multiframe: true,
+        };
+        let mut resolved = BTreeMap::new();
+        resolved.insert("echoTimesMs".to_string(), String::new());
+        resolved.insert("offsetsPpm".to_string(), "-4.0,-3.5,3.5,4.0".to_string());
+        resolved.insert("phaseSign".to_string(), "-1".to_string());
+
+        let expanded = expand_webapp_args(
+            &webapp,
+            &[],
+            Path::new("/in.nii.gz"),
+            &BTreeMap::new(),
+            None,
+            Path::new("/out"),
+            None,
+            Some(Path::new("/rep.json")),
+            &resolved,
+        )
+        .unwrap();
+        let strs: Vec<String> = expanded
+            .into_iter()
+            .map(|s| s.to_string_lossy().into_owned())
+            .collect();
+        assert!(!strs.iter().any(|s| s == "--echo-times"));
+        assert_eq!(
+            strs,
+            vec![
+                "/in.nii.gz",
+                "/out",
+                "--report",
+                "/rep.json",
+                "--offsets-ppm",
+                "-4.0,-3.5,3.5,4.0",
+                "--phase-sign",
+                "-1",
+            ]
+        );
+
+        // Non-numeric flag-like values must still be refused.
+        resolved.insert("offsetsPpm".to_string(), "--evil".to_string());
+        assert!(expand_webapp_args(
+            &webapp,
+            &[],
+            Path::new("/in.nii.gz"),
+            &BTreeMap::new(),
+            None,
+            Path::new("/out"),
+            None,
+            Some(Path::new("/rep.json")),
+            &resolved,
+        )
+        .is_err());
     }
 }
