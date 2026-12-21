@@ -1877,9 +1877,9 @@ fn validate_derivation_description_template(
                 "webapp.derivation_description references undeclared option '{opt_name}'"
             )));
         };
-        if opt.allowed_values.is_empty() {
+        if !opt.default.is_ascii() || opt.default.chars().any(char::is_control) {
             return Err(fail(format!(
-                "option '{opt_name}' interpolated in webapp.derivation_description must define non-empty allowed_values"
+                "option '{opt_name}' interpolated in webapp.derivation_description must have printable ASCII default"
             )));
         }
         for val in &opt.allowed_values {
@@ -1939,6 +1939,11 @@ pub fn expand_derivation_description(
                 "resolved options missing '{opt_name}' required by webapp.derivation_description"
             )));
         };
+        if !value.is_ascii() || value.chars().any(char::is_control) {
+            return Err(fail(format!(
+                "option '{opt_name}' interpolated in webapp.derivation_description must be printable ASCII"
+            )));
+        }
         out.push_str(value);
         rest = &after_open[close_idx + 1..];
     }
@@ -3263,5 +3268,40 @@ source_url = "keep-this-literal-line"
         assert!(is_flag_like_option_value("-v"));
         assert!(is_flag_like_option_value("--flag"));
         assert!(is_flag_like_option_value("--output=/tmp/x"));
+    }
+
+    #[test]
+    fn derivation_description_allows_freeform_ascii_options_and_rejects_control_chars() {
+        let options = vec![OptionSpec {
+            name: "targetOffsetPpm".to_string(),
+            default: "3.5".to_string(),
+            allowed_values: Vec::new(),
+            expose_in_xml: true,
+            description: "Target offset in ppm".to_string(),
+        }];
+        validate_derivation_description_template(
+            "CEST MTRasym at {opt:targetOffsetPpm} ppm",
+            &options,
+            Path::new("scanner.json"),
+        )
+        .unwrap();
+
+        let mut resolved = BTreeMap::new();
+        resolved.insert("targetOffsetPpm".to_string(), "3.5".to_string());
+        let expanded = expand_derivation_description(
+            "CEST MTRasym at {opt:targetOffsetPpm} ppm",
+            &resolved,
+            Path::new("scanner.json"),
+        )
+        .unwrap();
+        assert_eq!(expanded, "CEST MTRasym at 3.5 ppm");
+
+        resolved.insert("targetOffsetPpm".to_string(), "3.5\nINJECT".to_string());
+        assert!(expand_derivation_description(
+            "CEST MTRasym at {opt:targetOffsetPpm} ppm",
+            &resolved,
+            Path::new("scanner.json"),
+        )
+        .is_err());
     }
 }
