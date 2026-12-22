@@ -871,15 +871,36 @@ pub fn run(ctx: &EngineContext<'_>) -> Result<EngineOutcome> {
                     &mode,
                     allow_enhanced_mr,
                 ),
-                WebappGridMode::NiftiGrid => write_nifti_grid_classic_series_aligned_opts(
-                    &output_volume,
-                    &reference_slices,
-                    &ctx.workspace.derived_dir,
-                    series_idx,
-                    &mode,
-                    true,
-                    allow_enhanced_mr,
-                ),
+                WebappGridMode::NiftiGrid => {
+                    let preserve_source_for_if_overlapping = match webapp.grid_check {
+                        WebappGridCheck::None => matches_resample_1mm_grid(
+                            [
+                                input_volume.shape().0,
+                                input_volume.shape().1,
+                                input_volume.shape().2,
+                            ],
+                            [
+                                output_volume.shape().0,
+                                output_volume.shape().1,
+                                output_volume.shape().2,
+                            ],
+                            input_volume.affine_ras_mm(),
+                            output_volume.affine_ras_mm(),
+                            1e-2,
+                        )
+                        .is_ok(),
+                        _ => true,
+                    };
+                    write_nifti_grid_classic_series_aligned_opts(
+                        &output_volume,
+                        &reference_slices,
+                        &ctx.workspace.derived_dir,
+                        series_idx,
+                        &mode,
+                        preserve_source_for_if_overlapping,
+                        allow_enhanced_mr,
+                    )
+                }
             }
             .with_context(|| {
                 format!(
@@ -893,7 +914,9 @@ pub fn run(ctx: &EngineContext<'_>) -> Result<EngineOutcome> {
         };
 
         let coverage = report.in_bounds_fraction();
-        if coverage < min_coverage {
+        let skip_source_coverage = webapp.grid_mode == WebappGridMode::NiftiGrid
+            && webapp.grid_check == WebappGridCheck::None;
+        if !skip_source_coverage && coverage < min_coverage {
             bail!(
                 "'{}' output '{}' ({}) covered only {:.1}% ({}/{}) of source pixels in physical \
                  LPS space (minimum {}%); refusing to publish misaligned series",
@@ -1796,6 +1819,23 @@ fn verify_output_grid_against_input(
                 "app '{app_id}' edge-aligned grid check failed: {detail}; refusing shifted or reflected output"
             )
         }),
+        WebappGridCheck::None => {
+            if out_dims.contains(&0) {
+                anyhow::bail!("app '{app_id}' output NIfTI has zero dimension {out_dims:?}");
+            }
+            if !out_aff.iter().flatten().all(|v| v.is_finite()) {
+                anyhow::bail!("app '{app_id}' output NIfTI affine contains non-finite values");
+            }
+            for a in 0..3 {
+                let spacing = norm([out_aff[0][a], out_aff[1][a], out_aff[2][a]]);
+                if !spacing.is_finite() || spacing <= 1e-4 {
+                    anyhow::bail!(
+                        "app '{app_id}' output NIfTI affine has degenerate voxel spacing on axis {a} ({spacing})"
+                    );
+                }
+            }
+            Ok(())
+        }
     }
 }
 
@@ -5003,5 +5043,61 @@ required_notices = ["dti/LICENSE", "dcm2niix.LICENSE"]
             &resolved,
         )
         .is_err());
+    }
+
+    #[test]
+    fn grid_check_none_accepts_template_space_nifti_and_rejects_degenerate_affine() {
+        let input = NiftiVolume::from_array(
+            ndarray::Array3::zeros((16, 20, 12)),
+            [
+                [1.0, 0.0, 0.0, -8.0],
+                [0.0, 1.0, 0.0, -10.0],
+                [0.0, 0.0, 2.0, -12.0],
+                [0.0, 0.0, 0.0, 1.0],
+            ],
+        )
+        .unwrap();
+        let template_out = NiftiVolume::from_array(
+            ndarray::Array3::zeros((19, 23, 19)),
+            [
+                [1.0, 0.0, 0.0, -96.0],
+                [0.0, 1.0, 0.0, -132.0],
+                [0.0, 0.0, 1.0, -78.0],
+                [0.0, 0.0, 0.0, 1.0],
+            ],
+        )
+        .unwrap();
+        let mut webapp = WebappPipelineSpec {
+            cli_asset_id: "cli".to_string(),
+            dcm2niix_asset_id: "dcm2niix".to_string(),
+            args: vec!["{input}".to_string(), "{output_dir}".to_string()],
+            optional_role_args: BTreeMap::new(),
+            option_bool_args: BTreeMap::new(),
+            option_value_args: BTreeMap::new(),
+            output: WebappOutputSpec::ReportRole {
+                role: "normalized-primary".to_string(),
+                output_filename: None,
+            },
+            extra_outputs: Vec::new(),
+            grid_mode: WebappGridMode::NiftiGrid,
+            image_type: "DERIVED\\PRIMARY\\OTHER".to_string(),
+            derivation_description: "Test".to_string(),
+            min_in_bounds_percent: 50,
+            require_nonzero_voxels: true,
+            grid_check: WebappGridCheck::None,
+            timeout_secs: None,
+            max_memory_mib: None,
+            archive_layout: pride_core::manifest::WebappArchiveLayout::SingleTopDir,
+            role_override_option: None,
+            emit_qc_report: false,
+            allow_4d_dwi: false,
+            allow_4d_multiframe: false,
+        };
+        assert!(verify_output_grid_against_input(&input, &template_out, &webapp, "syncro").is_ok());
+
+        webapp.grid_check = WebappGridCheck::Resample1mm;
+        assert!(
+            verify_output_grid_against_input(&input, &template_out, &webapp, "syncro").is_err()
+        );
     }
 }

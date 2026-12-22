@@ -1045,7 +1045,7 @@ impl ScannerDescriptor {
         };
         let grid_check = if grid_mode == WebappGridMode::NiftiGrid && first_out.grid_check == "none"
         {
-            WebappGridCheck::Resample1mm
+            WebappGridCheck::None
         } else {
             WebappGridCheck::ExactInput
         };
