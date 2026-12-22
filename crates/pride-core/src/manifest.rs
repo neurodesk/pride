@@ -64,6 +64,9 @@ pub enum WebappGridCheck {
     Resample1mmOrInput,
     /// Output must match either the exact input grid or an edge-aligned downsampled grid (e.g. FLAMeS).
     EdgeAligned,
+    /// Output lives in an independent NIfTI coordinate grid (e.g. MNI152 template space such as SYNcro).
+    /// Validates non-zero dimensions and finite positive voxel spacing without requiring native FOV overlap.
+    None,
 }
 
 /// Packaging layout of an upstream `neurodesk/webapps` release ZIP archive.
@@ -1130,13 +1133,20 @@ impl AppManifest {
         if webapp.grid_mode == WebappGridMode::NiftiGrid
             && !matches!(
                 webapp.grid_check,
-                WebappGridCheck::ExactInput | WebappGridCheck::Resample1mm
+                WebappGridCheck::ExactInput | WebappGridCheck::Resample1mm | WebappGridCheck::None
             )
         {
             return Err(fail(format!(
-                "webapp.grid_mode = \"nifti-grid\" requires grid_check = \"exact-input\" or \"resample-1mm\", got {:?}",
+                "webapp.grid_mode = \"nifti-grid\" requires grid_check = \"exact-input\", \"resample-1mm\", or \"none\", got {:?}",
                 webapp.grid_check
             )));
+        }
+        if webapp.grid_mode == WebappGridMode::SourceSlices
+            && webapp.grid_check == WebappGridCheck::None
+        {
+            return Err(fail(
+                "webapp.grid_check = \"none\" requires grid_mode = \"nifti-grid\"".to_string(),
+            ));
         }
 
         let expects_file = self.validate_webapp_output_spec(webapp, &webapp.output, true, path)?;
@@ -2464,6 +2474,17 @@ required_notices = ["dcm2niix.LICENSE", "demo/LICENSE"]
         bad_grid.webapp.as_mut().unwrap().grid_mode = WebappGridMode::NiftiGrid;
         bad_grid.webapp.as_mut().unwrap().grid_check = WebappGridCheck::EdgeAligned;
         assert!(bad_grid.validate(Path::new("app.toml")).is_err());
+
+        // Accept template-space `grid_check = "none"` with `nifti-grid`, reject with `source-slices`.
+        let mut template_grid = parsed.clone();
+        template_grid.webapp.as_mut().unwrap().grid_mode = WebappGridMode::NiftiGrid;
+        template_grid.webapp.as_mut().unwrap().grid_check = WebappGridCheck::None;
+        assert!(template_grid.validate(Path::new("app.toml")).is_ok());
+
+        let mut bad_none = parsed.clone();
+        bad_none.webapp.as_mut().unwrap().grid_mode = WebappGridMode::SourceSlices;
+        bad_none.webapp.as_mut().unwrap().grid_check = WebappGridCheck::None;
+        assert!(bad_none.validate(Path::new("app.toml")).is_err());
 
         // Reject unsafe Windows filenames (ADS `:`, wildcards `?*`, reserved DOS/superscript names, traversal).
         for bad_name in [
