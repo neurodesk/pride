@@ -55,7 +55,7 @@ For air-gapped hospitals that prefer a single USB transfer file, pack the PRIDE 
 | **MSK, Spine, Body & Preclinical (6)** | `brainchomp`, `limbstack`, `musclemap`, `seedseg`, `spinalcordtoolbox`, `totalsegmentator` |
 | **Registration & Quality Control (8)** | `ants`, `brainqcnet`, `browserqc`, `edgereg`, `elastix`, `fireants`, `greedy`, `syncro` |
 
-## Built-in Applications & Rollout Status
+## Applications & Rollout Status
 
 | App | Runtime Tier | Status | Notes |
 | :--- | :--- | :--- | :--- |
