@@ -19,10 +19,12 @@ Philips PRIDE runs on restricted, offline Windows scanner hosts with older Visua
 
 ## Drop-in `neurodesk/webapps` CLI Archives (Zero App Duplication)
 
-All declarative `neurodesk/webapps` MRI applications (`bison`, `brain-extraction`, `brainchop`, `degibbs`, `dwidenoise`, `musclemap`, `n4`, `synthseg`, `synthsr`, `totalsegmentator`, `tumour-report`, `white-matter-lesions`) are **no longer duplicated or re-bundled inside `neurodesk-pride`**. Instead, install untouched `neurodesk/webapps` `windows-x64.zip` archives (carrying their upstream `scanner.json` descriptor and `manifest.json`) directly onto the PRIDE host:
+As of **`v0.4.4`**, all **61** declarative `neurodesk/webapps` MRI applications are **installed directly from untouched upstream `neurodesk/webapps` `windows-x64.zip` archives** (carrying their embedded `scanner.json` descriptor and `manifest.json`, verified against the Ed25519-signed [`scanner-catalog`](https://github.com/neurodesk/webapps/releases/tag/scanner-catalog) release) rather than duplicated inside `neurodesk-pride`. Combined with the built-in `qsmxt` and `qiba-msk` bundles, `neurodesk-pride` supports **63 offline MRI applications** plus the `probe` commissioning tool.
+
+Download `neurodesk-pride-probe-v0.4.4-windows-x64.zip` from [GitHub Releases](https://github.com/neurodesk/pride/releases/tag/v0.4.4) (which includes `pride-runner.exe`, host-owned `dcm2niix.exe`, and `perl\pride-launch.pl`), then install any verified `neurodesk/webapps` `windows-x64.zip` archive directly onto the PRIDE host:
 
 ```powershell
-pride-runner.exe install n4-0.1.20261218-windows-x64.zip `
+pride-runner.exe install n4-0.8.20261219-windows-x64.zip `
   --install-root E:\Research\PRIDE `
   --xml-dir E:\Research\PRIDE\packageconfiguration `
   --catalog scanner-catalog.json `
@@ -37,18 +39,29 @@ For air-gapped hospitals that prefer a single USB transfer file, pack the PRIDE 
 ```powershell
 .\scripts\pack-site-kit.ps1 -RunnerExe target\release\pride-runner.exe -Dcm2niixExe dcm2niix.exe `
   -Catalog scanner-catalog.json -CatalogSig scanner-catalog.json.sig -PubKey neurodesk-scanner.pub.pem `
-  -Archive n4-0.1.20261218-windows-x64.zip -OutZip dist\pride-site-kit.zip
+  -Archive n4-0.8.20261219-windows-x64.zip -OutZip dist\pride-site-kit.zip
 ```
 
-## Applications & Rollout Status
+### Verified Drop-in MRI Applications (61 Apps)
+
+| Domain | Drop-in `neurodesk/webapps` App IDs |
+| :--- | :--- |
+| **Structural & Pre-processing (10)** | `ants-denoise`, `brain-extraction`, `brain2print`, `deface`, `degibbs`, `easy-mp2rage`, `hmc`, `n4`, `niimath`, `synthsr` |
+| **Segmentation & Atlases (8)** | `bison`, `brainchop`, `hippunfold`, `laynii`, `synthseg`, `topofit`, `vesselboost`, `vesselcharter` |
+| **Neuro-oncology, Lesions & Stroke (8)** | `aria-report`, `aurora`, `calmar`, `gliomoda`, `lst-ai`, `openads`, `tumour-report`, `white-matter-lesions` |
+| **Diffusion & Tractography (6)** | `dwi2trx`, `dwicorrect`, `dwidenoise`, `ivim-dki`, `noddi`, `sdc` |
+| **Quantitative Relaxometry & Field Mapping (9)** | `b1-b0-mapping`, `cartilage-t1rho`, `cest-mri`, `dixon-fat`, `mt-mri`, `myelin-water`, `r2star-iron`, `t1-mapping`, `t2-mapping` |
+| **Perfusion, Flow & Cardiac (6)** | `asl-perfusion`, `cardiac-cine`, `carotid-flow`, `dce-mri`, `dsc-mri`, `pc-flow` |
+| **MSK, Spine, Body & Preclinical (6)** | `brainchomp`, `limbstack`, `musclemap`, `seedseg`, `spinalcordtoolbox`, `totalsegmentator` |
+| **Registration & Quality Control (8)** | `ants`, `brainqcnet`, `browserqc`, `edgereg`, `elastix`, `fireants`, `greedy`, `syncro` |
+
+## Built-in Applications & Rollout Status
 
 | App | Runtime Tier | Status | Notes |
 | :--- | :--- | :--- | :--- |
 | `apps/probe` | Tier 1 (Native Rust) | **Ready for Phase 0** | Exports selected series via PRIDE and writes a de-identified `dicom-probe.json` (Classic vs Enhanced MR, EchoTime/TriggerTime/InversionTime, Philips `2005,100E` scaling per frame, `FrameOfReferenceUID`). |
 | `apps/qsmxt` | Tier 1 (Native CLI) | **Engine implemented (Phase 1)** | Runs bundled `qsmxt.exe` + `dcm2niix.exe` (`dicom-convert` with strict `[Extra]` waiver & overwrite check → `validate` → `run` with pinned `pipeline-default.toml`), verifies BIDS magnitude/phase provenance & subject binding, converts primary `*_Chimap.nii` directly to Classic MR unsigned ppm DICOM + RWVM, validates staged DICOMs, and publishes atomically. |
 | `apps/qiba-msk` | Tier 2 (Pure-Rust `tract-onnx`) + Tier 1 Rust fit | **Pinned & parity-verified (Phase 2b)** | Deterministic one-to-one role assignment (`dess`, `mapss_t1rho`, optional `mapss_t2`), Classic MR & multi-frame Enhanced MR Philips FP 2-echo RSS & explicit `timing_source` decoding, pure-Rust zero-DLL multi-threaded `tract-onnx` segmenter (with consistent cross-series knee laterality validation), dynamic supersampled `for-identity` AND bounded 6-DOF NCC `rigid` DESS-to-MAPSS registration, variable-projection T1rho/T2 fitting, and cell-exact Classic MR `S01..S04` export + burned-in QC report. |
-
-> **Deferred upstream `neurodesk/webapps` packages:** `deface` (`app/model.manifest.json` lists `"license": "NOASSERTION"` for bundled MNI152 template assets), `vesselboost` (`UNLICENSED` / `NOASSERTION` upstream source and weights), `spinalcordtoolbox` (`UNLICENSED` / `NOASSERTION` upstream snapshot license), `hmc` (undeclared package license; 4D fMRI/DWI motion correction), and `sdc` (reverse-PE EPI distortion correction requiring PE-direction sidecars; `GPL-3.0-or-later`) are intentionally excluded from `apps/` until upstream licensing/metadata requirements are clarified; `brainchomp` (MIT-licensed pure-WASM rodent MRI brain extraction) targets preclinical rodent MRI rather than human clinical Philips MRI workflows.
 
 ## Build and Test
 
