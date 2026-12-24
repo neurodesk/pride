@@ -19,9 +19,9 @@ Philips PRIDE runs on restricted, offline Windows scanner hosts with older Visua
 
 ## Drop-in `neurodesk/webapps` CLI Archives (Zero App Duplication)
 
-As of **`v0.4.4`**, all **61** declarative `neurodesk/webapps` MRI applications are **installed directly from untouched upstream `neurodesk/webapps` `windows-x64.zip` archives** (carrying their embedded `scanner.json` descriptor and `manifest.json`, verified against the Ed25519-signed [`scanner-catalog`](https://github.com/neurodesk/webapps/releases/tag/scanner-catalog) release) rather than duplicated inside `neurodesk-pride`. Combined with the built-in `qsmxt` and `qiba-msk` bundles, `neurodesk-pride` supports **63 offline MRI applications** plus the `probe` commissioning tool.
+As of **`v0.4.5`**, all **61** declarative `neurodesk/webapps` MRI applications are **installed directly from untouched upstream `neurodesk/webapps` `windows-x64.zip` archives** (carrying their embedded `scanner.json` descriptor and `manifest.json`, verified against the Ed25519-signed [`scanner-catalog`](https://github.com/neurodesk/webapps/releases/tag/scanner-catalog) release) rather than duplicated inside `neurodesk-pride`. Combined with the built-in `qsmxt` and `qiba-msk` bundles, `neurodesk-pride` supports **63 offline MRI applications** plus the `probe` commissioning tool.
 
-Install the `probe` and `qsmxt` bundles from [GitHub Releases](https://github.com/neurodesk/pride/releases/tag/v0.4.4) with `scripts\install-bundle.ps1`. `probe` provides `pride-runner.exe` and `pride-launch.pl`, and `qsmxt` provides `dcm2niix.exe`. Then install any verified `neurodesk/webapps` `windows-x64.zip` archive directly onto the PRIDE host. `pride-runner` checks the catalog against its built-in public key:
+Download the `probe` and `qsmxt` bundles from the [v0.4.5 release](https://github.com/neurodesk/pride/releases/tag/v0.4.5), extract each ZIP, and install the extracted folders with `scripts\install-bundle.ps1 -Bundle <folder>`. `probe` provides `pride-runner.exe` and `pride-launch.pl`, and `qsmxt` provides `dcm2niix.exe`. Then install any verified `neurodesk/webapps` `windows-x64.zip` archive directly onto the PRIDE host. `pride-runner` checks the catalog against its built-in public key:
 
 ```powershell
 $probe = "E:\Research\PRIDE\inlineNeurodeskProbe"
