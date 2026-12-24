@@ -6,6 +6,17 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [0.4.5] - 2026-12-24
+
+### Changed
+
+- `NOTICE` records the GPL-3.0-only corresponding source for the DOSMA `goyal_sagittal` weights in `qiba-msk` bundles.
+- `README.md` and the operator guide warn that `qiba-msk` segmentation is not yet validated on Philips DESS (#20).
+- `README.md` install steps name the bundles that contain `dcm2niix.exe` and `pride-launch.pl`.
+- `deface`, `vesselboost`, `spinalcordtoolbox`, `hmc`, `sdc` and `brainchomp`, deferred in 0.1.0, now install from the signed `neurodesk/webapps` scanner catalog.
+
+## [0.2.0] - 2026-12-18
+
 ### Added
 
 - **Philips R12.2.0 legacy PRIDE compatibility (`crates/pride-core`, `crates/pride-dicom`, `crates/pride-runner`, `perl/pride-launch.pl`)**

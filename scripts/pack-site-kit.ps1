@@ -17,7 +17,7 @@ Combines:
     -Dcm2niixExe dist\dcm2niix\dcm2niix.exe `
     -Catalog scanner-catalog.json `
     -CatalogSig scanner-catalog.json.sig `
-    -PubKey neurodesk-scanner.pub.pem `
+    -PubKey scanner-catalog.pub.pem `
     -Archive n4-0.1.20261218-windows-x64.zip,bison-0.1.20261218-windows-x64.zip `
     -OutZip dist\pride-site-kit.zip
 #>

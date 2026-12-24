@@ -19,26 +19,26 @@ Philips PRIDE runs on restricted, offline Windows scanner hosts with older Visua
 
 ## Drop-in `neurodesk/webapps` CLI Archives (Zero App Duplication)
 
-As of **`v0.4.4`**, all **61** declarative `neurodesk/webapps` MRI applications are **installed directly from untouched upstream `neurodesk/webapps` `windows-x64.zip` archives** (carrying their embedded `scanner.json` descriptor and `manifest.json`, verified against the Ed25519-signed [`scanner-catalog`](https://github.com/neurodesk/webapps/releases/tag/scanner-catalog) release) rather than duplicated inside `neurodesk-pride`. Combined with the built-in `qsmxt` and `qiba-msk` bundles, `neurodesk-pride` supports **63 offline MRI applications** plus the `probe` commissioning tool.
+As of **`v0.4.5`**, all **61** declarative `neurodesk/webapps` MRI applications are **installed directly from untouched upstream `neurodesk/webapps` `windows-x64.zip` archives** (carrying their embedded `scanner.json` descriptor and `manifest.json`, verified against the Ed25519-signed [`scanner-catalog`](https://github.com/neurodesk/webapps/releases/tag/scanner-catalog) release) rather than duplicated inside `neurodesk-pride`. Combined with the built-in `qsmxt` and `qiba-msk` bundles, `neurodesk-pride` supports **63 offline MRI applications** plus the `probe` commissioning tool.
 
-Download `neurodesk-pride-probe-v0.4.4-windows-x64.zip` from [GitHub Releases](https://github.com/neurodesk/pride/releases/tag/v0.4.4) (which includes `pride-runner.exe`, host-owned `dcm2niix.exe`, and `perl\pride-launch.pl`), then install any verified `neurodesk/webapps` `windows-x64.zip` archive directly onto the PRIDE host:
+Download the `probe` and `qsmxt` bundles from the [v0.4.5 release](https://github.com/neurodesk/pride/releases/tag/v0.4.5), extract each ZIP, and install the extracted folders with `scripts\install-bundle.ps1 -Bundle <folder>`. `probe` provides `pride-runner.exe` and `pride-launch.pl`, and `qsmxt` provides `dcm2niix.exe`. Then install any verified `neurodesk/webapps` `windows-x64.zip` archive directly onto the PRIDE host. `pride-runner` checks the catalog against its built-in public key:
 
 ```powershell
-pride-runner.exe install n4-0.8.20261219-windows-x64.zip `
+$probe = "E:\Research\PRIDE\inlineNeurodeskProbe"
+& "$probe\pride-runner.exe" install n4-0.8.20261219-windows-x64.zip `
   --install-root E:\Research\PRIDE `
   --xml-dir E:\Research\PRIDE\packageconfiguration `
   --catalog scanner-catalog.json `
   --catalog-sig scanner-catalog.json.sig `
-  --pubkey neurodesk-scanner.pub.pem `
-  --dcm2niix dcm2niix.exe `
-  --trampoline perl\pride-launch.pl
+  --dcm2niix E:\Research\PRIDE\inlineQSMxTPride\dcm2niix.exe `
+  --trampoline "$probe\pride-launch.pl"
 ```
 
 For air-gapped hospitals that prefer a single USB transfer file, pack the PRIDE adapter + chosen untouched `webapps` archives + signed catalog without rebuilding any app:
 
 ```powershell
 .\scripts\pack-site-kit.ps1 -RunnerExe target\release\pride-runner.exe -Dcm2niixExe dcm2niix.exe `
-  -Catalog scanner-catalog.json -CatalogSig scanner-catalog.json.sig -PubKey neurodesk-scanner.pub.pem `
+  -Catalog scanner-catalog.json -CatalogSig scanner-catalog.json.sig -PubKey scanner-catalog.pub.pem `
   -Archive n4-0.8.20261219-windows-x64.zip -OutZip dist\pride-site-kit.zip
 ```
 
@@ -62,6 +62,8 @@ For air-gapped hospitals that prefer a single USB transfer file, pack the PRIDE 
 | `apps/probe` | Tier 1 (Native Rust) | **Ready for Phase 0** | Exports selected series via PRIDE and writes a de-identified `dicom-probe.json` (Classic vs Enhanced MR, EchoTime/TriggerTime/InversionTime, Philips `2005,100E` scaling per frame, `FrameOfReferenceUID`). |
 | `apps/qsmxt` | Tier 1 (Native CLI) | **Engine implemented (Phase 1)** | Runs bundled `qsmxt.exe` + `dcm2niix.exe` (`dicom-convert` with strict `[Extra]` waiver & overwrite check → `validate` → `run` with pinned `pipeline-default.toml`), verifies BIDS magnitude/phase provenance & subject binding, converts primary `*_Chimap.nii` directly to Classic MR unsigned ppm DICOM + RWVM, validates staged DICOMs, and publishes atomically. |
 | `apps/qiba-msk` | Tier 2 (Pure-Rust `tract-onnx`) + Tier 1 Rust fit | **Pinned & parity-verified (Phase 2b)** | Deterministic one-to-one role assignment (`dess`, `mapss_t1rho`, optional `mapss_t2`), Classic MR & multi-frame Enhanced MR Philips FP 2-echo RSS & explicit `timing_source` decoding, pure-Rust zero-DLL multi-threaded `tract-onnx` segmenter (with consistent cross-series knee laterality validation), dynamic supersampled `for-identity` AND bounded 6-DOF NCC `rigid` DESS-to-MAPSS registration, variable-projection T1rho/T2 fitting, and cell-exact Classic MR `S01..S04` export + burned-in QC report. |
+
+> **`qiba-msk` is not validated on Philips DESS.** Its segmentation model was trained on Siemens and GE scans. Check every segmentation, and do not rely on compartment values from Philips scans until [#20](https://github.com/neurodesk/pride/issues/20) is complete.
 
 ## Build and Test
 
