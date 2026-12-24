@@ -207,6 +207,7 @@ Select the required input series in the PRIDE browser and launch the correspondi
   - `S03_IM_*.dcm`: `MAPSS T2 (ms)` (emitted when MAPSS T2 is selected; omitted otherwise)
   - `S04_IM_0001.dcm`: `QIBA MSK QC Report` (fixed series index `S04` even when T2 is omitted; 512×512 patient-linked Classic MR DICOM inheriting Patient/Study metadata so PRIDE files it under the exam, with a fresh non-anatomical `FrameOfReferenceUID`, `QualityControlImage = YES`, and no PHI in its burned-in text)
   - Retained JSON metrics: `<work_dir>\qiba-msk-metrics.json` (including per-label and aggregate `Whole Cartilage` summaries)
+- **Not validated on Philips DESS:** the segmentation model was trained on Siemens and GE scans. Check every segmentation against the DESS images; see [#20](https://github.com/neurodesk/pride/issues/20).
 - **Building a `qiba-msk` offline Windows bundle:** Upstream DOSMA `goyal_sagittal` ONNX weights (`GPL-3.0-only`, `apps/qiba-msk/DOSMA.LICENSE`) and the verified clinical knee parity fixture (`apps/qiba-msk/PARITY-FIXTURE.json`, `Dice = 1.000000` on Zenodo `10.5281/zenodo.3820248`) are pinned in `apps/qiba-msk/app.toml` (`neurodeskorg/qiba-msk-dosma`):
   ```powershell
   # Assemble directly from the pinned Hugging Face commit, apps/qiba-msk/DOSMA.LICENSE, and PARITY-FIXTURE.json:

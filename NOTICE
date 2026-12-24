@@ -21,3 +21,16 @@ available at:
   https://github.com/QSMxT/QSMxT/archive/refs/tags/v9.22.0.tar.gz
 and Neurodesk will provide a copy of the corresponding source on request in
 accordance with Section 6 of the GNU General Public License v3.0.
+
+Corresponding Source Notice (DOSMA, GPL-3.0-only):
+Offline `apps/qiba-msk` deployment bundles package `models/goyal_sagittal.onnx`,
+an ONNX conversion of the DOSMA `goyal_sagittal` knee cartilage segmentation
+weights, distributed under GPL-3.0-only with `models/DOSMA.LICENSE`. The model
+source, original weights, converted model, and conversion script are publicly
+available at:
+  https://github.com/gattia/DOSMA/tree/e4ea96a991a95ac0178a6a2073b46e07aa5c3ee0
+  https://huggingface.co/aagatti/dosma_bones/tree/ff5e0b5d1bf8b850ee6258210e05418889d7133f
+  https://huggingface.co/neurodeskorg/qiba-msk-dosma/tree/a547faeb4550d41719842426f347bf77a8ee6fee
+  https://github.com/neurodesk/pride/blob/main/scripts/export-goyal-sagittal-onnx.py
+and Neurodesk will provide a copy of the corresponding source on request in
+accordance with Section 6 of the GNU General Public License v3.0.
